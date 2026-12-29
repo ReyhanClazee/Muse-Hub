@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-restore-encrypted-backup"
+description = "Enables the restore_encrypted_backup command without any pre-configured scope."
+commands.allow = ["restore_encrypted_backup"]
+
+[[permission]]
+identifier = "deny-restore-encrypted-backup"
+description = "Denies the restore_encrypted_backup command without any pre-configured scope."
+commands.deny = ["restore_encrypted_backup"]

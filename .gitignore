@@ -1,0 +1,52 @@
+# Dependensi dan hasil build
+node_modules
+dist
+dist-ssr
+src-tauri/target
+src-tauri/gen/schemas
+src-tauri/gen/apple
+src-tauri/plugins/account-session/android/build
+src-tauri/plugins/account-session/android/.tauri
+src-tauri/plugins/account-session/.tauri
+src-tauri/plugins/account-session/ios/.build
+src-tauri/binaries
+
+# Proyek Android: sumbernya ikut repo, hasil build-nya tidak
+src-tauri/gen/android/.gradle
+src-tauri/gen/android/.kotlin
+src-tauri/gen/android/.tauri
+src-tauri/gen/android/build
+src-tauri/gen/android/app/build
+src-tauri/gen/android/buildSrc/.gradle
+src-tauri/gen/android/buildSrc/.kotlin
+src-tauri/gen/android/buildSrc/build
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/app/src/main/jniLibs
+
+# Secret dan kunci — jangan pernah masuk repo
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+keystore.properties
+key.properties
+local.properties
+
+# Artefak dan laporan internal
+*.apk
+*.aab
+*.ipa
+*.zip
+symbols
+LAPORAN-*.md
+
+# Lain-lain
+*.local
+.DS_Store
+.wrangler/
+promo-video/
+.workbuddy/

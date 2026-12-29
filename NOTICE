@@ -1,0 +1,28 @@
+Muse Hub
+Semua akun Muse, satu tempat.
+
+Muse Hub adalah karya turunan dari multi-agent-account-manager
+(https://github.com/ldjx7/multi-agent-account-manager), dilisensikan di bawah
+Apache License, Version 2.0. Teks lisensi lengkap ada di file LICENSE;
+atribusi penulis asli di sana dipertahankan.
+
+Perubahan dari karya asli:
+- Identitas diganti menjadi Muse Hub, identifier com.clazepl.musehub.
+- Dihapus: telemetri/diagnostik pengiriman, welfare/sponsor/undian, akun cloud
+  penulis, sinkronisasi cloud/WebDAV/Gist/relay, hot update, site adapters
+  jarak jauh, updater penulis, desktop remote/shell, MCP bridge, browser
+  bridge + ekstensi, IM channel, import/copy cookie, proxy bridge, sing-box,
+  dan semua provider selain Muse (Dot, Gemini, Hark, Cue, Xiaodou/Doubao,
+  API LLM kustom) beserta skema OAuth callback mereka.
+- Dipertahankan: inti protokol Muse, chat pribadi, grup
+  paralel/estafet/komandan, @mention, penyimpanan SQLite lokal, fondasi
+  enkripsi sync_bundle, notifikasi lokal, fallback webview, dan plugin
+  account-session (Multi-Profile).
+- Ikon diganti ikon Muse Hub (dua lingkaran tumpang tindih di latar navy);
+  nama/logo/sponsor penulis tidak tampil.
+- Frontend ditulis ulang Bahasa Indonesia (semua layar, tema terang/gelap).
+- Ditambah: sesi aman terenkripsi (Android Keystore), kunci aplikasi
+  PIN/sidik jari opsional, backup terenkripsi kata sandi beserta
+  pemulihannya, dan sinkronisasi kuota dengan data terakhir yang valid.
+
+Rincian penghapusan: lihat PENGHAPUSAN.md.
