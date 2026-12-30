@@ -1,7 +1,7 @@
-:root{
+:root{color-scheme:light;
   --navy:#1e2164; --navy2:#2a2e7f; --ungu:#7c6cf0; --ungu-muda:#c9c2ff;
   --teks:#191b33; --muted:#5a5e7a; --garis:#e6e7f2; --bg:#ffffff; --bg2:#f6f7fc;
-  --hijau:#1f9d63; --kuning:#b7791f;
+  --hijau:#1f9d63; --kuning:#8a5a12;
   --dur-1:150ms; --dur-2:220ms; --dur-3:300ms;
   --ease-out:cubic-bezier(.2,.8,.25,1); --ease-in:cubic-bezier(.5,0,.8,.4);
 }
@@ -27,8 +27,7 @@ header{position:sticky;top:0;background:#fff;border-bottom:1px solid var(--garis
 .btn svg{width:20px;height:20px;flex:none}
 .hero{padding:64px 0 40px;text-align:center}
 .hero .wrap{position:relative}
-.chip{position:absolute;display:inline-flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--garis);border-radius:999px;padding:9px 16px;font-size:14px;font-weight:700;color:var(--navy);box-shadow:0 3px 8px rgba(30,33,100,.10);white-space:nowrap;will-change:transform}
-.hero.diam .chip i{animation-play-state:paused}
+.chip{position:absolute;display:inline-flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--garis);border-radius:999px;padding:9px 16px;font-size:14px;font-weight:700;color:var(--navy);box-shadow:0 3px 8px rgba(30,33,100,.10);white-space:nowrap}
 .chip i{width:8px;height:8px;border-radius:50%;background:var(--hijau);animation:denyut 2.4s ease-in-out infinite}
 .chip-kiri{left:8px;top:150px}.chip-kanan{right:8px;top:150px}.chip-kiri-bawah{left:32px;top:330px}
 .chip-kanan i{animation-delay:.8s}.chip-kiri-bawah i{animation-delay:1.6s}
@@ -99,3 +98,5 @@ footer b{color:var(--teks)}
 @media (max-width:560px){.ponsel{border-radius:38px;padding:10px}.layar{border-radius:29px}}
 @media (pointer:coarse){html{scroll-behavior:auto}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+
+:focus-visible{outline:3px solid var(--ungu);outline-offset:2px}
