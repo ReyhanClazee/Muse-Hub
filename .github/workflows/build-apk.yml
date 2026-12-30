@@ -17,10 +17,10 @@ jobs:
       - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
       - run: npm ci
       - run: npm test
-      - run: npx tauri android build --debug --apk --target aarch64
+      - run: npx tauri android build --debug --apk --target aarch64 --split-per-abi
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
       - uses: actions/upload-artifact@v4
         with:
           name: muse-hub-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: src-tauri/gen/android/app/build/outputs/apk/arm64/debug/app-arm64-debug.apk
