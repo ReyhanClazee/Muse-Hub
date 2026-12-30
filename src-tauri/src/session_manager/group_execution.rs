@@ -15,6 +15,9 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<Option<String>> {
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      return Some(None);
+    }
     let base_key = base_account_key(member_key);
     enum SetupAbort {
       Fallback,
@@ -37,10 +40,7 @@ impl SessionManager {
             };
             {
                 let group_opt = locked.store.group_chats.iter().find(|g| g.id == group_id);
-                let group_name = group_opt
-                  .map(|g| g.name.trim().to_string())
-                  .filter(|s| !s.is_empty())
-                  .unwrap_or_else(|| group_id.chars().take(8).collect());
+                let group_name = format!("Muse Hub Grup \u{b7} {group_id}");
                 let muse_session_mode = group_opt
                   .map(|g| g.effective_muse_session_mode(member_key))
                   .unwrap_or("side_chat");
@@ -88,7 +88,10 @@ impl SessionManager {
         if let Some(fb) = fallback_stage_instruction.filter(|s| !s.trim().is_empty()) {
           Some(fb.to_string())
         } else {
-          let clipped: String = att.content.trim().chars().take(6000).collect();
+          let mut clipped: String = att.content.trim().chars().take(6000).collect();
+          if att.content.trim().chars().count() > 6000 {
+            clipped.push_str("\n[lampiran tahap dipotong pada 6000 karakter]");
+          }
           let header = stage_instruction.unwrap_or("请完整阅读以下附加资料并给出回答：");
           Some(format!("{header}\n\n[{}]\n{clipped}", att.filename))
         }
@@ -208,7 +211,10 @@ impl SessionManager {
       return None;
     }
 
-    self
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      return Some(None);
+    }
+    if !self
       .update_group_message_state(
         app,
         group_id,
@@ -218,7 +224,10 @@ impl SessionManager {
         None,
         false,
       )
-      .await;
+      .await
+    {
+      return Some(None);
+    }
 
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mgr_prog = Arc::clone(self);
@@ -249,7 +258,10 @@ impl SessionManager {
     };
     let mut initial_outcome = crate::protocol_client::ProtocolOutcome::FallbackWebView(String::new());
     for proto_attempt in 0..2usize {
-      if proto_attempt > 0 {
+      if Self::group_turn_cancelled(group_id, msg_id) {
+        drop(prog_tx);
+        let _ = fwd_handle.await;
+        return Some(None);
       }
       let attempt_outcome = {
         // Watcher pesan lama dibiarkan hidup (kunci per pesan).
@@ -264,7 +276,7 @@ impl SessionManager {
           ))
           .await
         } else {
-          let muse_group_title = format!("Muse Hub Grup · {group_name}");
+          let muse_group_title = group_name.clone();
           let (res, resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
             &base_key,
             &muse_group_title,
@@ -301,7 +313,7 @@ impl SessionManager {
             .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
             .is_some_and(|message| {
               let manually_stopped = message.status == GroupReplyStatus::Error
-                && message.error.as_deref() == Some("已手动停止接力");
+                && Self::is_group_stop_error(message.error.as_deref());
               let submitted = message.task.as_ref().is_some_and(|task| {
                 task.submission_unconfirmed
               });
@@ -335,6 +347,11 @@ impl SessionManager {
         .map(|a| a.alias.clone())
         .unwrap_or_else(|| base_key.uuid.clone())
     };
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      drop(prog_tx);
+      let _ = fwd_handle.await;
+      return Some(None);
+    }
     let mut outcome = Box::pin(auto_resolve_protocol_approvals(
       &member_key.provider_id,
       &cookie_header,
@@ -374,10 +391,36 @@ impl SessionManager {
         if !auto_sw_enabled || switch_count >= max_switches {
           break;
         }
-        let Some((next_key, next_alias)) = self
-          .pick_next_muse_video_fallback(&base_key.uuid, &tried_uuids, true)
-          .await
-        else {
+        if Self::group_turn_cancelled(group_id, msg_id) {
+          break;
+        }
+        // Fallback video hanya anggota grup ini: prompt grup tidak
+        // boleh bocor ke akun non-anggota.
+        let member_uuids: HashSet<String> = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.members.iter().map(|m| m.uuid.clone()).collect())
+            .unwrap_or_default()
+        };
+        let mut picked = None;
+        for _ in 0..32 {
+          let Some(candidate) = self
+            .pick_next_muse_video_fallback(&base_key.uuid, &tried_uuids, true)
+            .await
+          else {
+            break;
+          };
+          if member_uuids.contains(&candidate.0.uuid) {
+            picked = Some(candidate);
+            break;
+          }
+          tried_uuids.insert(candidate.0.uuid.clone());
+        }
+        let Some((next_key, next_alias)) = picked else {
           break;
         };
         tried_uuids.insert(next_key.uuid.clone());
@@ -403,8 +446,21 @@ impl SessionManager {
         active_cookie_header = next_cookie;
         switched_from_alias = Some(orig_member_alias.clone());
         switched_to_alias = Some(next_alias);
-        let _switch_channel_guard = self.acquire_account_protocol_channel(&active_muse_key).await;
-        let muse_group_title = format!("Muse Hub Grup · {group_name}");
+        // Lock kanal dengan timeout: menunggu tanpa batas sambil
+        // memegang lock akun asal bisa deadlock antar fallback.
+        let _switch_channel_guard = match tokio::time::timeout(
+          std::time::Duration::from_secs(30),
+          self.acquire_account_protocol_channel(&active_muse_key),
+        )
+        .await
+        {
+          Ok(guard) => guard,
+          Err(_) => break,
+        };
+        if Self::group_turn_cancelled(group_id, msg_id) {
+          break;
+        }
+        let muse_group_title = group_name.clone();
         let (next_initial, next_resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
           &active_muse_key,
           &muse_group_title,
@@ -416,6 +472,9 @@ impl SessionManager {
           Some(&checkpoint),
         ))
         .await;
+        if Self::group_turn_cancelled(group_id, msg_id) {
+          break;
+        }
         outcome = Box::pin(auto_resolve_protocol_approvals(
           &active_muse_key.provider_id,
           &active_cookie_header,
@@ -431,6 +490,9 @@ impl SessionManager {
     drop(prog_tx);
     let _ = fwd_handle.await;
 
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      return Some(None);
+    }
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => {
         eprintln!(
@@ -474,6 +536,20 @@ impl SessionManager {
           self
             .update_group_message_media(app, group_id, msg_id, cached_media)
             .await;
+        }
+        if !reply.complete {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(clean_text.clone()),
+              Some(Some("MH-PARSIAL-01 Balasan baru sebagian dan belum terkonfirmasi final; sinkronkan untuk mengambil sisanya".to_string())),
+              true,
+            )
+            .await;
+          return Some(None);
         }
         let updated_done = self
           .update_group_message_state(
@@ -635,8 +711,9 @@ impl SessionManager {
           submission_unconfirmed = false;
         }
         if has_existing_output {
-          // Balasan (parsial/final) sudah diterima: bukan gagal kirim.
-          // Tandai selesai dan sinkronkan final lewat watcher.
+          // Output parsial sudah diterima tapi final belum
+          // terkonfirmasi: bukan Done. Konten dipertahankan, status
+          // Error parsial jujur, watcher menyinkronkan final bila ada.
           let existing_text = {
             let locked = self.inner.lock().await;
             locked.store.group_chats.iter().find(|group| group.id == group_id)
@@ -646,10 +723,19 @@ impl SessionManager {
           };
           self
             .update_group_message_state(
-              app, group_id, msg_id, GroupReplyStatus::Done, None, Some(None), true,
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(
+                "MH-PARSIAL-01 Balasan baru sebagian dan belum terkonfirmasi final; sinkronkan untuk mengambil sisanya"
+                  .to_string(),
+              )),
+              true,
             )
             .await;
-          if member_key.provider_id.is_muse() {
+          if member_key.provider_id.is_muse() && !Self::group_turn_cancelled(group_id, msg_id) {
             let muse_sid = bound_thread_url
               .as_deref()
               .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
@@ -657,11 +743,11 @@ impl SessionManager {
               self.spawn_group_muse_followup_watcher(
                 app, group_id.to_string(), active_muse_key.uuid.clone(),
                 msg_id.to_string(), muse_sid, prompt.clone(), existing_text.clone(), 0, None, 180,
-                active_cookie_header.clone(), false,
+                active_cookie_header.clone(), true,
               );
             }
           }
-          return Some(Some(existing_text));
+          return Some(None);
         }
         if submission_unconfirmed && member_key.provider_id.is_muse() {
           // Server mungkin sudah menerima pesan (balasan bisa sudah ada
@@ -1077,6 +1163,9 @@ impl SessionManager {
         ).await;
         return None;
       }
+      if Self::group_turn_cancelled(group_id, msg_id) {
+        return None;
+      }
       let send_js = build_group_send_js(&adapter, msg_id, &effective_prompt_text);
       let mut send_res_opt = None;
       for attempt in 0..24 {
@@ -1164,6 +1253,9 @@ impl SessionManager {
       let mut poll_eval_misses = 0usize;
       let mut delivered_context = Some(context_ids);
       for _ in 0..420 {
+        if Self::group_turn_cancelled(group_id, msg_id) {
+          return None;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         let res = match Self::eval_json_callback(&wv, &poll_js).await {
           Some(v) => {
@@ -1305,6 +1397,9 @@ impl SessionManager {
                 .update_group_message_media(app, group_id, msg_id, cached_media)
                 .await;
             }
+            if Self::group_turn_cancelled(group_id, msg_id) {
+              return None;
+            }
             let updated_done = self
               .update_group_message_state(
                 app,
@@ -1438,6 +1533,9 @@ impl SessionManager {
                     .await;
                   return None;
                 }
+                if Self::group_turn_cancelled(group_id, msg_id) {
+                  return None;
+                }
                 let act_js = build_webview_interaction_js(&kind, &decision, input_text.as_deref());
                 let _ = Self::eval_json_callback(&wv, &act_js).await;
                 self
@@ -1545,7 +1643,10 @@ impl SessionManager {
             msg_id,
             GroupReplyStatus::Error,
             Some(last_pushed_text),
-            Some(Some("回复尚未完成，请同步原请求".to_string())),
+                Some(Some(
+                  "MH-PARSIAL-01 Balasan baru sebagian dan belum terkonfirmasi final; sinkronkan untuk mengambil sisanya"
+                    .to_string(),
+                )),
             true,
           )
           .await;
@@ -1658,7 +1759,10 @@ impl SessionManager {
     reply_text: &str,
     deliverables: &[TaskDeliverable],
   ) -> String {
-    let snippet: String = reply_text.trim().chars().take(2000).collect();
+    let mut snippet: String = reply_text.trim().chars().take(6000).collect();
+    if reply_text.trim().chars().count() > 6000 {
+      snippet.push_str("\n[hasil hop sebelumnya dipotong pada 6000 karakter]");
+    }
     let body = if snippet.is_empty() && !deliverables.is_empty() {
       "（上一跳仅产出交付物，无正文说明）".to_string()
     } else {
@@ -1690,72 +1794,14 @@ impl SessionManager {
     app: &AppHandle,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
-    self.bump_group_stop_version(&group_id);
-    let (snap, stopped_msg_ids) = {
-      let mut locked = self.inner.lock().await;
-      let g_idx = locked
-        .store
-        .group_chats
-        .iter()
-        .position(|g| g.id == group_id)
-        .ok_or_else(|| "未找到对应的群聊".to_string())?;
-      let prev_messages = locked.store.group_chats[g_idx].messages.clone();
-      let prev_cards = locked.store.group_chats[g_idx].task_cards.clone();
-      let ts = now_ms();
-      let mut stopped_msg_ids: Vec<String> = Vec::new();
-      for msg in &mut locked.store.group_chats[g_idx].messages {
-        if msg.role == "assistant"
-          && matches!(
-            msg.status,
-            GroupReplyStatus::Queued
-              | GroupReplyStatus::Sending
-              | GroupReplyStatus::Streaming
-              | GroupReplyStatus::WaitingApproval
-          )
-        {
-          stopped_msg_ids.push(msg.id.clone());
-          if let Some(ref ap) = msg.pending_approval {
-            if ap.provider == "desktop" {
-            }
-          }
-          msg.status = GroupReplyStatus::Error;
-          msg.error = Some("已手动停止接力".to_string());
-          msg.pending_approval = None;
-          if !msg.content.trim().is_empty() || !msg.media.is_empty() {
-            if let Some(task) = msg.task.as_mut() {
-              task.submission_unconfirmed = false;
-            }
-          }
-        }
-      }
-      for card in &mut locked.store.group_chats[g_idx].task_cards {
-        if card.status == GroupTaskCardStatus::InProgress {
-          card.status = GroupTaskCardStatus::Blocked;
-          card.last_error = Some("已手动停止接力".to_string());
-          card.updated_at_ms = ts;
-        }
-      }
-      if let Err(err) = locked.persist() {
-        locked.store.group_chats[g_idx].messages = prev_messages;
-        locked.store.group_chats[g_idx].task_cards = prev_cards;
-        return Err(err);
-      }
-      self.mark_store_dirty();
-      (Self::snapshot_from_locked(&locked), stopped_msg_ids)
-    };
-    if let Ok(mut map) = self.group_webview_interactions.lock() {
-      for mid in &stopped_msg_ids {
-        if let Some(tx) = map.remove(mid) {
-          let _ = tx.send(("deny".to_string(), None));
-        }
-      }
-    }
-    #[cfg(desktop)]
     {
-      for mid in &stopped_msg_ids {
+      let locked = self.inner.lock().await;
+      if !locked.store.group_chats.iter().any(|g| g.id == group_id) {
+        return Err("Grup tidak ditemukan".to_string());
       }
     }
-    self.cancel_group_muse_watchers_for_group(&group_id);
+    self.cancel_group_turns_for_group(&group_id).await;
+    let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -1932,7 +1978,24 @@ impl SessionManager {
     let stop_ver = self.group_stop_version(&group_id);
     let mut completed: Vec<(String, String)> = initial_completed;
     for (pos, (_, member_key, msg_id, stage_label, auto_ch)) in jobs.iter().enumerate() {
-      if self.group_stop_version(&group_id) != stop_ver {
+      if self.group_stop_version(&group_id) != stop_ver
+        || Self::group_turn_cancelled(&group_id, msg_id)
+      {
+        for (_, _, rem_msg_id, _, _) in &jobs[pos..] {
+          self
+            .update_group_message_state(
+              &app,
+              &group_id,
+              rem_msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(
+                "Tahap Review dibatalkan; tahap berikutnya tidak dijalankan".to_string(),
+              )),
+              true,
+            )
+            .await;
+        }
         break;
       }
       let (stage_inst, fallback_stage_inst, attachment) =
@@ -2027,6 +2090,56 @@ impl SessionManager {
       workers
   }
 
+  /// Dispatch yang ditolak parser ditampilkan pada bubble komandan,
+  /// tidak dibuang diam-diam.
+  pub(super) async fn surface_commander_rejected(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    plan: &crate::group_orchestrator::CommanderPlan,
+  ) {
+    let note = match plan {
+      crate::group_orchestrator::CommanderPlan::Dispatch { rejected, .. }
+        if !rejected.is_empty() =>
+      {
+        Some(format!("[Dispatch tidak dijalankan]\n{}", rejected.join("\n")))
+      }
+      crate::group_orchestrator::CommanderPlan::FinalAnswer(text)
+        if text.contains("[Dispatch tidak dijalankan]") =>
+      {
+        text
+          .split_once("[Dispatch tidak dijalankan]")
+          .map(|(_, rest)| format!("[Dispatch tidak dijalankan]{rest}"))
+      }
+      _ => None,
+    };
+    let Some(note) = note else { return };
+    let current = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        .map(|m| m.content.clone())
+    };
+    if let Some(current) = current.filter(|c| !c.contains("[Dispatch tidak dijalankan]")) {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Done,
+          Some(format!("{current}\n\n{note}")),
+          Some(None),
+          true,
+        )
+        .await;
+    }
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn run_group_commander_pipeline(
     self: Arc<Self>,
@@ -2057,10 +2170,15 @@ impl SessionManager {
       else {
         return;
       };
-      let max_rounds = locked.store.group_chats[group_index].max_relay_hops.clamp(1, 3);
+      // Cap ronde = maxRelayHops yang dikonfigurasi (UI), dibatasi
+      // batas global yang sama dengan estafet.
+      let max_rounds = locked.store.group_chats[group_index]
+        .max_relay_hops
+        .clamp(1, MAX_GROUP_RELAY_HOPS);
       let commander_alias = Self::resolve_member_alias_locked(&locked, &commander_key)
         .unwrap_or_else(|| "指挥官".to_string());
-      let workers = Self::commander_workers(&locked, group_index, &commander_key);
+      let workers =
+        Self::commander_workers_for_round(&locked, group_index, &commander_key, &user_msg_id);
       let Some(task) = locked.store.group_chats[group_index].messages.iter_mut()
         .find(|message| message.id == initial_cmd_msg_id)
         .and_then(|message| message.task.as_mut())
@@ -2095,8 +2213,16 @@ impl SessionManager {
     };
 
 
+    let commander_alias = {
+      let locked = self.inner.lock().await;
+      Self::resolve_member_alias_locked(&locked, &actual_cmd_key)
+        .unwrap_or_else(|| commander_alias.clone())
+    };
     let mut pending_plan =
       crate::group_orchestrator::parse_commander_plan(&first_reply, &workers, &actual_cmd_key);
+    self
+      .surface_commander_rejected(&app, &group_id, &initial_cmd_msg_id, &pending_plan)
+      .await;
 
     for round in start_round..=max_rounds {
       if self.group_stop_version(&group_id) != stop_ver {
@@ -2188,16 +2314,13 @@ impl SessionManager {
 
       if let Some((snapshot, jobs)) = worker_jobs {
         self.emit_snapshot(&app, &snapshot);
-        let worker_futs = jobs.into_iter().enumerate().map(|(idx, (member, msg_id, instruction))| {
+        let worker_futs = jobs.into_iter().map(|(member, msg_id, instruction)| {
           let manager = &self;
           let app = &app;
           let group_id = &group_id;
           let user_msg_id = &user_msg_id;
           let prompt = &raw_user_content;
         async move {
-          if idx > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
-          }
           Box::pin(manager.run_group_member_turn_with_failover(
               app, group_id, &member, &msg_id, user_msg_id, prompt,
               Some(&instruction),
@@ -2214,7 +2337,9 @@ impl SessionManager {
 
       let (synth_msg_id, synth_inst) = {
         let mut locked = self.inner.lock().await;
-        if self.group_stop_version(&group_id) != stop_ver {
+        if self.group_stop_version(&group_id) != stop_ver
+          || Self::group_turn_cancelled(&group_id, &initial_cmd_msg_id)
+        {
           return;
         }
         let Some(g_idx) = locked
@@ -2291,6 +2416,9 @@ impl SessionManager {
       }
       pending_plan =
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
+      self
+        .surface_commander_rejected(&app, &group_id, &synth_msg_id, &pending_plan)
+        .await;
     }
   }
   pub(super) async fn run_group_member_turn_inner(
@@ -2312,8 +2440,11 @@ impl SessionManager {
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
         .messages.iter_mut().find(|message| message.id == msg_id)?;
       if message.status == GroupReplyStatus::Error
-        && message.error.as_deref() == Some("已手动停止接力")
+        && Self::is_group_stop_error(message.error.as_deref())
       {
+        return None;
+      }
+      if Self::group_turn_cancelled(group_id, msg_id) {
         return None;
       }
       if message.task.is_none() {
@@ -2360,17 +2491,25 @@ impl SessionManager {
           .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
           .is_none_or(|message| {
             message.status == GroupReplyStatus::Error
-              && message.error.as_deref() == Some("已手动停止接力")
+              && Self::is_group_stop_error(message.error.as_deref())
           });
         stopped
       };
-      if stopped_while_waiting {
+      if stopped_while_waiting || Self::group_turn_cancelled(group_id, msg_id) {
         return None;
       }
       Some(guard)
     } else {
       None
     };
+    // Cap turn grup bersamaan; antre di sini belum submit apa pun.
+    let _turn_permit = crate::group_transport::group_turn_semaphore()
+      .acquire_owned()
+      .await
+      .ok();
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      return None;
+    }
     let reply_opt = match transport {
       ResolvedMemberTransport::WebView { .. } => {
         let mut proto_done: Option<Option<String>> = None;
@@ -2547,7 +2686,12 @@ impl SessionManager {
                 } else {
                   msg_err.unwrap_or_else(|| "成员执行失败".to_string())
                 };
-                if has_other_active_branch {
+                if msg_status == GroupReplyStatus::WaitingApproval {
+                  g.task_cards[c_idx].status = GroupTaskCardStatus::InProgress;
+                  g.task_cards[c_idx].step_label = "Menunggu persetujuan".to_string();
+                  g.task_cards[c_idx].last_error = None;
+                  g.task_cards[c_idx].updated_at_ms = now_ms();
+                } else if has_other_active_branch {
                   if g.task_cards[c_idx].last_error.is_none() {
                     g.task_cards[c_idx].last_error = Some(err_reason);
                   }
@@ -2703,28 +2847,66 @@ impl SessionManager {
       let mut blocked_reason: Option<String> = None;
       let mut pingpong_intercepted_msg: Option<Option<String>> = None;
 
-      if is_a2a_mode && hop_depth < effective_max_hops {
-        let mut visited: Vec<AccountKey> = locked.store.group_chats[g_idx]
-          .messages
-          .iter()
-          .filter(|message| {
-            message.task.as_ref().is_some_and(|task| {
-              task.kind == GroupTaskKind::A2aRelay && task.user_msg_id == user_msg_id
-            })
+      // Pool peserta ronde dari targets pesan pengguna; estafet satu
+      // rantai berurutan di dalam pool ini.
+      let pool_keys: Vec<AccountKey> = locked.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .find(|m| m.id == user_msg_id && m.role == "user")
+        .map(|m| m.targets.clone())
+        .filter(|targets| !targets.is_empty())
+        .unwrap_or_else(|| eligible_members.iter().map(|(k, _)| k.clone()).collect());
+      let pool_members: Vec<(AccountKey, String)> = eligible_members
+        .iter()
+        .filter(|(k, _)| pool_keys.contains(k))
+        .cloned()
+        .collect();
+      let mut visited: Vec<AccountKey> = locked.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .filter(|message| {
+          message.task.as_ref().is_some_and(|task| {
+            task.kind == GroupTaskKind::A2aRelay && task.user_msg_id == user_msg_id
           })
-          .filter_map(|message| message.sender.clone())
-          .collect();
-        visited.push(actual_key.clone());
+        })
+        .filter_map(|message| message.sender.clone())
+        .collect();
+      visited.push(actual_key.clone());
+      let pool_exhausted = pool_keys.iter().all(|k| visited.contains(k));
+      let template_done = match (active_tpl.as_ref(), card_template_info.as_ref()) {
+        (Some(tpl), Some((_, cur_step_idx))) => {
+          (*cur_step_idx as usize) + 1 >= tpl.steps.len()
+        }
+        _ => false,
+      };
 
-        let explicit_targets = if reply_text.trim().is_empty() {
+      if is_a2a_mode && hop_depth < effective_max_hops {
+
+        let all_members: Vec<(AccountKey, String)> = locked.store.group_chats[g_idx]
+          .members
+          .iter()
+          .map(|m| {
+            let alias = Self::resolve_member_alias_locked(&locked, m)
+              .unwrap_or_else(|| m.uuid.chars().take(6).collect());
+            (m.clone(), alias)
+          })
+          .collect();
+        if !reply_text.trim().is_empty() {
+          if let Err(reason) =
+            Self::parse_at_mentions_checked(&reply_text, &all_members, &eligible_members)
+          {
+            blocked_reason = Some(format!("Handoff estafet tidak dijalankan: {reason}"));
+          }
+        }
+        let explicit_targets = if reply_text.trim().is_empty() || blocked_reason.is_some() {
           Vec::new()
         } else {
           Self::select_a2a_relay_targets(
             &reply_text,
             &actual_key,
-            &eligible_members,
+            &pool_members,
             &visited,
-            2,
+            1,
             allow_return,
             max_revisits,
           )
@@ -2798,6 +2980,8 @@ impl SessionManager {
               }
             }
           }
+        } else if blocked_reason.is_some() {
+          // Handoff tak dikenal: berhenti jujur, kartu Blocked.
         } else if let (Some(tpl), Some((_, cur_step_idx))) = (active_tpl.as_ref(), card_template_info.as_ref()) {
           let next_idx = (*cur_step_idx as usize) + 1;
           if next_idx < tpl.steps.len() {
@@ -2807,20 +2991,36 @@ impl SessionManager {
               next_template_step = Some(Self::build_template_step_context(tpl, next_idx, false));
             } else {
               blocked_reason = Some(format!(
-                "接力模板第 {}/{} 步成员当前不可用或已离开群聊",
+                "Anggota langkah template {}/{} sedang tidak bisa menerima pesan",
                 next_idx + 1,
                 tpl.steps.len()
               ));
             }
+          }
+        } else if let Some(next_key) = pool_keys
+          .iter()
+          .find(|k| *k != &actual_key && !visited.contains(k))
+        {
+          // Tanpa mention: giliran berikutnya sesuai urutan peserta.
+          if pool_members.iter().any(|(k, _)| k == next_key) {
+            next_targets.push(next_key.clone());
+          } else {
+            blocked_reason = Some(
+              "Peserta estafet berikutnya sedang tidak bisa menerima pesan".to_string(),
+            );
           }
         }
       } else if is_a2a_mode {
         if let (Some(tpl), Some((_, cur_step_idx))) = (active_tpl.as_ref(), card_template_info.as_ref()) {
           if (*cur_step_idx as usize) + 1 < tpl.steps.len() {
             blocked_reason = Some(format!(
-              "已达最大接力跳数上限（{effective_max_hops}），模板后续步骤未继续"
+              "Batas hop estafet tercapai ({effective_max_hops}); langkah template berikutnya belum dijalankan"
             ));
           }
+        } else if !pool_exhausted {
+          blocked_reason = Some(format!(
+            "Batas hop estafet tercapai ({effective_max_hops}) sebelum semua peserta menerima giliran"
+          ));
         }
       }
 
@@ -2875,9 +3075,15 @@ impl SessionManager {
                 card.status = GroupTaskCardStatus::InProgress;
                 card.last_error = None;
               }
-            } else {
+            } else if pool_exhausted || template_done || pool_keys.len() <= 1 {
               card.status = GroupTaskCardStatus::Done;
               card.last_error = None;
+            } else {
+              // Tanpa handoff dan peserta belum semua kebagian: bukan Done.
+              card.status = GroupTaskCardStatus::Blocked;
+              card.last_error = Some(
+                "Estafet berhenti sebelum semua peserta menerima giliran".to_string(),
+              );
             }
           }
           card.updated_at_ms = ts;

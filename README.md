@@ -11,7 +11,7 @@ chat pribadi per akun, grup multi-akun, dan sesi login yang terpisah serta
 terenkripsi di perangkat.
 
 ![Platform](https://img.shields.io/badge/platform-Android%20(arm64)-3DDC84)
-![Versi](https://img.shields.io/badge/versi-0.9.25-blue)
+![Versi](https://img.shields.io/badge/versi-0.9.27-blue)
 ![Lisensi](https://img.shields.io/badge/lisensi-Apache--2.0-blue)
 ![Status](https://img.shields.io/badge/status-pengembangan%20aktif-orange)
 
@@ -68,6 +68,11 @@ terbaru, bukan mockup.
 - Kolom metadata tertentu (id dan pemilik record) masih tersimpan tanpa
   enkripsi di database lokal; isi payload-nya terenkripsi. Ini dicatat
   jujur sebagai batasan saat ini.
+- PIN/biometrik adalah gerbang aplikasi, bukan pengikat kriptografis:
+  kunci Keystore tidak auth-bound, jadi akses proses/root pada perangkat
+  yang sudah terbuka dapat membaca vault tanpa PIN. Mengikat kunci ke
+  autentikasi butuh redesign alur unlock (database dibuka setelah unlock)
+  dan belum dilakukan.
 - Tidak ada klaim "mustahil dibobol". Keamanan bergantung juga pada
   keamanan perangkat dan akun Muse kamu sendiri.
 

@@ -20,6 +20,14 @@ object SecureCookieVault {
 
     private val lock = Any()
 
+    // Serialisasi switch profil: CookieManager bersama tidak boleh diutak-atik
+    // dua switch sekaligus. Switch berikutnya antre FIFO; token generasi
+    // memastikan onReady switch lama yang sudah digantikan tidak membuka
+    // halaman dengan cookie profil yang salah.
+    private var switchInProgress = false
+    private var switchGeneration = 0L
+    private val pendingSwitches = ArrayDeque<Triple<Context, String, Pair<Collection<String>, () -> Unit>>>()
+
     // Tahap 3: semua nilai prefs (cookie per akun, daftar profil, akun aktif)
     // disimpan terenkripsi AES-256-GCM dengan kunci Android Keystore yang
     // tidak pernah keluar dari Keystore. Prefs legacy plaintext lama dihapus
@@ -106,11 +114,13 @@ object SecureCookieVault {
         uuid: String,
         urls: Collection<String>,
         visitedUrls: Collection<String> = emptyList(),
+        duringSwitch: Boolean = false,
     ) {
         val cleanUuid = uuid.trim()
         if (cleanUuid.isEmpty()) return
         val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         synchronized(lock) {
+            if (switchInProgress && !duringSwitch) return
             if (prefs(ctx).getString(KEY_ACTIVE_UUID, "") != cleanUuid) return
             val activeUrls = loadStringListLocked(ctx, KEY_ACTIVE_URLS)
             for (u in urls) {
@@ -144,12 +154,22 @@ object SecureCookieVault {
                     val value = trimmed.substring(eq + 1).trim()
                     if (name.isEmpty()) continue
                     val prevHeader = existingHost.optString(name, "")
-                    val header = if (prevHeader.startsWith("$name=$value;") || prevHeader == "$name=$value") {
-                        prevHeader
-                    } else if (secure) {
-                        "$name=$value; Path=/; Secure"
-                    } else {
-                        "$name=$value; Path=/"
+                    // CookieManager hanya memberi name=value; atribut lama
+                    // (HttpOnly/Secure/SameSite/Path/Domain) dipertahankan
+                    // agar snapshot tidak menurunkan metadata cookie.
+                    // Max-Age/Expires lama dibuang (tidak diketahui sisa umurnya).
+                    val prevAttrs = prevHeader.substringAfter(';', "")
+                        .split(';').map { it.trim() }
+                        .filter {
+                            it.isNotEmpty() &&
+                                !it.startsWith("max-age", ignoreCase = true) &&
+                                !it.startsWith("expires", ignoreCase = true)
+                        }
+                    val header = when {
+                        prevHeader.startsWith("$name=$value;") || prevHeader == "$name=$value" -> prevHeader
+                        prevAttrs.isNotEmpty() -> "$name=$value; " + prevAttrs.joinToString("; ")
+                        secure -> "$name=$value; Path=/; Secure"
+                        else -> "$name=$value; Path=/"
                     }
                     nextHost.put(name, header)
                 }
@@ -164,6 +184,44 @@ object SecureCookieVault {
     }
 
     fun switchToProfile(
+        ctx: Context,
+        targetUuid: String,
+        targetUrls: Collection<String>,
+        onReady: () -> Unit,
+    ) {
+        var generation = 0L
+        synchronized(lock) {
+            generation = ++switchGeneration
+            if (switchInProgress) {
+                pendingSwitches.addLast(Triple(ctx, targetUuid, Pair(targetUrls, onReady)))
+                return
+            }
+            switchInProgress = true
+        }
+        runSwitch(ctx, targetUuid, targetUrls) {
+            val next: Triple<Context, String, Pair<Collection<String>, () -> Unit>>?
+            val isLatest: Boolean
+            synchronized(lock) {
+                isLatest = generation == switchGeneration
+                next = if (pendingSwitches.isEmpty()) {
+                    switchInProgress = false
+                    null
+                } else {
+                    pendingSwitches.removeFirst()
+                }
+            }
+            // onReady hanya untuk switch terakhir yang diminta; yang sudah
+            // digantikan tidak boleh membuka halaman.
+            if (isLatest) onReady()
+            if (next != null) {
+                // Jalankan antrean berikutnya sebagai switch aktif baru.
+                synchronized(lock) { switchInProgress = false }
+                switchToProfile(next.first, next.second, next.third.first, next.third.second)
+            }
+        }
+    }
+
+    private fun runSwitch(
         ctx: Context,
         targetUuid: String,
         targetUrls: Collection<String>,
@@ -187,7 +245,7 @@ object SecureCookieVault {
                 return@synchronized Pair(true, emptyList<Pair<String, String>>())
             }
             if (prevUuid.isNotEmpty()) {
-                snapshotFromCookieManager(ctx, prevUuid, targetUrls)
+                snapshotFromCookieManager(ctx, prevUuid, targetUrls, duringSwitch = true)
             }
             val map = loadProfileMapLocked(ctx, cleanTarget)
             val restorePairs = ArrayList<Pair<String, String>>()
@@ -380,12 +438,15 @@ object SecureCookieVault {
             .map { it.trim().trimStart('.').lowercase() }
             .filter { it.isNotEmpty() }
             .toSet()
+        if (allowedSet.isEmpty()) return arr
         val seen = HashSet<String>()
         for (rawUrl in urls) {
             val u = rawUrl.trim()
             if (u.isEmpty()) continue
             val host = runCatching { Uri.parse(u).host?.lowercase()?.trimStart('.') ?: "" }.getOrDefault("")
             if (host.isEmpty()) continue
+            // Tegakkan allowedHosts di sini, bukan hanya percaya pemanggil.
+            if (allowedSet.none { host == it || host.endsWith(".$it") }) continue
             val rawCookie = getCookieForUrl(ctx, uuid, u) ?: continue
             for (pair in rawCookie.split(';')) {
                 val trimmed = pair.trim()
@@ -400,14 +461,34 @@ object SecureCookieVault {
                 } else {
                     host
                 }
+                // Metadata dari header tersimpan bila ada; CookieManager
+                // sendiri tidak mengekspos HttpOnly/expiry.
+                val storedHeader = synchronized(lock) {
+                    val map = loadProfileMapLocked(ctx, uuid.trim())
+                    var found = ""
+                    val keys = map.keys()
+                    while (keys.hasNext() && found.isEmpty()) {
+                        val hostObj = map.optJSONObject(keys.next()) ?: continue
+                        found = hostObj.optString(name, "")
+                    }
+                    found
+                }
+                val attrs = storedHeader.substringAfter(';', "")
+                    .split(';').map { it.trim() }
+                fun attr(key: String): String? = attrs.firstOrNull {
+                    it.startsWith("$key=", ignoreCase = true)
+                }?.substringAfter('=')?.trim()
+                val maxAge = attr("max-age")?.toLongOrNull()?.coerceIn(1L, 365L * 86400L)
                 val item = JSObject().apply {
                     put("name", name)
                     put("value", value)
                     put("domain", exportedDomain)
-                    put("path", "/")
-                    put("secure", u.startsWith("https://", ignoreCase = true))
-                    put("httpOnly", false)
-                    put("maxAgeSecs", 604800L)
+                    put("path", attr("path")?.ifEmpty { "/" } ?: "/")
+                    put("secure", attrs.any { it.equals("secure", ignoreCase = true) } ||
+                        u.startsWith("https://", ignoreCase = true))
+                    put("httpOnly", attrs.any { it.equals("httponly", ignoreCase = true) })
+                    if (maxAge != null) put("maxAgeSecs", maxAge)
+                    attr("samesite")?.let { put("sameSite", it.lowercase()) }
                 }
                 arr.put(item)
             }

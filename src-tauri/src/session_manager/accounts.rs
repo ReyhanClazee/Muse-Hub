@@ -579,8 +579,22 @@ impl SessionManager {
       .map_err(|e| format!("序列化延迟 Cookie 缓存失败: {e}"))?;
     let dest = profile_dir.join(DEFERRED_WINDOWS_COOKIES_FILE);
     let tmp = profile_dir.join(format!("{DEFERRED_WINDOWS_COOKIES_FILE}.tmp"));
-    std::fs::write(&tmp, &json)
-      .map_err(|e| format!("写入延迟 Cookie 缓存失败: {e}"))?;
+    {
+      use std::io::Write;
+      let mut options = std::fs::OpenOptions::new();
+      options.write(true).create(true).truncate(true);
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+      }
+      let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("写入延迟 Cookie 缓存失败: {e}"))?;
+      file
+        .write_all(&json)
+        .map_err(|e| format!("写入延迟 Cookie 缓存失败: {e}"))?;
+    }
     if let Err(e) = std::fs::rename(&tmp, &dest) {
       let _ = std::fs::remove_file(&tmp);
       return Err(format!("落盘延迟 Cookie 缓存失败: {e}"));
@@ -595,6 +609,15 @@ impl SessionManager {
     let path = profile_dir.join(DEFERRED_WINDOWS_COOKIES_FILE);
     let raw = std::fs::read(&path).ok()?;
     let parsed = serde_json::from_slice::<DeferredWindowsCookieImport>(&raw).ok()?;
+    // Cookie plaintext tertunda kedaluwarsa 7 hari; yang lebih tua
+    // (atau dari masa depan) dibuang, bukan dihidupkan lagi.
+    let now = now_ms();
+    if parsed.saved_at_ms > now.saturating_add(60_000)
+      || now.saturating_sub(parsed.saved_at_ms) > 7 * 86_400_000
+    {
+      let _ = std::fs::remove_file(&path);
+      return None;
+    }
     (!parsed.specs.is_empty()).then_some(parsed)
   }
 
@@ -619,7 +642,8 @@ impl SessionManager {
           return false;
         }
         if hosts.is_empty() {
-          return true;
+          // Host kosong = header kosong, tidak pernah semua cookie.
+          return false;
         }
         let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
         hosts.iter().any(|h| d == *h || d.ends_with(&format!(".{h}")))
@@ -627,15 +651,9 @@ impl SessionManager {
       .map(|c| format!("{}={}", c.name.trim(), c.value))
       .collect::<Vec<_>>()
       .join("; ");
-    if !filtered.trim().is_empty() {
-      return filtered;
-    }
-    specs
-      .iter()
-      .filter(|c| !c.name.trim().is_empty())
-      .map(|c| format!("{}={}", c.name.trim(), c.value))
-      .collect::<Vec<_>>()
-      .join("; ")
+    // Tanpa cookie host protokol = header kosong. Fallback "semua
+    // cookie" lama membocorkan cookie layanan lain ke muse.ai.
+    filtered
   }
 
   #[cfg(any(windows, target_os = "linux"))]
@@ -690,12 +708,10 @@ impl SessionManager {
     {
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
       platform::write_macos_cookies_to_store(app, parsed_uuid, specs, clear_hosts).await?;
-      let seeded_header = specs
-        .iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| format!("{}={}", c.name.trim(), c.value))
-        .collect::<Vec<_>>()
-        .join("; ");
+      let cookie_hosts = resolve_provider(&key.provider_id)
+        .map(|s| s.cookie_hosts())
+        .unwrap_or_default();
+      let seeded_header = Self::build_cookie_header_for_hosts(specs, &cookie_hosts);
       if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
         let cache_key = base_account_key(key);
         if seeded_header.is_empty() {
@@ -965,7 +981,9 @@ impl SessionManager {
     }
 
     for key in &normalized_keys {
-      
+      self.cancel_group_turns_for_account(app, key).await;
+      self.cancel_direct_turns_for_account(key);
+      self.cancel_group_muse_watchers_for_account(&key.uuid);
       self.invalidate_windows_protocol_cookie_cache(key);
     }
 
@@ -1085,7 +1103,9 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    
+    self.cancel_group_turns_for_account(app, &key).await;
+    self.cancel_direct_turns_for_account(&key);
+    self.cancel_group_muse_watchers_for_account(&key.uuid);
     self.invalidate_windows_protocol_cookie_cache(&key);
 
     let (closed_desktop_view, profile_dir_for_dot) = {
@@ -1749,8 +1769,8 @@ impl SessionManager {
     app: &AppHandle,
     password: &str,
   ) -> Result<ExportEncryptedBackupResponse, String> {
-    if password.chars().count() < 8 {
-      return Err("Password backup minimal 8 karakter".to_string());
+    if password.chars().count() < 8 || password.chars().count() > 1_024 {
+      return Err("Password backup harus 8-1024 karakter".to_string());
     }
     let payload = {
       let locked = self.inner.lock().await;
@@ -1823,17 +1843,86 @@ impl SessionManager {
       return Err("MH-BACKUP-02".to_string());
     }
     let payload = parse_backup_payload(content, password)?;
-    let snap = {
+    // Turn berjalan dibatalkan dulu: hasil terlambat tidak boleh
+    // menulis ke store hasil restore dengan cookie lama.
+    self.cancel_all_direct_turns();
+    {
+      let uuids: Vec<String> = {
+        let locked = self.inner.lock().await;
+        locked.store.accounts.iter().map(|a| a.uuid.clone()).collect()
+      };
+      for uuid in uuids {
+        self.cancel_group_muse_watchers_for_account(&uuid);
+      }
+    }
+    let (snap, cleanup_keys, app_data_dir) = {
       let mut locked = self.inner.lock().await;
       let before = locked.store.clone();
-      apply_backup_payload(&mut locked.store, payload, mode == "timpa");
+      let cleanup_keys = apply_backup_payload(&mut locked.store, payload, mode == "timpa");
       locked.conflicts = detect_conflicts(&locked.store.accounts);
       locked.active_group_id = None;
+      // Tutup view akun yang sesinya akan dibersihkan.
+      #[cfg(desktop)]
+      for key in &cleanup_keys {
+        if let Some(entry) = locked.warm_pool.remove(key) {
+          Self::close_warm_entry(app, entry);
+        }
+        locked.cookie_checked_at.remove(key);
+        locked.prewarm_failed.remove(key);
+      }
+      if locked
+        .active_slot
+        .as_ref()
+        .is_some_and(|slot| cleanup_keys.contains(&slot.account_key))
+      {
+        let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.hide_foreground_slot(app, next_seq, &mut locked).await;
+      }
       if let Err(err) = locked.persist() {
         locked.store = before;
         let _ = locked.persist();
         return Err(format!("MH-BACKUP-02 ({err})"));
       }
+      self
+        .auto_approve
+        .store(locked.store.settings.auto_approve, Ordering::SeqCst);
+      #[cfg(desktop)]
+      {
+        *self.download_directory.write().unwrap() =
+          locked.store.settings.download_directory.clone();
+      }
+      (
+        Self::snapshot_from_locked(&locked),
+        cleanup_keys,
+        locked.app_data_dir.clone(),
+      )
+    };
+    // Bersihkan profile/vault sesi lama perangkat sebelum akun hasil
+    // restore dibuka. Gagal = kunci tetap di pending_cleanup dan
+    // dicoba lagi saat startup; akun tidak bisa dibuka sebelum bersih.
+    let mut deleted = HashSet::new();
+    for key in &cleanup_keys {
+      self.invalidate_windows_protocol_cookie_cache(key);
+      Self::clear_deferred_windows_cookies(&app_data_dir.join("profiles").join(&key.uuid));
+      if self.delete_profile_for_key(app, &key.uuid).await.is_ok() {
+        deleted.insert(key.clone());
+      }
+    }
+    if mode == "timpa" {
+      // Cache media lama tidak dirujuk payload (localPath distrip).
+      let cache_dir = app_data_dir.join("media_cache");
+      if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+        for entry in entries.flatten() {
+          let _ = std::fs::remove_file(entry.path());
+        }
+      }
+    }
+    let snap = if deleted.is_empty() {
+      snap
+    } else {
+      let mut locked = self.inner.lock().await;
+      locked.store.pending_cleanup.retain(|k| !deleted.contains(k));
+      locked.persist_or_notify(MessageWrites::Unchanged);
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
@@ -1962,11 +2051,14 @@ impl SessionManager {
         let Ok(Ok(raw)) = tokio::time::timeout(std::time::Duration::from_millis(1500), rx).await else {
           continue;
         };
-        let parsed = serde_json::from_str::<String>(&raw)
+        let mut parsed = serde_json::from_str::<String>(&raw)
           .ok()
           .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
           .or_else(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
           .unwrap_or_else(|| serde_json::json!({ "raw": raw }));
+        // Redaksi sisi Rust sebagai lapis kedua di atas redaksi JS:
+        // capture tidak boleh membawa cookie/token/authorization.
+        redact_capture_value(&mut parsed);
         entry_count += parsed
           .get("logs")
           .and_then(|v| v.as_array())
@@ -1996,7 +2088,7 @@ impl SessionManager {
         .map_err(|e| format!("序列化抓包日志失败: {e}"))?;
 
       let app_data_file = app_data_dir.join("protocol-capture.json");
-      std::fs::write(&app_data_file, pretty.as_bytes())
+      Self::write_private_file(&app_data_file, pretty.as_bytes())
         .map_err(|e| format!("写入抓包日志失败: {e}"))?;
 
       let filename = format!("musehub-protocol-capture-{}.json", now_ms() / 1000);
@@ -2005,7 +2097,7 @@ impl SessionManager {
         .or_else(|| app.path().download_dir().ok().filter(|p| p.is_dir()))
         .unwrap_or_else(|| app_data_dir.clone());
       let dl_dest = base_dir.join(&filename);
-      let (saved_path, download_id) = if std::fs::write(&dl_dest, pretty.as_bytes()).is_ok() {
+      let (saved_path, download_id) = if Self::write_private_file(&dl_dest, pretty.as_bytes()).is_ok() {
         let id = self.download_counter.fetch_add(1, Ordering::SeqCst);
         self.record_recent_download(id, dl_dest.clone());
         (Some(dl_dest.to_string_lossy().to_string()), Some(id))
@@ -2120,6 +2212,9 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
     let _ = force;
+    self.cancel_group_turns_for_account(app, &key).await;
+    self.cancel_direct_turns_for_account(&key);
+    self.cancel_group_muse_watchers_for_account(&key.uuid);
     self.invalidate_windows_protocol_cookie_cache(&key);
 
     let (was_active, closed_desktop_view, profile_dir) = {
@@ -2347,6 +2442,26 @@ impl SessionManager {
       (false, None)
     };
 
+    // Izin notifikasi jujur: mengaktifkan popup saat izin ditolak
+    // adalah error, switch tidak disimpan seolah aktif.
+    if reply_notification_enabled == Some(true) {
+      let app_perm = app.clone();
+      let granted = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_notification::{NotificationExt, PermissionState};
+        let notif = app_perm.notification();
+        let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
+        if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+          perm = notif.request_permission().unwrap_or(PermissionState::Denied);
+        }
+        perm == PermissionState::Granted
+      })
+      .await
+      .unwrap_or(false);
+      if !granted {
+        return Err("Izin notifikasi belum diberikan; aktifkan di pengaturan sistem".to_string());
+      }
+    }
+
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
 
     let (snap, warm_labels, suspended_labels, should_trigger_prewarm) = {
@@ -2535,20 +2650,6 @@ impl SessionManager {
     {
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
       let _ = (warm_labels, suspended_labels, should_trigger_prewarm);
-    }
-
-    if snap.settings.reply_notification_enabled {
-      let app_perm = app.clone();
-      let _ = tokio::task::spawn_blocking(move || {
-        use tauri_plugin_notification::{NotificationExt, PermissionState};
-        let notif = app_perm.notification();
-        if matches!(
-          notif.permission_state(),
-          Ok(PermissionState::Prompt | PermissionState::PromptWithRationale)
-        ) {
-          let _ = notif.request_permission();
-        }
-      });
     }
 
     Ok(snap)
@@ -2778,7 +2879,83 @@ pub(crate) fn parse_muse_weekly_reset_ms(plan_subtext: Option<&str>, now: u64) -
 }
 
 
+fn redact_capture_string(raw: &str) -> String {
+  let mut out = raw.to_string();
+  for marker in [
+    "bearer ",
+    "cookie:",
+    "cookie=",
+    "set-cookie:",
+    "authorization:",
+    "token=",
+    "access_token=",
+    "refresh_token=",
+    "api_key=",
+    "apikey=",
+    "password=",
+    "secret=",
+  ] {
+    let lower = out.to_ascii_lowercase();
+    if let Some(idx) = lower.find(marker) {
+      let end = out[idx + marker.len()..]
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | ','))
+        .map(|rel| idx + marker.len() + rel)
+        .unwrap_or(out.len());
+      out.replace_range(idx + marker.len()..end, "***REDACTED***");
+    }
+  }
+  // JWT tiga segmen base64url.
+  if out.matches('.').count() == 2
+    && out.len() > 40
+    && out
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+  {
+    return "***REDACTED***".to_string();
+  }
+  if out.chars().count() > 4_000 {
+    out = out.chars().take(4_000).collect();
+  }
+  out
+}
+
+fn redact_capture_value(value: &mut serde_json::Value) {
+  match value {
+    serde_json::Value::Object(map) => {
+      for (key, child) in map.iter_mut() {
+        let k = key.to_ascii_lowercase();
+        if k.contains("cookie")
+          || k.contains("token")
+          || k.contains("password")
+          || k.contains("secret")
+          || k.contains("authorization")
+          || k.contains("credential")
+          || k == "apikey"
+          || k == "api_key"
+        {
+          *child = serde_json::Value::String("***REDACTED***".to_string());
+        } else {
+          redact_capture_value(child);
+        }
+      }
+    }
+    serde_json::Value::Array(items) => {
+      items.truncate(200);
+      for child in items {
+        redact_capture_value(child);
+      }
+    }
+    serde_json::Value::String(text) => {
+      *text = redact_capture_string(text);
+    }
+    _ => {}
+  }
+}
+
 /// Buang field sensitif rekursif dari payload backup (ekspor & pulih).
+/// Selain cookie/token/password/secret: sesi, email, URL profil,
+/// kuota, path lokal, approval/task tertunda, dan pengaturan khusus
+/// perangkat tidak ikut backup.
 fn backup_strip_sensitive(value: &mut serde_json::Value) {
   match value {
     serde_json::Value::Object(map) => {
@@ -2788,11 +2965,47 @@ fn backup_strip_sensitive(value: &mut serde_json::Value) {
           || k.contains("token")
           || k.contains("password")
           || k.contains("secret")
-          || k == "authstate"
-          || k == "authupdatedatms"
-          || k == "threadurl"
-          || k == "threadbindings"
-          || k == "lastremoteeventid")
+          || k.contains("credential")
+          || k.contains("session")
+          || matches!(
+            k.as_str(),
+            "authstate"
+              | "authupdatedatms"
+              | "threadurl"
+              | "threadbindings"
+              | "lastremoteeventid"
+              | "accountemail"
+              | "avatarurl"
+              | "profileavatarurl"
+              | "backgroundurl"
+              | "quotatext"
+              | "quotapercent"
+              | "quotadetail"
+              | "quotasyncedatms"
+              | "videoquotacooldownuntilms"
+              | "videoquotacooldownkind"
+              | "videoquotacooldownreason"
+              | "videoquotastreak"
+              | "videocompletedtimestampsms"
+              | "videoobserveddailycap"
+              | "localpath"
+              | "syncblobsha256"
+              | "pendingapproval"
+              | "task"
+              | "remoteid"
+              | "autoapprove"
+              | "downloaddirectory"
+              | "replysoundcustomdataurl"
+              | "replysoundcustomname"
+              | "useravatarurl"
+              | "translationmuseuuids"
+              | "authorization"
+              | "apikey"
+              | "api_key"
+              | "privatekey"
+              | "otp"
+              | "pin"
+          ))
       });
       for child in map.values_mut() {
         backup_strip_sensitive(child);
@@ -2817,11 +3030,89 @@ struct BackupPayload {
   settings: Option<AppSettings>,
 }
 
+fn cap_chars(text: &mut String, max: usize) {
+  if text.chars().count() > max {
+    *text = text.chars().take(max).collect();
+  }
+}
+
+fn sanitize_backup_media(media: &mut [GroupMediaAttachment]) {
+  for item in media.iter_mut() {
+    cap_chars(&mut item.kind, 32);
+    if !matches!(item.kind.as_str(), "image" | "video" | "audio" | "document" | "file") {
+      item.kind = "file".to_string();
+    }
+    // URL media hanya HTTPS; data URL besar/path lokal dibuang.
+    if !item.url.starts_with("https://") || item.url.len() > 2_048 {
+      item.url.clear();
+    }
+    if let Some(name) = &mut item.name {
+      cap_chars(name, 255);
+    }
+    if let Some(mime) = &mut item.mime_type {
+      cap_chars(mime, 128);
+    }
+    // localPath sudah distrip; pastikan tidak ada yang lolos.
+    item.local_path = None;
+    item.sync_blob_sha256 = None;
+    if let Some(preview) = &mut item.text_preview {
+      if preview.trim_start().starts_with("本地大文件路径：") {
+        item.text_preview = None;
+      } else {
+        cap_chars(preview, 16_384);
+      }
+    }
+    if item.size_bytes.is_some_and(|n| n > 200 * 1024 * 1024) {
+      item.size_bytes = None;
+    }
+  }
+}
+
+fn sanitize_backup_messages(messages: &mut Vec<GroupChatMessage>) {
+  let mut seen = HashSet::new();
+  messages.retain(|m| !m.id.trim().is_empty() && m.id.len() <= 128 && seen.insert(m.id.clone()));
+  messages.truncate(2_000);
+  for message in messages.iter_mut() {
+    cap_chars(&mut message.content, 100_000);
+    cap_chars(&mut message.sender_name, 80);
+    if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
+      message.role = "assistant".to_string();
+    }
+    // Parsial/tertunda hasil restore bukan Done.
+    if matches!(
+      message.status,
+      GroupReplyStatus::Queued
+        | GroupReplyStatus::Sending
+        | GroupReplyStatus::Streaming
+        | GroupReplyStatus::WaitingApproval
+    ) {
+      message.status = GroupReplyStatus::Error;
+      message
+        .error
+        .get_or_insert_with(|| "Dipulihkan dari backup sebelum selesai".to_string());
+    }
+    message.pending_approval = None;
+    message.task = None;
+    message.remote_id = None;
+    message.stage_label = None;
+    message.media.truncate(10);
+    sanitize_backup_media(&mut message.media);
+    message.targets.retain(|k| k.provider_id.is_muse() && normalize_uuid(&k.uuid).is_some());
+    message.targets.truncate(30);
+    if let Some(sender) = &message.sender {
+      if !sender.provider_id.is_muse() || normalize_uuid(&sender.uuid).is_none() {
+        message.sender = None;
+      }
+    }
+    message.note_actions.truncate(20);
+  }
+}
+
 /// Dekripsi + validasi format backup. Kata sandi salah/berkas rusak =
 /// MH-BACKUP-01, isi tidak valid = MH-BACKUP-02. Akun non-Muse dibuang,
 /// status login/kuota dibersihkan karena sesi tidak ikut backup.
 fn parse_backup_payload(content: &str, password: &str) -> Result<BackupPayload, String> {
-  if content.len() > 25 * 1024 * 1024 || password.is_empty() {
+  if content.len() > 25 * 1024 * 1024 || password.is_empty() || password.chars().count() > 1_024 {
     return Err("MH-BACKUP-01".to_string());
   }
   let plain = crate::secure::decrypt_with_password(password, content)?;
@@ -2842,15 +3133,78 @@ fn parse_backup_payload(content: &str, password: &str) -> Result<BackupPayload, 
     }
   }
   let exported_at_ms = value.get("exportedAtMs").and_then(|v| v.as_u64());
-  let settings = match value.get_mut("settings") {
+  let mut settings: Option<AppSettings> = match value.get_mut("settings") {
     None => None,
     Some(v) => Some(
       serde_json::from_value(std::mem::take(v)).map_err(|_| "MH-BACKUP-02".to_string())?,
     ),
   };
+  if let Some(settings) = &mut settings {
+    // Pengaturan khusus perangkat tidak berpindah lewat backup dan
+    // semua nilai di-clamp seperti jalur update settings.
+    settings.auto_approve = false;
+    settings.download_directory = None;
+    settings.reply_sound_custom_data_url = None;
+    settings.reply_sound_custom_name = None;
+    settings.user_avatar_url = None;
+    settings.translation_muse_uuids.clear();
+    settings.ui_zoom_percent = normalize_ui_zoom_percent(settings.ui_zoom_percent);
+    settings.max_warm_desktop_views =
+      normalize_max_warm_desktop_views(settings.max_warm_desktop_views);
+    settings.idle_reclaim_mins = normalize_idle_reclaim_mins(settings.idle_reclaim_mins);
+    settings.silent_sync_interval_mins = settings.silent_sync_interval_mins.min(120);
+    settings.reply_sound_preset = normalize_reply_sound_preset(&settings.reply_sound_preset);
+    settings.reply_sound_volume = settings.reply_sound_volume.min(100);
+    cap_chars(&mut settings.global_shortcut, 80);
+    cap_chars(&mut settings.translation_engine, 32);
+    if !matches!(settings.translation_engine.as_str(), "free" | "muse_side_chat") {
+      settings.translation_engine = "free".to_string();
+    }
+    cap_chars(&mut settings.translation_target_lang, 24);
+    cap_chars(&mut settings.translation_secondary_lang, 24);
+    settings.provider_order.truncate(16);
+    settings.muse_video_cooldown_hours = settings.muse_video_cooldown_hours.clamp(1, 168);
+    settings.muse_video_max_switches = settings.muse_video_max_switches.clamp(1, 10);
+    if let Some(group) = &settings.muse_video_switch_group {
+      settings.muse_video_switch_group =
+        crate::storage::normalize_account_group_name(group);
+    }
+  }
   let mut accounts: Vec<AccountRecord> = take(&mut value, "accounts")?;
+  if accounts.len() > 100 {
+    return Err("MH-BACKUP-02".to_string());
+  }
   accounts.retain(|a| a.provider_id.is_muse() && normalize_uuid(&a.uuid).is_some());
+  {
+    let mut seen = HashSet::new();
+    accounts.retain(|a| seen.insert(a.uuid.clone()));
+  }
   for account in &mut accounts {
+    account.uuid = normalize_uuid(&account.uuid).unwrap_or_else(|| account.uuid.clone());
+    cap_chars(&mut account.alias, 80);
+    if account.alias.trim().is_empty() {
+      account.alias = "Akun pulihan".to_string();
+    }
+    account.account_email = None;
+    account.group_name = account
+      .group_name
+      .as_deref()
+      .and_then(crate::storage::normalize_account_group_name);
+    account.timezone = account
+      .timezone
+      .take()
+      .map(|mut tz| {
+        cap_chars(&mut tz, 64);
+        tz
+      })
+      .filter(|tz| !tz.trim().is_empty());
+    account.avatar_url = None;
+    account.profile_avatar_url = None;
+    account.background_url = None;
+    account.role = account.role.take().map(|mut r| {
+      cap_chars(&mut r, 64);
+      r
+    });
     account.auth_state = AuthState::LoggedOut;
     account.auth_updated_at_ms = 0;
     account.quota_text = None;
@@ -2859,50 +3213,141 @@ fn parse_backup_payload(content: &str, password: &str) -> Result<BackupPayload, 
     account.quota_synced_at_ms = None;
     account.cookie_expires_at_ms = None;
     account.cookie_session_only = false;
+    account.video_quota_cooldown_until_ms = None;
+    account.video_quota_cooldown_kind = None;
+    account.video_quota_cooldown_reason = None;
+    account.video_quota_streak = 0;
+    account.video_completed_timestamps_ms.clear();
+    account.video_observed_daily_cap = None;
   }
+  let account_uuids: HashSet<String> = accounts.iter().map(|a| a.uuid.clone()).collect();
   let mut group_chats: Vec<GroupChatRecord> = take(&mut value, "groupChats")?;
   let mut direct_chats: Vec<DirectChatRecord> = take(&mut value, "directChats")?;
-  fn settle(messages: &mut [GroupChatMessage]) {
-    for message in messages {
-      if matches!(
-        message.status,
-        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-      ) {
-        if message.content.trim().is_empty() {
-          message.status = GroupReplyStatus::Error;
-          message
-            .error
-            .get_or_insert_with(|| "Dipulihkan dari backup sebelum selesai".to_string());
-        } else {
-          message.status = GroupReplyStatus::Done;
-        }
-      }
-    }
+  if group_chats.len() > 200 || direct_chats.len() > 200 {
+    return Err("MH-BACKUP-02".to_string());
   }
+  {
+    let mut seen = HashSet::new();
+    group_chats.retain(|g| !g.id.trim().is_empty() && g.id.len() <= 128 && seen.insert(g.id.clone()));
+    let mut seen_direct = HashSet::new();
+    direct_chats.retain(|c| {
+      normalize_uuid(&c.account_uuid).is_some() && seen_direct.insert(c.account_uuid.clone())
+    });
+  }
+  let mut total_messages = 0usize;
   for group in &mut group_chats {
-    settle(&mut group.messages);
+    cap_chars(&mut group.name, 120);
+    cap_chars(&mut group.shared_context, 20_000);
+    group.members.retain(|k| {
+      k.provider_id.is_muse()
+        && normalize_uuid(&k.uuid).is_some()
+        && account_uuids.contains(&k.uuid)
+    });
+    {
+      let mut seen = HashSet::new();
+      group.members.retain(|k| seen.insert(k.uuid.clone()));
+    }
+    group.members.truncate(30);
+    group.member_roles.retain(|r| group.members.contains(&r.member));
+    group.thread_bindings.clear();
+    if group
+      .commander
+      .as_ref()
+      .is_some_and(|c| !group.members.contains(c))
+    {
+      group.commander = group.members.first().cloned();
+    }
+    group.max_relay_hops = group.max_relay_hops.min(MAX_GROUP_RELAY_HOPS);
+    group.max_revisits_per_member = group.max_revisits_per_member.min(10);
+    group.shared_skills.truncate(20);
+    group.task_cards.truncate(100);
+    group.relay_templates.truncate(50);
+    sanitize_backup_messages(&mut group.messages);
+    total_messages += group.messages.len();
   }
   for chat in &mut direct_chats {
-    settle(&mut chat.messages);
+    chat.thread_url = None;
+    chat.last_remote_event_id = None;
+    chat.archived_topics.truncate(30);
+    sanitize_backup_messages(&mut chat.messages);
+    total_messages += chat.messages.len();
     for topic in &mut chat.archived_topics {
-      settle(&mut topic.messages);
+      topic.thread_url = None;
+      topic.last_remote_event_id = None;
+      cap_chars(&mut topic.title, 120);
+      sanitize_backup_messages(&mut topic.messages);
+      total_messages += topic.messages.len();
     }
+  }
+  if total_messages > 20_000 {
+    return Err("MH-BACKUP-02".to_string());
+  }
+  let mut prompt_templates: Vec<PromptTemplate> = take(&mut value, "promptTemplates")?;
+  let mut notes: Vec<NoteRecord> = take(&mut value, "notes")?;
+  if prompt_templates.len() > 200 || notes.len() > 1_000 {
+    return Err("MH-BACKUP-02".to_string());
+  }
+  {
+    let mut seen = HashSet::new();
+    prompt_templates.retain(|t| !t.id.trim().is_empty() && seen.insert(t.id.clone()));
+    let mut seen_notes = HashSet::new();
+    notes.retain(|n| !n.id.trim().is_empty() && seen_notes.insert(n.id.clone()));
+  }
+  for template in &mut prompt_templates {
+    cap_chars(&mut template.shortcut, 64);
+    cap_chars(&mut template.title, 120);
+    cap_chars(&mut template.content, 20_000);
+  }
+  for note in &mut notes {
+    cap_chars(&mut note.title, 200);
+    cap_chars(&mut note.content, 100_000);
+    note.tags.truncate(20);
   }
   Ok(BackupPayload {
     exported_at_ms,
     accounts,
     group_chats,
     direct_chats,
-    prompt_templates: take(&mut value, "promptTemplates")?,
-    notes: take(&mut value, "notes")?,
+    prompt_templates,
+    notes,
     settings,
   })
 }
 
 /// Terapkan payload backup ke store. Timpa mengganti koleksi; gabung
-/// menambah yang belum ada dan menggabung pesan per id.
-fn apply_backup_payload(store: &mut AccountsStoreFile, payload: BackupPayload, timpa: bool) {
+/// menambah yang belum ada dan menggabung pesan per id. Mengembalikan
+/// kunci akun yang profile/vault-nya wajib dibersihkan sebelum akun
+/// dibuka (pending_cleanup tidak pernah dikosongkan di sini).
+fn apply_backup_payload(
+  store: &mut AccountsStoreFile,
+  payload: BackupPayload,
+  timpa: bool,
+) -> Vec<AccountKey> {
+  let mut cleanup: Vec<AccountKey> = Vec::new();
+  let mut push_cleanup = |key: AccountKey, cleanup: &mut Vec<AccountKey>| {
+    if !cleanup.contains(&key) {
+      cleanup.push(key);
+    }
+  };
   if timpa {
+    for account in &store.accounts {
+      push_cleanup(
+        AccountKey {
+          provider_id: account.provider_id.clone(),
+          uuid: account.uuid.clone(),
+        },
+        &mut cleanup,
+      );
+    }
+    for account in &payload.accounts {
+      push_cleanup(
+        AccountKey {
+          provider_id: account.provider_id.clone(),
+          uuid: account.uuid.clone(),
+        },
+        &mut cleanup,
+      );
+    }
     store.accounts = payload.accounts;
     store.group_chats = payload.group_chats;
     store.direct_chats = payload.direct_chats;
@@ -2911,12 +3356,31 @@ fn apply_backup_payload(store: &mut AccountsStoreFile, payload: BackupPayload, t
     if let Some(settings) = payload.settings {
       store.settings = settings;
     }
+    // Reset khusus perangkat berlaku semua mode, termasuk bila
+    // payload tidak membawa settings.
+    store.settings.auto_approve = false;
+    store.settings.download_directory = None;
     store.last_committed = None;
-    store.pending_cleanup.clear();
-    return;
+    for key in &cleanup {
+      if !store.pending_cleanup.contains(key) {
+        store.pending_cleanup.push(key.clone());
+      }
+    }
+    return cleanup;
   }
+  // Gabung: settings lokal dipertahankan kecuali reset khusus
+  // perangkat yang selalu berlaku.
+  store.settings.auto_approve = false;
+  store.settings.download_directory = None;
   for account in payload.accounts {
     if !store.accounts.iter().any(|a| a.uuid == account.uuid) {
+      push_cleanup(
+        AccountKey {
+          provider_id: account.provider_id.clone(),
+          uuid: account.uuid.clone(),
+        },
+        &mut cleanup,
+      );
       store.accounts.push(account);
     }
   }
@@ -2958,6 +3422,12 @@ fn apply_backup_payload(store: &mut AccountsStoreFile, payload: BackupPayload, t
       store.notes.push(note);
     }
   }
+  for key in &cleanup {
+    if !store.pending_cleanup.contains(key) {
+      store.pending_cleanup.push(key.clone());
+    }
+  }
+  cleanup
 }
 
 #[cfg(test)]
@@ -2983,9 +3453,36 @@ mod backup_tests {
       }],
       "directChats": [],
       "promptTemplates": [],
-      "notes": []
+      "notes": [],
+      "settings": {"autoApprove": true, "downloadDirectory": "/tmp/unduhan-lama"}
     });
     crate::secure::encrypt_with_password("kata-sandi-benar", &payload.to_string()).unwrap()
+  }
+
+  #[test]
+  fn cookie_header_empty_hosts_is_empty_not_all_cookies() {
+    let specs = vec![platform::ImportedCookieSpec {
+      name: "session".to_string(),
+      value: "rahasia".to_string(),
+      domain: ".muse.ai".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    }];
+    assert_eq!(
+      SessionManager::build_cookie_header_for_hosts(&specs, &[]),
+      ""
+    );
+    assert_eq!(
+      SessionManager::build_cookie_header_for_hosts(&specs, &["muse.ai".to_string()]),
+      "session=rahasia"
+    );
+    assert_eq!(
+      SessionManager::build_cookie_header_for_hosts(&specs, &["example.com".to_string()]),
+      ""
+    );
   }
 
   #[test]
@@ -2998,23 +3495,34 @@ mod backup_tests {
     );
     let payload = parse_backup_payload(&stored, "kata-sandi-benar").unwrap();
     assert_eq!(payload.accounts.len(), 1);
+    // Settings khusus perangkat tidak ikut berpindah.
+    let settings = payload.settings.as_ref().unwrap();
+    assert!(!settings.auto_approve);
+    assert!(settings.download_directory.is_none());
     assert_eq!(payload.accounts[0].auth_state, AuthState::LoggedOut);
     assert_eq!(payload.accounts[0].quota_percent, None);
     assert_eq!(payload.group_chats[0].messages[0].status, GroupReplyStatus::Error);
 
     let mut store = AccountsStoreFile::default();
-    apply_backup_payload(&mut store, payload, false);
+    store.settings.auto_approve = true;
+    let cleanup = apply_backup_payload(&mut store, payload, false);
     assert_eq!(store.accounts.len(), 1);
     assert_eq!(store.group_chats.len(), 1);
+    // Reset khusus perangkat berlaku juga mode gabung, dan akun
+    // pulihan masuk pending_cleanup sampai profile lama dibersihkan.
+    assert!(!store.settings.auto_approve);
+    assert_eq!(cleanup.len(), 1);
+    assert_eq!(store.pending_cleanup.len(), 1);
     // Gabung kedua kali tidak menduplikat.
     let payload = parse_backup_payload(&stored, "kata-sandi-benar").unwrap();
     apply_backup_payload(&mut store, payload, false);
     assert_eq!(store.accounts.len(), 1);
     assert_eq!(store.group_chats[0].messages.len(), 1);
-    // Timpa mengganti isi lokal.
+    // Timpa mengganti isi lokal tanpa mengosongkan pending_cleanup.
     store.accounts.clear();
     let payload = parse_backup_payload(&stored, "kata-sandi-benar").unwrap();
     apply_backup_payload(&mut store, payload, true);
     assert_eq!(store.accounts.len(), 1);
+    assert!(!store.pending_cleanup.is_empty());
   }
 }

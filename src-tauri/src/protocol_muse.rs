@@ -444,6 +444,28 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     None
   };
 
+  let resets_at = u
+    .get("resetsAt")
+    .or_else(|| u.get("resets_at"))
+    .and_then(|v| v.as_f64())
+    .filter(|ts| ts.is_finite() && *ts > 0.0);
+  let server_label = s
+    .get("usageRowValueLabel")
+    .or_else(|| s.get("usage_row_value_label"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|t| !t.is_empty());
+  // Kunci usage ada tetapi semua nilai kosong/null bukan data nyata:
+  // jangan fabrikasi detail "Kuota cukup" yang terlihat sukses.
+  let has_real_data = raw_pct.is_some_and(|p| p.is_finite())
+    || !state_str.trim().is_empty()
+    || !q_status.trim().is_empty()
+    || resets_at.is_some()
+    || server_label.is_some();
+  if !has_real_data {
+    return None;
+  }
+
   let raw_val = s
     .get("usageRowValueLabel")
     .or_else(|| s.get("usage_row_value_label"))
@@ -460,8 +482,13 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
       "已用尽".to_string()
     } else if q_status == "LOW" {
       "额度偏低".to_string()
+    } else if !state_str.trim().is_empty() {
+      state_str.trim().to_string()
+    } else if !q_status.trim().is_empty() {
+      q_status.trim().to_string()
     } else {
-      "Kuota cukup".to_string()
+      // Hanya reset yang nyata; subtext reset jadi nilai tampil.
+      String::new()
     }
   });
 
@@ -475,14 +502,15 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     .filter(|t| !t.is_empty())
     .map(ToString::to_string);
   if plan_subtext.is_none() {
-    if let Some(ts) = u
-      .get("resetsAt")
-      .or_else(|| u.get("resets_at"))
-      .and_then(|v| v.as_f64())
-    {
+    if let Some(ts) = resets_at {
       plan_subtext = format_muse_reset_epoch(ts);
     }
   }
+  let plan_value = if plan_value.is_empty() {
+    plan_subtext.clone().unwrap_or_default()
+  } else {
+    plan_value
+  };
 
   let topup_val = s
     .get("topupRowValueLabel")
@@ -7652,6 +7680,7 @@ async fn stream_muse_reply_core_ext(
               text: state.reply_text.clone(),
               media: state.media.take(),
               thread_url: None,
+              complete: state.saw_message_done || state.root_completed_bubbles > 0,
             }),
             state.captured_candidates,
           );
@@ -7839,6 +7868,7 @@ async fn stream_muse_reply_core_ext(
                 text: state.reply_text.clone(),
                 media: state.media.take(),
                 thread_url: None,
+                complete: state.saw_message_done || state.root_completed_bubbles > 0,
               }),
               state.captured_candidates,
             );
@@ -7848,6 +7878,7 @@ async fn stream_muse_reply_core_ext(
               text: "已拒绝 Muse 审批请求，任务已停止继续执行。".to_string(),
               media: Vec::new(),
               thread_url: None,
+              complete: true,
             }),
             state.captured_candidates,
           );
@@ -7899,6 +7930,7 @@ async fn stream_muse_reply_core_ext(
               text: state.reply_text.clone(),
               media: state.media.take(),
               thread_url: None,
+              complete: state.saw_message_done || state.root_completed_bubbles > 0,
             }),
             state.captured_candidates,
           );
@@ -7952,6 +7984,7 @@ async fn stream_muse_reply_core_ext(
                   text: state.reply_text,
                   media: state.media.take(),
                   thread_url: None,
+                  complete: state.saw_message_done || state.root_completed_bubbles > 0,
                 }),
                 state.captured_candidates,
               );
@@ -8281,6 +8314,7 @@ async fn stream_muse_reply_core_ext(
         text: state.reply_text.clone(),
         media: state.media.take(),
         thread_url: None,
+        complete: state.saw_message_done || state.root_completed_bubbles > 0,
       }),
       state.captured_candidates,
     )
@@ -8290,6 +8324,7 @@ async fn stream_muse_reply_core_ext(
         text: "已拒绝 Muse 审批请求，任务已停止继续执行。".to_string(),
         media: Vec::new(),
         thread_url: None,
+        complete: true,
       }),
       state.captured_candidates,
     )
@@ -8776,6 +8811,7 @@ pub async fn send_side_chat_prompt_with_title(
               text,
               media: Vec::new(),
               thread_url: None,
+              complete: true,
             });
           }
         }
@@ -9425,6 +9461,7 @@ pub async fn fetch_latest_muse_history_reply(
     text: state.reply_text,
     media: state.media.take(),
     thread_url: clean_sid.map(format_muse_session_thread_url),
+    complete: true,
   })
 }
 
@@ -9707,6 +9744,7 @@ pub async fn sync_session_reply_or_approval(
     text: state.reply_text.clone(),
     media: state.media.take(),
     thread_url: clean_sid.map(format_muse_session_thread_url),
+    complete: true,
   })
 }
 
@@ -12437,6 +12475,8 @@ mod tests {
 
   #[test]
   fn muse_space_preview_cache_registers_and_looks_up_html() {
+    let url =
+      register_muse_space_preview_html("<!doctype html><html><body>ok</body></html>".to_string());
     let token = url
       .rsplit('/')
       .next()
@@ -12646,6 +12686,31 @@ mod tests {
     apply_append(&mut state, Some("b1"), "你好，我是 Muse。有什么可以帮您？");
     apply_append(&mut state, Some("b2"), "你好，我是 Muse。有什么可以帮您？");
     assert_eq!(state.reply_text, "你好，我是 Muse。有什么可以帮您？");
+  }
+
+  #[test]
+  fn subscription_detail_requires_real_usage_data() {
+    // Kunci ada tetapi nilai kosong/null: bukan sukses palsu.
+    for v in [
+      serde_json::json!({"usage": {"state": null, "percentUsed": null}}),
+      serde_json::json!({"usage": {"state": "", "quotaStatus": "  "}}),
+      serde_json::json!({"usage": {}}),
+    ] {
+      assert!(map_muse_subscription_value(&v).is_none(), "{v}");
+    }
+    let (text, pct, detail) = map_muse_subscription_value(
+      &serde_json::json!({"usage": {"percentUsed": 12}}),
+    )
+    .unwrap();
+    assert_eq!(pct, Some(88));
+    assert_eq!(detail.plan_used_percent, Some(12));
+    assert_ne!(text.as_deref(), Some("Kuota cukup"));
+    // Label server saja adalah data nyata.
+    assert!(map_muse_subscription_value(&serde_json::json!({
+      "usage": {"state": "ACTIVE"},
+      "usageRowValueLabel": "Sisa 40 pesan"
+    }))
+    .is_some());
   }
 
   #[test]

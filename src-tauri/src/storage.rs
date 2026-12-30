@@ -299,6 +299,21 @@ pub struct QuotaDetail {
   pub extra_used_percent: Option<u8>,
 }
 
+impl crate::quota_sync::QuotaDetailLike for QuotaDetail {
+  fn has_real_data(&self) -> bool {
+    // plan_label saja tidak cukup: label fallback buatan klien.
+    let real_text = |t: &str| {
+      !t.trim().is_empty() && !crate::quota_sync::is_quota_placeholder(t)
+    };
+    // Subtext (mis. tanggal reset) sendirian bukan data kuota
+    // tampilable dan tidak boleh menyatakan sinkron sukses.
+    self.plan_used_percent.is_some_and(|p| p <= 100)
+      || self.extra_used_percent.is_some_and(|p| p <= 100)
+      || real_text(&self.plan_value)
+      || self.extra_value.as_deref().is_some_and(real_text)
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthState {

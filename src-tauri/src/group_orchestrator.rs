@@ -25,6 +25,10 @@ pub enum CommanderPlan {
   Dispatch {
     summary: String,
     tasks: Vec<CommanderDispatch>,
+    /// Baris dispatch yang tidak dijalankan (anggota tak dikenal/ambigu,
+    /// tugas kosong, melebihi cap). Wajib ditampilkan ke pengguna,
+    /// tidak boleh dibuang diam-diam.
+    rejected: Vec<String>,
   },
   FinalAnswer(String),
 }
@@ -301,7 +305,10 @@ pub fn build_commander_synthesis_instruction(
     };
     match res {
       Ok(txt) => {
-        let body: String = txt.trim().chars().take(2800).collect();
+        let mut body: String = txt.trim().chars().take(2800).collect();
+        if txt.trim().chars().count() > 2800 {
+          body.push_str("\n[hasil pekerja dipotong untuk sintesis]");
+        }
         let safe_body = neutralize_links_for_commander(&body);
         parts.push(format!("{header}\n{safe_body}"));
       }
@@ -411,16 +418,23 @@ fn match_worker<'a>(
   }
 
   let norm_clean = normalize_parens(clean);
-  if let Some(found) = workers.iter().find(|w| {
-    if w.key == *commander_key {
-      return false;
-    }
-    let tag = w.display_tag.trim().trim_start_matches('@');
-    !tag.is_empty()
-      && (tag.eq_ignore_ascii_case(clean)
-        || normalize_parens(tag).eq_ignore_ascii_case(&norm_clean))
-  }) {
-    return Some(found);
+  let tag_matches: Vec<&CommanderWorker> = workers
+    .iter()
+    .filter(|w| {
+      if w.key == *commander_key {
+        return false;
+      }
+      let tag = w.display_tag.trim().trim_start_matches('@');
+      !tag.is_empty()
+        && (tag.eq_ignore_ascii_case(clean)
+          || normalize_parens(tag).eq_ignore_ascii_case(&norm_clean))
+    })
+    .collect();
+  if tag_matches.len() == 1 {
+    return Some(tag_matches[0]);
+  }
+  if tag_matches.len() > 1 {
+    return None;
   }
 
   let base_candidate = strip_trailing_parens(clean);
@@ -444,13 +458,20 @@ fn match_worker<'a>(
     }
   }
 
-  // 2. Exact alias match
-  if let Some(found) = workers.iter().find(|w| {
-    w.key != *commander_key
-      && (w.alias.trim().eq_ignore_ascii_case(clean)
-        || w.alias.trim().eq_ignore_ascii_case(base_candidate))
-  }) {
-    return Some(found);
+  // 2. Exact alias match; alias duplikat ambigu, wajib tag disambiguasi.
+  let alias_matches: Vec<&CommanderWorker> = workers
+    .iter()
+    .filter(|w| {
+      w.key != *commander_key
+        && (w.alias.trim().eq_ignore_ascii_case(clean)
+          || w.alias.trim().eq_ignore_ascii_case(base_candidate))
+    })
+    .collect();
+  if alias_matches.len() == 1 {
+    return Some(alias_matches[0]);
+  }
+  if alias_matches.len() > 1 {
+    return None;
   }
 
   // 3. Unique prefix match (e.g. role name before "·" or partial unique prefix)
@@ -478,9 +499,13 @@ fn parse_directive_line<'a>(
   raw_line: &str,
   workers: &'a [CommanderWorker],
   commander_key: &AccountKey,
-) -> Option<(&'a CommanderWorker, String)> {
+) -> Option<Result<(&'a CommanderWorker, String), String>> {
   let after_list = strip_list_prefix(raw_line);
-  let s = after_list.trim_start_matches(['*', '_', '`']).trim_start();
+  // Baris diawali backtick adalah contoh inline-code, bukan dispatch.
+  if after_list.trim_start().starts_with('`') {
+    return None;
+  }
+  let s = after_list.trim_start_matches(['*', '_']).trim_start();
   if !(s.starts_with('@') || s.starts_with("协作者")) {
     return None;
   }
@@ -506,11 +531,20 @@ fn parse_directive_line<'a>(
     return None;
   }
 
-  let worker = match_worker(before, workers, commander_key, false)?;
   let after = s[colon_pos + colon_len..]
-    .trim_start_matches(['*', '_', '`'])
+    .trim_start_matches(['*', '_'])
     .trim();
-  Some((worker, after.to_string()))
+  let Some(worker) = match_worker(before, workers, commander_key, false) else {
+    return Some(Err(format!(
+      "dispatch ke {before} tidak dijalankan: anggota tidak dikenal, ambigu, atau bukan pekerja ronde ini"
+    )));
+  };
+  if after.is_empty() {
+    return Some(Err(format!(
+      "dispatch ke {before} tidak dijalankan: tugas kosong"
+    )));
+  }
+  Some(Ok((worker, after.to_string())))
 }
 
 fn extract_dispatch_fenced_block(reply: &str) -> Option<(&str, &str)> {
@@ -532,7 +566,7 @@ fn extract_dispatch_fenced_block(reply: &str) -> Option<(&str, &str)> {
     offset = body_offset + rel_end + 3;
   }
 
-  for target_lang in ["dispatch", "json", ""] {
+  for target_lang in ["dispatch"] {
     for (pos, lang, block) in fenced.iter().rev() {
       if lang == target_lang && serde_json::from_str::<DispatchEnvelope>(block).is_ok() {
         return Some((reply[..*pos].trim(), *block));
@@ -540,6 +574,35 @@ fn extract_dispatch_fenced_block(reply: &str) -> Option<(&str, &str)> {
     }
   }
   None
+}
+
+/// Tugas kedua untuk anggota sama digabung, bukan dibuang; melebihi cap
+/// masuk daftar rejected agar terlihat pengguna.
+fn push_dispatch(
+  tasks: &mut Vec<CommanderDispatch>,
+  rejected: &mut Vec<String>,
+  worker: &CommanderWorker,
+  instruction: String,
+) {
+  if let Some(existing) = tasks.iter_mut().find(|t| t.target_member == worker.key) {
+    existing.instruction.push('\n');
+    existing.instruction.push_str(&instruction);
+    return;
+  }
+  if tasks.len() >= MAX_DISPATCHES_PER_ROUND {
+    rejected.push(format!(
+      "dispatch ke {} tidak dijalankan: melebihi batas {MAX_DISPATCHES_PER_ROUND} tugas per ronde",
+      worker.display_tag
+    ));
+    return;
+  }
+  tasks.push(CommanderDispatch {
+    target_member: worker.key.clone(),
+    target_slot: worker.slot.clone(),
+    target_alias: worker.alias.clone(),
+    target_display_tag: worker.display_tag.clone(),
+    instruction,
+  });
 }
 
 pub fn parse_commander_plan(
@@ -553,7 +616,7 @@ pub fn parse_commander_plan(
   }
 
   let mut tasks: Vec<CommanderDispatch> = Vec::new();
-  let mut seen_keys: Vec<AccountKey> = Vec::new();
+  let mut rejected: Vec<String> = Vec::new();
 
   // Strategy 1: Structured JSON ```dispatch``` / ```json``` block
   if let Some((lead_text, json_block)) = extract_dispatch_fenced_block(trimmed) {
@@ -561,22 +624,18 @@ pub fn parse_commander_plan(
       for item in env.tasks {
         let inst = item.task.trim().to_string();
         if inst.is_empty() {
+          rejected.push(format!(
+            "dispatch ke {} tidak dijalankan: tugas kosong",
+            item.member.trim()
+          ));
           continue;
         }
-        if let Some(w) = match_worker(&item.member, workers, commander_key, true) {
-          if !seen_keys.contains(&w.key) {
-            seen_keys.push(w.key.clone());
-            tasks.push(CommanderDispatch {
-              target_member: w.key.clone(),
-              target_slot: w.slot.clone(),
-              target_alias: w.alias.clone(),
-              target_display_tag: w.display_tag.clone(),
-              instruction: inst,
-            });
-            if tasks.len() >= MAX_DISPATCHES_PER_ROUND {
-              break;
-            }
-          }
+        match match_worker(&item.member, workers, commander_key, true) {
+          Some(w) => push_dispatch(&mut tasks, &mut rejected, w, inst),
+          None => rejected.push(format!(
+            "dispatch ke {} tidak dijalankan: anggota tidak dikenal, ambigu, atau bukan pekerja ronde ini",
+            item.member.trim()
+          )),
         }
       }
       if !tasks.is_empty() {
@@ -587,7 +646,13 @@ pub fn parse_commander_plan(
           .filter(|s| !s.is_empty())
           .unwrap_or(lead_text)
           .to_string();
-        return CommanderPlan::Dispatch { summary, tasks };
+        return CommanderPlan::Dispatch { summary, tasks, rejected };
+      }
+      if !rejected.is_empty() {
+        return CommanderPlan::FinalAnswer(format!(
+          "{trimmed}\n\n[Dispatch tidak dijalankan]\n{}",
+          rejected.join("\n")
+        ));
       }
     }
   }
@@ -596,6 +661,7 @@ pub fn parse_commander_plan(
   let mut summary_lines: Vec<String> = Vec::new();
   let mut active_directive_open = false;
   let mut in_code_fence = false;
+  let mut in_example = false;
 
   for line in trimmed.lines() {
     let l = line.trim();
@@ -611,23 +677,37 @@ pub fn parse_commander_plan(
     }
     if l.is_empty() {
       active_directive_open = false;
+      in_example = false;
+      continue;
+    }
+    let lower = l.to_ascii_lowercase();
+    if lower.contains("contoh") || lower.contains("example") || l.contains("示例") || l.contains("例如") {
+      in_example = true;
+      active_directive_open = false;
+      summary_lines.push(l.to_string());
+      continue;
+    }
+    if l.starts_with('>') {
+      // Kutipan bukan dispatch.
+      active_directive_open = false;
+      summary_lines.push(l.to_string());
       continue;
     }
 
-    if let Some((w, body)) = parse_directive_line(l, workers, commander_key) {
-      active_directive_open = false;
-      if !seen_keys.contains(&w.key) && tasks.len() < MAX_DISPATCHES_PER_ROUND {
-        seen_keys.push(w.key.clone());
-        tasks.push(CommanderDispatch {
-          target_member: w.key.clone(),
-          target_slot: w.slot.clone(),
-          target_alias: w.alias.clone(),
-          target_display_tag: w.display_tag.clone(),
-          instruction: body,
-        });
-        active_directive_open = true;
+    if !in_example {
+      if let Some(directive) = parse_directive_line(l, workers, commander_key) {
+        active_directive_open = false;
+        match directive {
+          Ok((w, body)) => {
+            let before = tasks.len();
+            push_dispatch(&mut tasks, &mut rejected, w, body);
+            active_directive_open = tasks.len() > before
+              || tasks.iter().any(|t| t.target_member == w.key);
+          }
+          Err(reason) => rejected.push(reason),
+        }
+        continue;
       }
-      continue;
     }
 
     if active_directive_open {
@@ -645,14 +725,51 @@ pub fn parse_commander_plan(
     summary_lines.push(l.to_string());
   }
 
-  tasks.retain(|t| !t.instruction.trim().is_empty());
-
   if !tasks.is_empty() {
     return CommanderPlan::Dispatch {
       summary: summary_lines.join("\n"),
       tasks,
+      rejected,
     };
+  }
+  if !rejected.is_empty() {
+    return CommanderPlan::FinalAnswer(format!(
+      "{trimmed}\n\n[Dispatch tidak dijalankan]\n{}",
+      rejected.join("\n")
+    ));
   }
 
   CommanderPlan::FinalAnswer(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::providers::ProviderId;
+
+  fn worker(uuid: &str, slot: &str, alias: &str) -> CommanderWorker {
+    CommanderWorker {
+      key: AccountKey { provider_id: ProviderId::muse(), uuid: uuid.to_string() },
+      slot: slot.to_string(),
+      alias: alias.to_string(),
+      provider_short: "Muse".to_string(),
+      display_tag: alias.to_string(),
+      role: None,
+    }
+  }
+
+  #[test]
+  fn example_and_unknown_dispatches_are_not_executed_or_dropped_silently() {
+    let cmd = AccountKey { provider_id: ProviderId::muse(), uuid: "cmd".to_string() };
+    let workers = vec![worker("w1", "A", "Budi"), worker("w2", "B", "Budi")];
+    // Contoh dalam code fence / inline code tidak dieksekusi.
+    let plan = parse_commander_plan("Contoh:\n```\n@Budi: tugas contoh\n```\n`@Budi: contoh lain`", &workers, &cmd);
+    assert!(matches!(plan, CommanderPlan::FinalAnswer(_)));
+    // Alias duplikat ambigu + anggota tak dikenal: ditolak terlihat.
+    let plan = parse_commander_plan("@Budi: kerjakan\n@Hantu: kerjakan juga", &workers, &cmd);
+    match plan {
+      CommanderPlan::FinalAnswer(text) => assert!(text.contains("tidak dijalankan")),
+      _ => panic!("dispatch ambigu/tak dikenal tidak boleh dieksekusi"),
+    }
+  }
 }

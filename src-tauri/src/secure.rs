@@ -7,7 +7,7 @@
 //! data aplikasi — lebih lemah dari Keystore dan dicatat apa adanya di
 //! laporan. Kunci tidak pernah ditulis ke log/arsip.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -18,11 +18,18 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 
 pub type DataKey = [u8; 32];
 const ENC_PREFIX: &str = "enc:v1:";
-pub const PIN_ITERATIONS: u32 = 210_000;
+const ENC_PREFIX_V2: &str = "enc:v2:";
+/// OWASP PBKDF2-HMAC-SHA256. Backup/PIN lama 210k tetap terbaca;
+/// format baru selalu 600k dan iterasi sangat rendah ditolak.
+pub const PIN_ITERATIONS: u32 = 600_000;
+const MIN_KDF_ITERATIONS: u32 = 100_000;
+const MAX_KDF_ITERATIONS: u32 = 2_000_000;
+const MAX_PASSWORD_CHARS: usize = 1_024;
 const MAX_FAILED_BEFORE_BACKOFF: u32 = 5;
 
 pub fn encrypt_text(key: &DataKey, plaintext: &str) -> Result<String, String> {
@@ -40,7 +47,52 @@ pub fn encrypt_text(key: &DataKey, plaintext: &str) -> Result<String, String> {
 }
 
 pub fn is_encrypted(stored: &str) -> bool {
-  stored.starts_with(ENC_PREFIX)
+  stored.starts_with(ENC_PREFIX) || stored.starts_with(ENC_PREFIX_V2)
+}
+
+pub fn is_encrypted_v2(stored: &str) -> bool {
+  stored.starts_with(ENC_PREFIX_V2)
+}
+
+/// Enkripsi terikat konteks (AAD): ciphertext tidak bisa dipindah ke
+/// baris/owner lain tanpa gagal autentikasi GCM.
+pub fn encrypt_text_aad(key: &DataKey, aad: &str, plaintext: &str) -> Result<String, String> {
+  let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "MH-KEY-01".to_string())?;
+  let mut nonce = [0u8; 12];
+  OsRng.fill_bytes(&mut nonce);
+  let ciphertext = cipher
+    .encrypt(
+      Nonce::from_slice(&nonce),
+      Payload { msg: plaintext.as_bytes(), aad: aad.as_bytes() },
+    )
+    .map_err(|_| "MH-KEY-01".to_string())?;
+  Ok(format!(
+    "{ENC_PREFIX_V2}{}:{}",
+    B64.encode(nonce),
+    B64.encode(ciphertext)
+  ))
+}
+
+/// Dekripsi v2 wajib AAD sama; v1/plaintext lama diterima hanya untuk
+/// migrasi (ditulis ulang v2 saat database dibuka).
+pub fn decrypt_text_aad(key: &DataKey, aad: &str, stored: &str) -> Result<String, String> {
+  let Some(rest) = stored.strip_prefix(ENC_PREFIX_V2) else {
+    return decrypt_text(key, stored);
+  };
+  let (nonce_b64, ciphertext_b64) = rest.split_once(':').ok_or("MH-KEY-01")?;
+  let nonce = B64.decode(nonce_b64).map_err(|_| "MH-KEY-01")?;
+  let ciphertext = B64.decode(ciphertext_b64).map_err(|_| "MH-KEY-01")?;
+  if nonce.len() != 12 {
+    return Err("MH-KEY-01".to_string());
+  }
+  let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "MH-KEY-01".to_string())?;
+  let plain = cipher
+    .decrypt(
+      Nonce::from_slice(&nonce),
+      Payload { msg: ciphertext.as_slice(), aad: aad.as_bytes() },
+    )
+    .map_err(|_| "MH-KEY-01".to_string())?;
+  String::from_utf8(plain).map_err(|_| "MH-KEY-01".to_string())
 }
 
 /// Dekripsi payload; payload lama tanpa prefix dikembalikan apa adanya
@@ -76,11 +128,26 @@ pub fn load_or_create_key_file(directory: &Path) -> Result<DataKey, String> {
   std::fs::create_dir_all(directory).map_err(|_| "MH-KEY-01".to_string())?;
   let mut key = [0u8; 32];
   OsRng.fill_bytes(&mut key);
-  std::fs::write(&path, B64.encode(key)).map_err(|_| "MH-KEY-01".to_string())?;
+  // 0600 sejak file dibuat, bukan sesudah kunci tertulis.
+  let mut options = std::fs::OpenOptions::new();
+  options.write(true).create_new(true);
   #[cfg(unix)]
   {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+  }
+  let write_key = || -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = options.open(&path)?;
+    file.write_all(B64.encode(key).as_bytes())?;
+    file.sync_all()
+  };
+  if write_key().is_err() {
+    // Balapan dengan proses lain: baca kunci yang menang.
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+      return decode_data_key(&existing);
+    }
+    return Err("MH-KEY-01".to_string());
   }
   Ok(key)
 }
@@ -105,9 +172,12 @@ pub struct LockState {
   pub retry_after_secs: u64,
 }
 
-/// Backup terenkripsi password: PBKDF2-HMAC-SHA256 210k, salt acak,
+/// Backup terenkripsi password: PBKDF2-HMAC-SHA256 600k, salt acak,
 /// AES-256-GCM. Format JSON mandiri supaya bisa didekripsi di luar app.
 pub fn encrypt_with_password(password: &str, plaintext: &str) -> Result<String, String> {
+  if password.is_empty() || password.chars().count() > MAX_PASSWORD_CHARS {
+    return Err("MH-BACKUP-01".to_string());
+  }
   let mut salt = [0u8; 16];
   OsRng.fill_bytes(&mut salt);
   let key = hash_pin(password, &salt, PIN_ITERATIONS);
@@ -130,6 +200,9 @@ pub fn encrypt_with_password(password: &str, plaintext: &str) -> Result<String, 
 }
 
 pub fn decrypt_with_password(password: &str, stored: &str) -> Result<String, String> {
+  if password.is_empty() || password.chars().count() > MAX_PASSWORD_CHARS {
+    return Err("MH-BACKUP-01".to_string());
+  }
   let value: serde_json::Value =
     serde_json::from_str(stored).map_err(|_| "MH-BACKUP-01".to_string())?;
   if value.get("format").and_then(|v| v.as_str()) != Some("musehub-backup-v1") {
@@ -145,7 +218,7 @@ pub fn decrypt_with_password(password: &str, stored: &str) -> Result<String, Str
   let iterations = value
     .get("iterations")
     .and_then(|v| v.as_u64())
-    .filter(|&n| n > 0 && n <= 1_000_000)
+    .filter(|&n| n >= u64::from(MIN_KDF_ITERATIONS) && n <= u64::from(MAX_KDF_ITERATIONS))
     .ok_or("MH-BACKUP-01")? as u32;
   let salt = field("salt")?;
   if salt.len() < 8 || salt.len() > 64 {
@@ -173,7 +246,10 @@ pub struct AppLock {
   path: PathBuf,
   key: DataKey,
   record: Mutex<Option<LockRecord>>,
-  locked: AtomicBool,
+  locked: Arc<AtomicBool>,
+  /// File PIN ada tetapi rusak/tidak terbaca: tetap terkunci, bukan
+  /// dianggap "belum ada PIN". Pemulihan hanya reset data aplikasi.
+  corrupt: bool,
 }
 
 fn now_ms() -> u64 {
@@ -203,16 +279,32 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 impl AppLock {
   pub fn load(directory: &Path, key: DataKey) -> Self {
     let path = directory.join("app-lock.json");
-    let record = std::fs::read_to_string(&path)
-      .ok()
-      .and_then(|stored| decrypt_text(&key, &stored).ok())
-      .and_then(|plain| serde_json::from_str::<LockRecord>(&plain).ok());
-    let locked = record.is_some();
+    // Bedakan "belum ada PIN" (file tidak ada) dari file korup:
+    // korup = terkunci + error, tidak pernah terbuka diam-diam.
+    let (record, corrupt) = match std::fs::read_to_string(&path) {
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
+      Err(_) => (None, true),
+      Ok(stored) => {
+        let parsed = is_encrypted(&stored)
+          .then(|| decrypt_text(&key, &stored).ok())
+          .flatten()
+          .and_then(|plain| serde_json::from_str::<LockRecord>(&plain).ok())
+          .filter(|r| {
+            (MIN_KDF_ITERATIONS..=MAX_KDF_ITERATIONS).contains(&r.iterations)
+              && B64.decode(&r.salt_b64).is_ok_and(|s| !s.is_empty())
+              && B64.decode(&r.hash_b64).is_ok_and(|h| h.len() == 32)
+          });
+        let corrupt = parsed.is_none();
+        (parsed, corrupt)
+      }
+    };
+    let locked = record.is_some() || corrupt;
     Self {
       path,
       key,
       record: Mutex::new(record),
-      locked: AtomicBool::new(locked),
+      locked: Arc::new(AtomicBool::new(locked)),
+      corrupt,
     }
   }
 
@@ -221,7 +313,31 @@ impl AppLock {
       Some(record) => {
         let plain = serde_json::to_string(record).map_err(|_| "MH-LOCK-07")?;
         let stored = encrypt_text(&self.key, &plain)?;
-        std::fs::write(&self.path, stored).map_err(|_| "MH-LOCK-07".to_string())
+        // Tulis atomik: temp di folder sama + fsync + rename, supaya
+        // crash di tengah tulis tidak menghasilkan file PIN korup.
+        let tmp = self.path.with_extension("json.tmp");
+        let write_tmp = || -> std::io::Result<()> {
+          use std::io::Write;
+          let mut file = std::fs::File::create(&tmp)?;
+          #[cfg(unix)]
+          {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+          }
+          file.write_all(stored.as_bytes())?;
+          file.sync_all()
+        };
+        if write_tmp().is_err() || std::fs::rename(&tmp, &self.path).is_err() {
+          let _ = std::fs::remove_file(&tmp);
+          return Err("MH-LOCK-07".to_string());
+        }
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+          if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+          }
+        }
+        Ok(())
       }
       None => match std::fs::remove_file(&self.path) {
         Ok(()) => Ok(()),
@@ -238,7 +354,7 @@ impl AppLock {
       .map(|r| r.locked_until_ms.saturating_sub(now_ms()).div_ceil(1000))
       .unwrap_or(0);
     LockState {
-      pin_set: record.is_some(),
+      pin_set: record.is_some() || self.corrupt,
       locked: self.locked.load(Ordering::SeqCst),
       biometric_enabled: record.as_ref().is_some_and(|r| r.biometric_enabled),
       retry_after_secs,
@@ -247,6 +363,11 @@ impl AppLock {
 
   pub fn is_locked(&self) -> bool {
     self.locked.load(Ordering::SeqCst)
+  }
+
+  /// Flag bersama untuk cek ulang tepat sebelum notifikasi tampil.
+  pub fn locked_flag(&self) -> Arc<AtomicBool> {
+    Arc::clone(&self.locked)
   }
 
   pub fn ensure_unlocked(&self) -> Result<(), String> {
@@ -305,9 +426,13 @@ impl AppLock {
   }
 
   pub fn unlock_with_pin(&self, pin: &str) -> Result<LockState, String> {
+    if self.corrupt {
+      return Err("MH-LOCK-07".to_string());
+    }
     let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
     let Some(record) = guard.as_mut() else {
       self.locked.store(false, Ordering::SeqCst);
+      drop(guard);
       return Ok(self.state());
     };
     match Self::verify_pin(record, pin)? {
@@ -331,6 +456,9 @@ impl AppLock {
   /// lalu record + file app-lock.json dihapus dan tidak terkunci.
   /// Tanpa PIN sudah mati: idempoten Ok.
   pub fn disable_with_pin(&self, pin: &str) -> Result<LockState, String> {
+    if self.corrupt {
+      return Err("MH-LOCK-07".to_string());
+    }
     let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
     let Some(record) = guard.as_mut() else {
       self.locked.store(false, Ordering::SeqCst);
@@ -356,6 +484,9 @@ impl AppLock {
 
   /// Matikan kunci sesudah prompt biometrik Android sukses.
   pub fn disable_verified(&self) -> Result<LockState, String> {
+    if self.corrupt {
+      return Err("MH-LOCK-07".to_string());
+    }
     let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(record) = guard.as_ref() {
       if !record.biometric_enabled {
@@ -386,6 +517,9 @@ impl AppLock {
 
   pub fn unlock_with_biometric(&self) -> Result<LockState, String> {
     // Dipanggil hanya setelah prompt biometrik Android sukses.
+    if self.corrupt {
+      return Err("MH-LOCK-07".to_string());
+    }
     let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(record) = guard.as_mut() {
       if !record.biometric_enabled {
@@ -396,13 +530,17 @@ impl AppLock {
       let snapshot = record.clone();
       drop(guard);
       self.persist(&Some(snapshot))?;
+    } else {
+      drop(guard);
     }
     self.locked.store(false, Ordering::SeqCst);
     Ok(self.state())
   }
 
   pub fn lock(&self) -> LockState {
-    if self.record.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if self.corrupt
+      || self.record.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    {
       self.locked.store(true, Ordering::SeqCst);
     }
     self.state()
@@ -474,6 +612,61 @@ mod tests {
     // Restart: tidak pinSet dan tidak terkunci.
     let reopened = AppLock::load(&dir, key);
     assert!(!reopened.state().pin_set && !reopened.is_locked());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn corrupt_pin_record_stays_locked_not_open() {
+    let dir = std::env::temp_dir().join(format!("musehub-corrupt-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = [5u8; 32];
+    for isi in ["bukan-json", "{\"saltB64\":\"x\"}", "enc:v1:rusak:rusak"] {
+      std::fs::write(dir.join("app-lock.json"), isi).unwrap();
+      let lock = AppLock::load(&dir, key);
+      assert!(lock.state().pin_set, "{isi}");
+      assert!(lock.is_locked(), "{isi}");
+      assert_eq!(lock.unlock_with_pin("123456").unwrap_err(), "MH-LOCK-07");
+      assert_eq!(lock.unlock_with_biometric().unwrap_err(), "MH-LOCK-07");
+      assert_eq!(lock.disable_with_pin("123456").unwrap_err(), "MH-LOCK-07");
+      assert!(lock.set_pin("123456", false).is_err());
+      assert!(lock.is_locked());
+    }
+    // File tidak ada = memang belum ada PIN, tidak terkunci.
+    std::fs::remove_file(dir.join("app-lock.json")).unwrap();
+    let lock = AppLock::load(&dir, key);
+    assert!(!lock.state().pin_set && !lock.is_locked());
+    // Tulis atomik tidak meninggalkan file temp.
+    lock.set_pin("123456", false).unwrap();
+    assert!(!dir.join("app-lock.json.tmp").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn aad_binds_ciphertext_to_context_and_low_kdf_rejected() {
+    let key = [7u8; 32];
+    let stored = encrypt_text_aad(&key, "messages\u{0}group:g1\u{0}m1", "isi").unwrap();
+    assert!(is_encrypted_v2(&stored));
+    assert_eq!(
+      decrypt_text_aad(&key, "messages\u{0}group:g1\u{0}m1", &stored).unwrap(),
+      "isi"
+    );
+    assert!(decrypt_text_aad(&key, "messages\u{0}group:g2\u{0}m1", &stored).is_err());
+    let backup = encrypt_with_password("password-benar", "{}").unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&backup).unwrap();
+    value["iterations"] = serde_json::json!(1);
+    assert!(decrypt_with_password("password-benar", &value.to_string()).is_err());
+    assert!(encrypt_with_password(&"x".repeat(2_000), "{}").is_err());
+  }
+
+  #[test]
+  fn unlock_without_pin_record_does_not_deadlock() {
+    let dir = std::env::temp_dir().join(format!("musehub-nopin-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = AppLock::load(&dir, [6u8; 32]);
+    assert!(!lock.unlock_with_pin("123456").unwrap().locked);
+    assert!(!lock.unlock_with_biometric().unwrap().locked);
     let _ = std::fs::remove_dir_all(&dir);
   }
 

@@ -937,6 +937,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             ""
                         }
                         if (host.isEmpty()) continue
+                        // Tegakkan allowedHosts di plugin sendiri (fail-closed).
+                        if (allowedSet.none { host == it || host.endsWith(".$it") }) continue
                         val isRootAllowed = allowedSet.contains(host)
                         val parentRoot = if (!isRootAllowed) {
                             allowedSet.firstOrNull { root -> host.endsWith(".$root") }
@@ -970,8 +972,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                                 put("domain", exportedDomain)
                                 put("path", "/")
                                 put("secure", u.startsWith("https://", ignoreCase = true))
+                                // CookieManager tidak mengekspos HttpOnly/expiry;
+                                // jangan karang maxAge. httpOnly=false di sini
+                                // berarti "tidak diketahui", bukan kepastian.
                                 put("httpOnly", false)
-                                put("maxAgeSecs", 604800L)
                             }
                             arr.put(item)
                         }

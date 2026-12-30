@@ -45,12 +45,17 @@ pub struct ProviderInfo {
 #[derive(Debug, Clone)]
 pub struct ProviderSpec {
   pub info: ProviderInfo,
+  /// Host yang boleh dibuka WebView (navigasi login/SSO/embeds).
   pub allowed_hosts: Vec<String>,
+  /// Host yang cookienya boleh dikirim ke protokol Muse. Sengaja jauh
+  /// lebih sempit dari allowed_hosts: cookie facebook/instagram/
+  /// whatsapp/youtube/apple tidak pernah ikut ke muse.ai.
+  pub protocol_cookie_hosts: Vec<String>,
 }
 
 impl ProviderSpec {
   pub fn cookie_hosts(&self) -> Vec<String> {
-    self.allowed_hosts.clone()
+    self.protocol_cookie_hosts.clone()
   }
 }
 
@@ -105,6 +110,8 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
     .iter()
     .map(ToString::to_string)
     .collect(),
+    // muse.ai mencakup www.muse.ai lewat pencocokan subdomain.
+    protocol_cookie_hosts: vec!["muse.ai".to_string()],
   }]
 }
 
@@ -125,11 +132,12 @@ pub enum NavigationDecision {
 }
 
 pub fn host_matches(host: &str, domain: &str) -> bool {
-  if host.eq_ignore_ascii_case(domain) {
-    return true;
+  let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+  let domain = domain.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+  if host.is_empty() || domain.is_empty() {
+    return false;
   }
-  let suffix = format!(".{}", domain.to_ascii_lowercase());
-  host.to_ascii_lowercase().ends_with(&suffix)
+  host == domain || host.ends_with(&format!(".{domain}"))
 }
 
 pub(crate) const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
@@ -199,4 +207,24 @@ pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {
     .callback_origins
     .iter()
     .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn protocol_cookie_hosts_only_muse_navigation_stays_wide() {
+    let spec = resolve_provider(&ProviderId::muse()).unwrap();
+    assert_eq!(spec.cookie_hosts(), vec!["muse.ai".to_string()]);
+    assert!(!host_matches("", ""));
+    assert!(!host_matches("muse.ai", ""));
+    assert!(host_matches("www.muse.ai.", "muse.ai"));
+    for other in ["facebook.com", "instagram.com", "whatsapp.com", "youtube.com",
+                  "appleid.apple.com", "meta.com", "meta.ai"] {
+      assert!(!spec.cookie_hosts().iter().any(|h| host_matches(other, h)), "{other}");
+      // Navigasi WebView tetap boleh membuka host login/SSO tersebut.
+      assert!(spec.allowed_hosts.iter().any(|h| h == other), "{other}");
+    }
+  }
 }

@@ -1,6 +1,29 @@
 use super::*;
 
+/// Label jujur Stop: hanya berhenti di aplikasi; turn yang sudah
+/// terkirim ke server tidak bisa dibatalkan dari sini dan mungkin
+/// masih berjalan/memakai kuota. Sentinel ini juga penanda guard.
+pub(crate) const GROUP_STOPPED_ERROR: &str =
+  "Dihentikan di aplikasi; proses di server mungkin masih berjalan dan memakai kuota (已手动停止接力)";
+
+/// Batas total lampiran grup di backend (sebelum decode), sama UI.
+pub(crate) const MAX_GROUP_ATTACHMENT_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
+
+pub(super) struct GroupDispatch {
+  pub participants: Vec<(AccountKey, String, Option<ProviderId>)>,
+  pub jobs: Vec<(AccountKey, String, Option<ProviderId>)>,
+}
+
 impl SessionManager {
+  pub(crate) fn is_group_stop_error(error: Option<&str>) -> bool {
+    error.is_some_and(|e| e == GROUP_STOPPED_ERROR || e == "已手动停止接力")
+  }
+
+  /// Token batal per pesan grup (Stop/hapus/logout/clear).
+  pub(crate) fn group_turn_cancelled(group_id: &str, msg_id: &str) -> bool {
+    crate::group_transport::is_group_turn_cancelled(group_id, msg_id)
+  }
+
   pub(super) async fn update_group_message_approval_state(
     &self,
     app: &AppHandle,
@@ -27,14 +50,36 @@ impl SessionManager {
         matches!(task.kind, GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary)
           && message.hop_depth < task.commander_round_limit.unwrap_or(group.max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS))
           && message.sender.as_ref().is_some_and(|commander| {
-            let workers = Self::commander_workers(&locked, group_index, commander);
+            let workers = Self::commander_workers_for_round(
+              &locked,
+              group_index,
+              commander,
+              &message.task.as_ref().map(|t| t.user_msg_id.clone()).unwrap_or_default(),
+            );
             matches!(crate::group_orchestrator::parse_commander_plan(
               content_opt.as_deref().unwrap_or(&message.content), &workers, commander,
             ), crate::group_orchestrator::CommanderPlan::Dispatch { .. })
           })
       });
       let m = &mut locked.store.group_chats[group_index].messages[message_index];
-      if m.status == GroupReplyStatus::Error && m.error.as_deref() == Some("已手动停止接力") {
+      // Guard terminal grup + token batal: pesan yang sudah dibatalkan
+      // atau terminal tidak boleh dihidupkan lagi oleh watcher/stream/
+      // failover yang terlambat. Pengecualian sempit: Done->Done
+      // (finalisasi teks/media) dan Error/NeedsAuth->Done hasil sinkron
+      // pemulihan, keduanya hanya bila tidak dibatalkan.
+      let cancelled = Self::group_turn_cancelled(group_id, msg_id)
+        || (m.status == GroupReplyStatus::Error && Self::is_group_stop_error(m.error.as_deref()));
+      if cancelled {
+        return false;
+      }
+      let transition_allowed = match m.status {
+        GroupReplyStatus::Done => status == GroupReplyStatus::Done,
+        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth => {
+          status == GroupReplyStatus::Done || status == m.status
+        }
+        _ => true,
+      };
+      if !transition_allowed {
         return false;
       }
       let prev_status = m.status;
@@ -315,73 +360,188 @@ impl SessionManager {
     }
   }
 
+  /// Rentang byte yang bukan routing: blok kode berpagar (``` / ~~~),
+  /// baris kutipan (> ...), inline code (`...`), dan URL. Mention di
+  /// dalamnya contoh/kutipan/tautan, bukan perintah ke anggota.
+  fn ignored_routing_ranges(content: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut in_fence = false;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+      let trimmed = line.trim_start();
+      let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+      if is_fence || in_fence || trimmed.starts_with('>') {
+        ranges.push((offset, offset + line.len()));
+      }
+      if is_fence {
+        in_fence = !in_fence;
+      }
+      offset += line.len();
+    }
+    // Inline code span di luar fence.
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+      if bytes[i] == b'`' && !ranges.iter().any(|(a, b)| i >= *a && i < *b) {
+        let mut ticks = 0usize;
+        while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+          ticks += 1;
+        }
+        let closer = "`".repeat(ticks);
+        if let Some(rel) = content[i + ticks..].find(&closer) {
+          let end = i + ticks + rel + ticks;
+          ranges.push((i, end));
+          i = end;
+          continue;
+        }
+        i += ticks;
+        continue;
+      }
+      i += 1;
+    }
+    // URL: @ di dalamnya (mis. https://x/@user) bukan mention.
+    for scheme in ["https://", "http://", "www."] {
+      let mut from = 0usize;
+      while let Some(rel) = content[from..].to_ascii_lowercase().find(scheme) {
+        let start = from + rel;
+        let end = content[start..]
+          .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | ')' | ']'))
+          .map(|e| start + e)
+          .unwrap_or(content.len());
+        ranges.push((start, end));
+        from = end.max(start + scheme.len());
+      }
+    }
+    ranges
+  }
+
+  fn is_mention_all_keyword(word: &str) -> bool {
+    ["all", "semua", "everyone"]
+      .iter()
+      .any(|kw| word.eq_ignore_ascii_case(kw))
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn parse_at_mentions(
     content: &str,
     members: &[(AccountKey, String)],
   ) -> (bool, Vec<AccountKey>) {
-    let sorted_aliases = Self::build_member_mention_tokens(members);
+    Self::parse_at_mentions_checked(content, members, members)
+      .unwrap_or((false, Vec::new()))
+  }
 
-    let mut mentioned = Vec::new();
+  /// Parser mention satu sumber kebenaran. `members` = semua anggota
+  /// grup, `eligible` = yang boleh menerima pesan sekarang. Mention
+  /// typo / anggota logout-tidak eligible / alias ambigu adalah error,
+  /// bukan fallback diam-diam ke semua/pertama. Mention di blok kode,
+  /// inline code, kutipan, dan URL diabaikan.
+  pub(super) fn parse_at_mentions_checked(
+    content: &str,
+    members: &[(AccountKey, String)],
+    eligible: &[(AccountKey, String)],
+  ) -> Result<(bool, Vec<AccountKey>), String> {
+    let sorted_aliases = Self::build_member_mention_tokens(members);
+    let ignored = Self::ignored_routing_ranges(content);
+    let mut mention_all = false;
+    let mut mentioned: Vec<AccountKey> = Vec::new();
+
+    let mut push_checked = |key: &AccountKey, token: &str, mentioned: &mut Vec<AccountKey>| -> Result<(), String> {
+      let same_token: Vec<&AccountKey> = sorted_aliases
+        .iter()
+        .filter(|(_, t)| t.eq_ignore_ascii_case(token))
+        .map(|(k, _)| *k)
+        .collect();
+      if same_token.len() > 1 {
+        let options: Vec<String> = members
+          .iter()
+          .filter(|(k, _)| same_token.contains(&k))
+          .map(|(k, a)| format!("@{}", Self::format_disambiguated_member_mention_token(k, a, members)))
+          .collect();
+        return Err(format!(
+          "Mention @{token} ambigu untuk beberapa anggota; pakai salah satu: {}",
+          options.join(", ")
+        ));
+      }
+      if !eligible.iter().any(|(ek, _)| ek == key) {
+        let alias = members
+          .iter()
+          .find(|(k, _)| k == key)
+          .map(|(_, a)| a.clone())
+          .unwrap_or_else(|| token.to_string());
+        return Err(format!(
+          "Anggota @{alias} sedang tidak bisa menerima pesan (belum login/logout/tidak tersedia); pesan tidak dikirim ke anggota lain"
+        ));
+      }
+      if !mentioned.contains(key) {
+        mentioned.push(key.clone());
+      }
+      Ok(())
+    };
+
     for (idx, ch) in content.char_indices() {
-      if ch != '@' {
+      if ch != '@' || ignored.iter().any(|(a, b)| idx >= *a && idx < *b) {
         continue;
       }
       if idx > 0
         && content[..idx]
           .chars()
           .next_back()
-          .is_some_and(|prev| prev.is_ascii_alphanumeric())
+          .is_some_and(|prev| prev.is_ascii_alphanumeric() || prev == '.' || prev == '_')
       {
         continue;
       }
       let after = &content[idx + 1..];
-      if let Some((open_ch, close_ch)) = after
-        .chars()
-        .next()
-        .and_then(|c| match c {
-          '「' => Some(('「', '」')),
-          '『' => Some(('『', '』')),
-          _ => None,
-        })
-      {
+      // Bentuk kurung @「Nama」.
+      if let Some((open_ch, close_ch)) = after.chars().next().and_then(|c| match c {
+        '「' => Some(('「', '」')),
+        '『' => Some(('『', '』')),
+        _ => None,
+      }) {
         let open_len = open_ch.len_utf8();
         if let Some(close_rel) = after[open_len..].find(close_ch) {
           let inner = &after[open_len..open_len + close_rel];
           if !inner.is_empty() && inner.chars().count() <= 80 && !inner.contains('\n') {
-            if inner == "全体成员"
-              || inner == "全体"
-              || inner == "所有人"
-              || inner.eq_ignore_ascii_case("all")
+            if inner == "全体成员" || inner == "全体" || inner == "所有人"
+              || Self::is_mention_all_keyword(inner)
             {
-              return (true, Vec::new());
+              mention_all = true;
+              continue;
             }
-            for (key, alias) in &sorted_aliases {
-              if inner.eq_ignore_ascii_case(alias) {
-                if !mentioned.contains(*key) {
-                  mentioned.push((*key).clone());
-                }
-                break;
+            match sorted_aliases.iter().find(|(_, alias)| inner.eq_ignore_ascii_case(alias)) {
+              Some((key, token)) => {
+                let (key, token) = ((*key).clone(), token.clone());
+                push_checked(&key, &token, &mut mentioned)?;
+              }
+              None => {
+                return Err(format!(
+                  "Mention @{inner} tidak dikenal di grup ini; periksa ejaan atau pilih anggota dari daftar"
+                ));
               }
             }
             continue;
           }
         }
       }
-      if after.starts_with("全体成员")
-        || after.starts_with("全体")
-        || after.starts_with("所有人")
-      {
-        return (true, Vec::new());
+      if after.starts_with("全体成员") || after.starts_with("全体") || after.starts_with("所有人") {
+        mention_all = true;
+        continue;
       }
-      if let Some(end) = Self::starts_with_ignore_case(after, "all") {
-        if !after[end..]
-          .chars()
-          .next()
-          .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
-        {
-          return (true, Vec::new());
+      let mut matched = false;
+      for kw in ["all", "semua", "everyone"] {
+        if let Some(end) = Self::starts_with_ignore_case(after, kw) {
+          if !after[end..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
+          {
+            mention_all = true;
+            matched = true;
+            break;
+          }
         }
+      }
+      if matched {
+        continue;
       }
       for (key, alias) in &sorted_aliases {
         if let Some(end) = Self::starts_with_ignore_case(after, alias) {
@@ -397,14 +557,30 @@ impl SessionManager {
           {
             continue;
           }
-          if !mentioned.contains(*key) {
-            mentioned.push((*key).clone());
-          }
+          let (key, token) = ((*key).clone(), alias.clone());
+          push_checked(&key, &token, &mut mentioned)?;
+          matched = true;
           break;
         }
       }
+      if matched {
+        continue;
+      }
+      // Token @... yang tidak cocok anggota mana pun = typo/bukan
+      // anggota: error, bukan fallback. "@" tanpa token diabaikan.
+      let token: String = after
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ':' | '，' | '。' | '、' | '：' | '；' | '！' | '？' | ')' | '）' | ']' | '】' | '"' | '\''))
+        .collect();
+      let token = token.trim_end_matches(['.', '!', '?']);
+      if !token.is_empty() {
+        let shown: String = token.chars().take(40).collect();
+        return Err(format!(
+          "Mention @{shown} tidak dikenal di grup ini; periksa ejaan atau pilih anggota dari daftar"
+        ));
+      }
     }
-    (false, mentioned)
+    Ok((mention_all, mentioned))
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -414,6 +590,7 @@ impl SessionManager {
       .map(|(_, tok)| tok)
       .collect();
 
+    let ignored = Self::ignored_routing_ranges(content);
     let mut out = String::with_capacity(content.len());
     let mut cursor = 0usize;
     while cursor < content.len() {
@@ -421,7 +598,7 @@ impl SessionManager {
       let Some(ch) = rest.chars().next() else {
         break;
       };
-      if ch != '@' {
+      if ch != '@' || ignored.iter().any(|(a, b)| cursor >= *a && cursor < *b) {
         out.push(ch);
         cursor += ch.len_utf8();
         continue;
@@ -455,7 +632,7 @@ impl SessionManager {
             let is_known = inner == "全体成员"
               || inner == "所有人"
               || inner == "全体"
-              || inner.eq_ignore_ascii_case("all")
+              || Self::is_mention_all_keyword(inner)
               || sorted_aliases.iter().any(|alias| inner.eq_ignore_ascii_case(alias));
             if is_known {
               matched_len = Some(open_len + close_rel + close_ch.len_utf8());
@@ -472,13 +649,16 @@ impl SessionManager {
         }
       }
       if matched_len.is_none() {
-        if let Some(end) = Self::starts_with_ignore_case(after, "all") {
-          if !after[end..]
-            .chars()
-            .next()
-            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
-          {
-            matched_len = Some(end);
+        for kw in ["all", "semua", "everyone"] {
+          if let Some(end) = Self::starts_with_ignore_case(after, kw) {
+            if !after[end..]
+              .chars()
+              .next()
+              .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
+            {
+              matched_len = Some(end);
+              break;
+            }
           }
         }
       }
@@ -886,12 +1066,125 @@ impl SessionManager {
     Ok(Self::snapshot_from_locked(&locked))
   }
 
+  /// Batalkan semua turn aktif satu grup (Stop/hapus/clear): token
+  /// batal per pesan + versi stop grup, status jujur, interaksi
+  /// webview ditolak, watcher media dibatalkan. Turn yang sudah
+  /// terkirim ke server tidak bisa ditarik; labelnya menyatakan itu.
+  pub(crate) async fn cancel_group_turns_for_group(&self, group_id: &str) -> Vec<String> {
+    self.bump_group_stop_version(group_id);
+    let stopped_msg_ids: Vec<String> = {
+      let mut locked = self.inner.lock().await;
+      let mut ids = Vec::new();
+      if let Some(group) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        let ts = now_ms();
+        for msg in &mut group.messages {
+          if msg.role == "assistant"
+            && matches!(
+              msg.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+                | GroupReplyStatus::WaitingApproval
+            )
+          {
+            crate::group_transport::cancel_group_turn(group_id, &msg.id);
+            ids.push(msg.id.clone());
+            msg.status = GroupReplyStatus::Error;
+            msg.error = Some(GROUP_STOPPED_ERROR.to_string());
+            msg.pending_approval = None;
+            if let Some(task) = msg.task.as_mut() {
+              task.submission_unconfirmed = false;
+            }
+          }
+        }
+        for card in &mut group.task_cards {
+          if card.status == GroupTaskCardStatus::InProgress {
+            card.status = GroupTaskCardStatus::Blocked;
+            card.last_error = Some(GROUP_STOPPED_ERROR.to_string());
+            card.updated_at_ms = ts;
+          }
+        }
+        locked.persist_or_notify(MessageWrites::All);
+      }
+      ids
+    };
+    if let Ok(mut map) = self.group_webview_interactions.lock() {
+      for mid in &stopped_msg_ids {
+        if let Some(tx) = map.remove(mid) {
+          let _ = tx.send(("deny".to_string(), None));
+        }
+      }
+    }
+    self.cancel_group_muse_watchers_for_group(group_id);
+    stopped_msg_ids
+  }
+
+  /// Batalkan turn aktif milik satu akun di semua grup (hapus/logout/
+  /// clear akun). Dipanggil jalur akun sebelum sesi dibersihkan;
+  /// ronde anggota lain tidak ikut dibatalkan.
+  pub(crate) async fn cancel_group_turns_for_account(&self, app: &AppHandle, key: &AccountKey) {
+    let base = base_account_key(key);
+    let (stopped, snap) = {
+      let mut locked = self.inner.lock().await;
+      let mut stopped: Vec<(String, String)> = Vec::new();
+      for group in &mut locked.store.group_chats {
+        for msg in &mut group.messages {
+          let from_account = msg
+            .sender
+            .as_ref()
+            .is_some_and(|sender| base_account_key(sender) == base);
+          if from_account
+            && msg.role == "assistant"
+            && matches!(
+              msg.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+                | GroupReplyStatus::WaitingApproval
+            )
+          {
+            crate::group_transport::cancel_group_turn(&group.id, &msg.id);
+            stopped.push((group.id.clone(), msg.id.clone()));
+            msg.status = GroupReplyStatus::Error;
+            msg.error = Some(
+              "Turn dibatalkan karena akun keluar/dihapus; proses di server mungkin masih berjalan"
+                .to_string(),
+            );
+            msg.pending_approval = None;
+          }
+        }
+      }
+      if !stopped.is_empty() {
+        locked.persist_or_notify(MessageWrites::All);
+      }
+      (stopped, Self::snapshot_from_locked(&locked))
+    };
+    if stopped.is_empty() {
+      return;
+    }
+    if let Ok(mut map) = self.group_webview_interactions.lock() {
+      for (_, mid) in &stopped {
+        if let Some(tx) = map.remove(mid) {
+          let _ = tx.send(("deny".to_string(), None));
+        }
+      }
+    }
+    let mut groups_seen: Vec<String> = Vec::new();
+    for (gid, _) in &stopped {
+      if !groups_seen.contains(gid) {
+        groups_seen.push(gid.clone());
+        self.cancel_group_muse_watchers_for_group(gid);
+      }
+    }
+    self.emit_snapshot(app, &snap);
+  }
+
   pub async fn delete_group_chat(
     &self,
     app: &AppHandle,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
-    self.bump_group_stop_version(&group_id);
+    self.cancel_group_turns_for_group(&group_id).await;
     let (snap, next_title, is_group_view, removed_msgs) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
@@ -940,7 +1233,7 @@ impl SessionManager {
         }
       }
     }
-    self.cancel_group_muse_watchers_for_group(&group_id);
+    crate::group_transport::forget_group_turn_cancels(&group_id);
     if is_group_view {
       Self::set_group_window_title(app, next_title.as_deref());
     }
@@ -979,9 +1272,26 @@ impl SessionManager {
     let prev_allow_return = locked.store.group_chats[idx].allow_relay_return;
     let prev_revisits = locked.store.group_chats[idx].max_revisits_per_member;
 
+    if locked.store.group_chats[idx].messages.iter().any(|m| {
+      m.role == "assistant"
+        && matches!(
+          m.status,
+          GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::WaitingApproval
+        )
+    }) {
+      return Err(
+        "Mode grup tidak bisa diganti saat ronde berjalan; tunggu selesai atau tekan Berhenti dulu"
+          .to_string(),
+      );
+    }
     let next_commander = if let Some(raw_cmd) = commander {
-      Self::normalize_group_member_key(&raw_cmd)
+      let key = Self::normalize_group_member_key(&raw_cmd)
         .filter(|k| locked.store.group_chats[idx].members.contains(k))
+        .ok_or_else(|| "Komandan terpilih bukan anggota grup ini".to_string())?;
+      Some(key)
     } else if workflow_mode == GroupWorkflowMode::Commander {
       prev_commander
         .clone()
@@ -1056,6 +1366,7 @@ impl SessionManager {
     &self,
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.cancel_group_turns_for_group(&group_id).await;
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -1081,7 +1392,7 @@ impl SessionManager {
       .retain(|(gid, _), _| gid != &group_id);
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
-    self.cancel_group_muse_watchers_for_group(&group_id);
+    crate::group_transport::forget_group_turn_cancels(&group_id);
     Ok(snap)
   }
 
@@ -1300,6 +1611,229 @@ impl SessionManager {
     Ok((best.key.clone(), best.alias.clone()))
   }
 
+  /// Hasil routing grup: `participants` = himpunan peserta ronde
+  /// (disimpan di pesan pengguna sebagai `targets`), `jobs` = bubble
+  /// awal yang dibuat sekarang. Mode menentukan hubungan keduanya:
+  /// Paralel/Review jobs=participants; Estafet job=peserta pertama
+  /// lalu berantai; Komandan job=komandan, peserta lain = pool pekerja.
+  pub(super) fn resolve_group_dispatch_locked(
+    locked: &mut InnerState,
+    group_id: &str,
+    trimmed_content: &str,
+    eligible_members: &[(AccountKey, String)],
+    target_members: Option<Vec<AccountKey>>,
+    auto_channels: Option<Vec<String>>,
+    now: u64,
+    workflow_override: Option<GroupWorkflowMode>,
+  ) -> Result<GroupDispatch, String> {
+    let g_idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "Grup tidak ditemukan".to_string())?;
+    let workflow_mode =
+      workflow_override.unwrap_or(locked.store.group_chats[g_idx].workflow_mode);
+    let commander_key = locked.store.group_chats[g_idx].commander.clone();
+    let all_members: Vec<(AccountKey, String)> = locked.store.group_chats[g_idx]
+      .members
+      .iter()
+      .map(|m| {
+        let alias = Self::resolve_member_alias_locked(locked, m)
+          .unwrap_or_else(|| m.uuid.chars().take(6).collect());
+        (m.clone(), alias)
+      })
+      .collect();
+
+    // Mention inline divalidasi terhadap semua anggota: typo/logout/
+    // ambigu = error, bukan fallback.
+    let (mention_all, mentioned_keys) =
+      Self::parse_at_mentions_checked(trimmed_content, &all_members, eligible_members)?;
+
+    // Target eksplisit (chip): harus anggota grup yang eligible.
+    let mut requested: Vec<(AccountKey, String)> = Vec::new();
+    for raw in target_members.unwrap_or_default() {
+      let key = Self::normalize_group_member_key(&raw)
+        .ok_or_else(|| "Target anggota tidak valid".to_string())?;
+      if requested.iter().any(|(k, _)| *k == key) {
+        continue;
+      }
+      let Some((_, alias)) = all_members.iter().find(|(k, _)| *k == key) else {
+        return Err("Target yang dipilih bukan anggota grup ini".to_string());
+      };
+      if !eligible_members.iter().any(|(k, _)| *k == key) {
+        return Err(format!(
+          "Anggota @{alias} sedang tidak bisa menerima pesan (belum login/logout/tidak tersedia); pesan tidak dikirim ke anggota lain"
+        ));
+      }
+      requested.push((key, alias.clone()));
+    }
+
+    // Kanal otomatis: string tak dikenal = error, bukan diabaikan.
+    let mut parsed_channels: Vec<ProviderId> = Vec::new();
+    for raw_ch in auto_channels.unwrap_or_default() {
+      let pid = ProviderId::parse(raw_ch.trim())
+        .ok_or_else(|| format!("Kanal otomatis tidak dikenal: {}", raw_ch.trim()))?;
+      if !parsed_channels.contains(&pid) {
+        parsed_channels.push(pid);
+      }
+    }
+
+    // Satu sumber kebenaran: mention inline dan chip harus sepakat.
+    let eligible_keys: Vec<AccountKey> = eligible_members.iter().map(|(k, _)| k.clone()).collect();
+    let explicit: Option<Vec<(AccountKey, String)>> = if mention_all {
+      if !requested.is_empty()
+        && (requested.len() != eligible_keys.len()
+          || requested.iter().any(|(k, _)| !eligible_keys.contains(k)))
+      {
+        return Err(
+          "Mention @Semua bertentangan dengan target chip yang dipilih; samakan tujuan pesan".to_string(),
+        );
+      }
+      // Chip Semua/@Semua = semua eligible, mode tetap berlaku.
+      Some(eligible_members.to_vec())
+    } else if !mentioned_keys.is_empty() {
+      if !requested.is_empty()
+        && (requested.len() != mentioned_keys.len()
+          || requested.iter().any(|(k, _)| !mentioned_keys.contains(k)))
+      {
+        return Err(
+          "Mention di teks bertentangan dengan target chip yang dipilih; hapus salah satu agar tujuan jelas".to_string(),
+        );
+      }
+      Some(
+        mentioned_keys
+          .iter()
+          .filter_map(|mk| eligible_members.iter().find(|(ek, _)| ek == mk).cloned())
+          .collect(),
+      )
+    } else if !requested.is_empty() {
+      Some(requested)
+    } else {
+      None
+    };
+
+    // Kanal otomatis menambah peserta (satu per kanal, bukan yang
+    // sudah eksplisit di kanal sama).
+    let mut auto_targets: Vec<(AccountKey, String, Option<ProviderId>)> = Vec::new();
+    if !parsed_channels.is_empty() {
+      let explicit_providers: HashSet<ProviderId> = explicit
+        .as_ref()
+        .map(|list| list.iter().map(|(k, _)| k.provider_id.clone()).collect())
+        .unwrap_or_default();
+      let mut excluded: Vec<AccountKey> = explicit
+        .as_ref()
+        .map(|list| list.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+      for channel_pid in parsed_channels {
+        if explicit_providers.contains(&channel_pid) {
+          continue;
+        }
+        if explicit
+          .as_ref()
+          .is_some_and(|list| list.len() >= eligible_members.len())
+        {
+          // Semua eligible sudah eksplisit (@Semua): kanal otomatis
+          // redundan, bukan error.
+          continue;
+        }
+        let (picked_key, picked_alias) = Self::select_auto_channel_account_locked(
+          locked,
+          group_id,
+          &channel_pid,
+          eligible_members,
+          &excluded,
+          now,
+        )?;
+        locked.account_last_assigned_ms.insert(picked_key.clone(), now);
+        excluded.push(picked_key.clone());
+        auto_targets.push((picked_key, picked_alias, Some(channel_pid)));
+      }
+    }
+
+    // Peserta ronde: eksplisit, atau otomatis, atau default mode
+    // (semua eligible; mode yang menentukan pola kerjanya).
+    let mut participants: Vec<(AccountKey, String, Option<ProviderId>)> = match explicit {
+      Some(list) => list.into_iter().map(|(k, a)| (k, a, None)).collect(),
+      None => Vec::new(),
+    };
+    for auto in auto_targets {
+      if !participants.iter().any(|(k, _, _)| *k == auto.0) {
+        participants.push(auto);
+      }
+    }
+    if participants.is_empty() {
+      participants = eligible_members
+        .iter()
+        .map(|(k, a)| (k.clone(), a.clone(), None))
+        .collect();
+    }
+
+    // Terapkan mode pada peserta itu; mode tidak batal diam-diam.
+    let jobs = match workflow_mode {
+      GroupWorkflowMode::Parallel => participants.clone(),
+      GroupWorkflowMode::Review => {
+        if participants.len() < 2 {
+          return Err(
+            "Mode Review butuh minimal 2 anggota peserta (draf lalu hasil akhir); pilih Semua/minimal 2 anggota atau ganti mode".to_string(),
+          );
+        }
+        participants.clone()
+      }
+      GroupWorkflowMode::A2aRelay => {
+        // Satu rantai berurutan mulai peserta terpilih pertama, lalu
+        // diteruskan ke eligible lain; bukan cabang paralel dan
+        // bukan berhenti di satu anggota diam-diam.
+        for member in eligible_members {
+          if !participants.iter().any(|(k, _, _)| *k == member.0) {
+            participants.push((member.0.clone(), member.1.clone(), None));
+          }
+        }
+        participants.iter().take(1).cloned().collect()
+      }
+      GroupWorkflowMode::Commander => {
+        let commander = match commander_key {
+          Some(key) => {
+            if !eligible_keys.contains(&key) {
+              let alias = all_members
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, a)| a.clone())
+                .unwrap_or_else(|| key.uuid.chars().take(6).collect());
+              return Err(format!(
+                "Komandan terpilih @{alias} sedang tidak bisa menerima pesan; pesan tidak dialihkan ke komandan lain diam-diam"
+              ));
+            }
+            key
+          }
+          None => eligible_keys[0].clone(),
+        };
+        if !participants.iter().any(|(k, _, _)| *k == commander) {
+          // Target eksplisit adalah pool pekerja; komandan tetap memimpin.
+          let alias = eligible_members
+            .iter()
+            .find(|(k, _)| *k == commander)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default();
+          participants.insert(0, (commander.clone(), alias, None));
+        }
+        if participants.len() < 2 {
+          return Err(
+            "Mode Komandan butuh minimal 1 pekerja selain komandan; pilih Semua/anggota pekerja atau ganti mode".to_string(),
+          );
+        }
+        participants
+          .iter()
+          .filter(|(k, _, _)| *k == commander)
+          .take(1)
+          .cloned()
+          .collect()
+      }
+    };
+
+    Ok(GroupDispatch { participants, jobs })
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn resolve_group_dispatch_targets_locked(
     locked: &mut InnerState,
@@ -1310,124 +1844,19 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, eligible_members);
-    if mention_all {
-      return Ok(
-        eligible_members
-          .iter()
-          .map(|(k, a)| (k.clone(), a.clone(), None))
-          .collect(),
-      );
-    }
-
-    let requested_keys: Vec<AccountKey> = target_members
-      .unwrap_or_default()
-      .into_iter()
-      .filter_map(|k| Self::normalize_group_member_key(&k))
-      .collect();
-
-    let has_inline_mentions = !mentioned_keys.is_empty();
-    let explicit_targets: Vec<(AccountKey, String)> = if has_inline_mentions {
-      mentioned_keys
-        .into_iter()
-        .filter_map(|mk| {
-          eligible_members
-            .iter()
-            .find(|(ek, _)| ek == &mk)
-            .cloned()
-        })
-        .collect()
-    } else if !requested_keys.is_empty() {
-      let mut seen = Vec::new();
-      requested_keys
-        .iter()
-        .filter_map(|rk| {
-          if seen.contains(&rk) {
-            return None;
-          }
-          let found = eligible_members.iter().find(|(ek, _)| ek == rk).cloned()?;
-          seen.push(rk);
-          Some(found)
-        })
-        .collect()
-    } else {
-      Vec::new()
-    };
-
-    if has_inline_mentions && explicit_targets.is_empty() {
-      return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
-    }
-
-    let mut parsed_channels: Vec<ProviderId> = Vec::new();
-    for raw_ch in auto_channels.unwrap_or_default() {
-      if let Some(pid) = ProviderId::parse(&raw_ch) {
-        if !parsed_channels.contains(&pid) {
-          parsed_channels.push(pid);
-        }
-      }
-    }
-
-    let explicit_providers: std::collections::HashSet<ProviderId> = explicit_targets
-      .iter()
-      .map(|(k, _)| k.provider_id.clone())
-      .collect();
-
-    let mut auto_targets: Vec<(AccountKey, String, Option<ProviderId>)> = Vec::new();
-    let mut excluded: Vec<AccountKey> = explicit_targets.iter().map(|(k, _)| k.clone()).collect();
-    for channel_pid in parsed_channels {
-      if explicit_providers.contains(&channel_pid) {
-        continue;
-      }
-      let (picked_key, picked_alias) = Self::select_auto_channel_account_locked(
+    Ok(
+      Self::resolve_group_dispatch_locked(
         locked,
         group_id,
-        &channel_pid,
+        trimmed_content,
         eligible_members,
-        &excluded,
+        target_members,
+        auto_channels,
         now,
-      )?;
-      locked
-        .account_last_assigned_ms
-        .insert(picked_key.clone(), now);
-      excluded.push(picked_key.clone());
-      auto_targets.push((picked_key, picked_alias, Some(channel_pid)));
-    }
-
-    if explicit_targets.is_empty() && auto_targets.is_empty() {
-      if !requested_keys.is_empty() {
-        return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
-      }
-      let group = locked
-        .store
-        .group_chats
-        .iter()
-        .find(|g| g.id == group_id);
-      if let Some(group) = group.filter(|g| {
-        matches!(g.workflow_mode, GroupWorkflowMode::Commander | GroupWorkflowMode::A2aRelay)
-      }) {
-        let preferred = (group.workflow_mode == GroupWorkflowMode::Commander)
-          .then_some(group.commander.as_ref())
-          .flatten();
-        return Ok(preferred
-          .and_then(|key| eligible_members.iter().find(|(member, _)| member == key))
-          .or_else(|| eligible_members.first())
-          .map(|(member, alias)| vec![(member.clone(), alias.clone(), None)])
-          .unwrap_or_default());
-      }
-      return Ok(
-        eligible_members
-          .iter()
-          .map(|(k, a)| (k.clone(), a.clone(), None))
-          .collect(),
-      );
-    }
-
-    let mut combined: Vec<(AccountKey, String, Option<ProviderId>)> = explicit_targets
-      .into_iter()
-      .map(|(k, a)| (k, a, None))
-      .collect();
-    combined.extend(auto_targets);
-    Ok(combined)
+        None,
+      )?
+      .jobs,
+    )
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1465,6 +1894,7 @@ impl SessionManager {
     hop_depth: u8,
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
+    let stop_ver_at_start = self.group_stop_version(group_id);
     let prepared = {
       let mut locked = self.inner.lock().await;
       let message = locked.store.group_chats.iter_mut().find(|group| group.id == group_id)?
@@ -1535,8 +1965,10 @@ impl SessionManager {
         else {
           return None;
         };
-        let stop_ver = self.group_stop_version(group_id);
-        let can_failover = self.group_stop_version(group_id) == stop_ver
+        // Cek stop terhadap versi sebelum turn pertama + token batal
+        // pesan ini; bukan membandingkan versi dengan dirinya sendiri.
+        let can_failover = self.group_stop_version(group_id) == stop_ver_at_start
+          && !Self::group_turn_cancelled(group_id, msg_id)
           && locked.store.group_chats[g_idx]
             .messages
             .iter()
@@ -1544,7 +1976,7 @@ impl SessionManager {
             .is_some_and(|m| {
               matches!(m.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth)
                 && m.content.trim().is_empty()
-                && m.error.as_deref() != Some("已手动停止接力")
+                && !Self::is_group_stop_error(m.error.as_deref())
                 && !m.task.as_ref().is_some_and(|task| task.submission_unconfirmed)
             });
         if !can_failover {
@@ -1566,40 +1998,58 @@ impl SessionManager {
         locked
           .account_last_assigned_ms
           .insert(next_key.clone(), now);
-        if let Some(m) = locked.store.group_chats[g_idx]
+        // Bubble baru atas nama pengirim pengganti; bubble lama tetap
+        // Error atas nama pengirim asal (tidak ditulis ulang).
+        let (stage_label, hop, task_clone) = locked.store.group_chats[g_idx]
           .messages
-          .iter_mut()
+          .iter()
           .find(|m| m.id == msg_id)
-        {
-          m.sender = Some(next_key.clone());
-          m.sender_name = next_alias;
-          m.status = GroupReplyStatus::Queued;
-          m.error = None;
-          m.content.clear();
-        }
+          .map(|m| (m.stage_label.clone(), m.hop_depth, m.task.as_deref().cloned()))
+          .unwrap_or((None, hop_depth, None));
+        let next_msg_id = Uuid::new_v4().hyphenated().to_string();
+        locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+          id: next_msg_id.clone(),
+          role: "assistant".to_string(),
+          sender: Some(next_key.clone()),
+          sender_name: next_alias,
+          content: String::new(),
+          created_at_ms: now,
+          status: GroupReplyStatus::Queued,
+          targets: Vec::new(),
+          error: None,
+          stage_label,
+          hop_depth: hop,
+          auto_routed_channel: Some(channel_pid.as_str().to_string()),
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
+          note_actions: Vec::new(),
+          reply_to_id: Some(msg_id.to_string()),
+          task: task_clone.map(Box::new),
+        });
         if let Some(um) = locked.store.group_chats[g_idx]
           .messages
           .iter_mut()
           .find(|m| m.id == user_msg_id && m.role == "user")
         {
-          if let Some(slot) = um.targets.iter_mut().find(|t| *t == member_key) {
-            *slot = next_key.clone();
+          if !um.targets.contains(&next_key) {
+            um.targets.push(next_key.clone());
           }
         }
         locked.persist_or_notify(MessageWrites::All);
-        Some((next_key, Self::snapshot_from_locked(&locked)))
+        Some((next_key, next_msg_id, Self::snapshot_from_locked(&locked)))
       } else {
         None
       }
     };
 
-    if let Some((next_key, snap)) = failover_snap {
+    if let Some((next_key, next_msg_id, snap)) = failover_snap {
       self.emit_snapshot(app, &snap);
       if let Some(reply) = Box::pin(self.run_group_member_turn(
           app,
           group_id,
           &next_key,
-          msg_id,
+          &next_msg_id,
           user_msg_id,
           raw_user_content,
           stage_instruction,
@@ -1634,6 +2084,9 @@ impl SessionManager {
     unconfirmed: bool,
     submitted_prompt: Option<&str>,
   ) -> Result<(), String> {
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      return Err(GROUP_STOPPED_ERROR.to_string());
+    }
     let mut locked = self.inner.lock().await;
     let group_index = locked.store.group_chats.iter().position(|group| group.id == group_id)
       .ok_or_else(|| "未找到原任务".to_string())?;
@@ -1719,6 +2172,30 @@ impl SessionManager {
     Some(joined)
   }
 
+  /// Pekerja komandan = peserta ronde (targets pesan pengguna) selain
+  /// komandan; tanpa peserta tersimpan (data lama) semua eligible.
+  pub(super) fn commander_workers_for_round(
+    locked: &InnerState,
+    group_index: usize,
+    commander_key: &AccountKey,
+    user_msg_id: &str,
+  ) -> Vec<crate::group_orchestrator::CommanderWorker> {
+    let participants: Vec<AccountKey> = locked.store.group_chats[group_index]
+      .messages
+      .iter()
+      .find(|m| m.id == user_msg_id && m.role == "user")
+      .map(|m| m.targets.clone())
+      .unwrap_or_default();
+    let workers = Self::commander_workers(locked, group_index, commander_key);
+    if participants.is_empty() {
+      return workers;
+    }
+    workers
+      .into_iter()
+      .filter(|w| participants.contains(&w.key))
+      .collect()
+  }
+
   pub(super) fn commander_worker_results(
     group: &GroupChatRecord,
     user_msg_id: &str,
@@ -1732,6 +2209,15 @@ impl SessionManager {
       }) else {
         continue;
       };
+      // Bubble asal yang digantikan bubble failover tidak dihitung ganda.
+      if group.messages.iter().any(|other| {
+        other.reply_to_id.as_deref() == Some(message.id.as_str())
+          && other.task.as_ref().is_some_and(|t| {
+            t.kind == GroupTaskKind::CommanderWorker && t.user_msg_id == user_msg_id
+          })
+      }) {
+        continue;
+      }
       let text = Self::completed_group_reply_text(group, message)
         .ok_or_else(|| "本轮仍有成员在执行或待确认，请处理后再汇总".to_string())?;
       let result = if message.status == GroupReplyStatus::Done {
@@ -1813,6 +2299,9 @@ impl SessionManager {
         remaining_jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
       },
       Commander,
+      ReviewBlocked {
+        rem_ids: Vec<String>,
+      },
     }
     let action = {
       let locked = self.inner.lock().await;
@@ -1842,7 +2331,9 @@ impl SessionManager {
             let user_msg_id = task.user_msg_id.clone();
             let prompt = task.prompt.clone();
             let mut completed: Vec<(String, String)> = Vec::new();
+            let mut completed_labels: Vec<String> = Vec::new();
             let mut remaining_jobs = Vec::new();
+            let mut failed_stage = false;
             for (idx, m) in group.messages.iter().enumerate() {
               if m.role != "assistant" {
                 continue;
@@ -1860,9 +2351,21 @@ impl SessionManager {
                 let Some(ref mk) = m.sender else {
                   continue;
                 };
+                let label = m.stage_label.clone().unwrap_or_default();
+                if completed_labels.contains(&label) {
+                  continue;
+                }
+                completed_labels.push(label);
                 let alias = Self::resolve_member_alias_locked(&locked, mk)
                   .unwrap_or_else(|| mk.uuid.chars().take(6).collect());
                 completed.push((alias, m.content.clone()));
+              } else if matches!(m.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth)
+                && !group.messages.iter().any(|other| {
+                  other.reply_to_id.as_deref() == Some(m.id.as_str())
+                    && other.status == GroupReplyStatus::Done
+                })
+              {
+                failed_stage = true;
               } else if m.status == GroupReplyStatus::Queued {
                 let Some(ref mk) = m.sender else {
                   continue;
@@ -1877,6 +2380,13 @@ impl SessionManager {
                     .and_then(ProviderId::parse),
                 ));
               }
+            }
+            if failed_stage && !remaining_jobs.is_empty() {
+              // Tahap sebelumnya gagal: tahap antre tidak boleh jalan
+              // tanpa hasil tahap itu. Tandai jujur, bukan macet.
+              let rem_ids: Vec<String> =
+                remaining_jobs.iter().map(|(_, _, id, _, _)| id.clone()).collect();
+              return Some(ResumeWorkflow::ReviewBlocked { rem_ids });
             }
             return Some(ResumeWorkflow::Review {
               user_msg_id,
@@ -1921,6 +2431,23 @@ impl SessionManager {
           completed,
           remaining_jobs,
         ));
+      }
+      Some(ResumeWorkflow::ReviewBlocked { rem_ids }) => {
+        for rem_id in rem_ids {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              &rem_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(
+                "Tahap Review sebelumnya gagal; coba lagi tahap itu untuk melanjutkan".to_string(),
+              )),
+              true,
+            )
+            .await;
+        }
       }
       _ => {
         let _ = self.continue_group_commander(app, group_id, msg_id).await;
@@ -2110,6 +2637,7 @@ impl SessionManager {
         )
       };
 
+      crate::group_transport::clear_group_turn_cancel(&group_id, &run_msg_id);
       self.emit_snapshot(app, &snap);
 
       let mgr = Arc::clone(self);
@@ -2144,8 +2672,44 @@ impl SessionManager {
             auto_ch.as_ref(),
           )
           .await;
-        if reply.is_some() && task.kind == GroupTaskKind::CommanderSummary {
-          let _ = mgr.continue_group_commander(&app_handle, &gid, &mid).await;
+        if reply.is_some() {
+          match task.kind {
+            GroupTaskKind::CommanderSummary | GroupTaskKind::CommanderWorker => {
+              // Pekerja yang baru selesai (termasuk sesudah approval/
+              // retry) memicu sintesis bila ronde sudah lengkap.
+              let plan_msg_id = {
+                let locked = mgr.inner.lock().await;
+                locked
+                  .store
+                  .group_chats
+                  .iter()
+                  .find(|g| g.id == gid)
+                  .and_then(|g| {
+                    g.messages
+                      .iter()
+                      .rev()
+                      .find(|m| {
+                        m.task.as_ref().is_some_and(|t| {
+                          t.user_msg_id == task.user_msg_id
+                            && matches!(
+                              t.kind,
+                              GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary
+                            )
+                        }) && m.status == GroupReplyStatus::Done
+                      })
+                      .map(|m| m.id.clone())
+                  })
+              };
+              if let Some(plan_id) = plan_msg_id {
+                let _ = mgr.continue_group_commander(&app_handle, &gid, &plan_id).await;
+              }
+            }
+            GroupTaskKind::Reply => {
+              // Tahap Review yang di-retry: lanjutkan tahap antre.
+              mgr.resume_group_workflow_after_recovery(&app_handle, &gid, &mid).await;
+            }
+            _ => {}
+          }
         }
       });
 
@@ -2576,7 +3140,14 @@ impl SessionManager {
     locked: &InnerState,
     key: &AccountKey,
   ) -> Result<ResolvedMemberTransport, String> {
-    
+    let acc = Self::find_group_member_account_locked(locked, key)
+      .ok_or_else(|| "Akun anggota tidak ditemukan atau sudah dihapus".to_string())?;
+    if acc.auth_state == AuthState::LoggedOut {
+      return Err("Akun anggota sudah logout; turn tidak dikirim".to_string());
+    }
+    if !resolve_provider(&acc.provider_id).is_some_and(|spec| spec.info.enabled) {
+      return Err("Provider akun anggota tidak aktif; turn tidak dikirim".to_string());
+    }
     Ok(ResolvedMemberTransport::WebView { key: key.clone() })
   }
 
@@ -2749,6 +3320,9 @@ impl SessionManager {
     fingerprint: u64,
     context_ids: Vec<String>,
   ) {
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      return;
+    }
     let mut locked = self.inner.lock().await;
     let Some(group) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
       return;
@@ -2852,10 +3426,12 @@ impl SessionManager {
       .iter()
       .position(|m| m.id == msg_id)
       .unwrap_or(group.messages.len());
-    if group.workflow_mode == GroupWorkflowMode::Review && stage_clean.is_some() {
-      if let Some(user_pos) = group.messages.iter().position(|m| m.id == user_msg_id) {
-        cutoff = cutoff.min(user_pos);
-      }
+    // Konteks riwayat hanya sampai sebelum pesan pengguna ronde ini:
+    // balasan anggota cepat pada ronde yang sama tidak bocor ke
+    // anggota lain (paralel tetap independen; Review/Estafet/Komandan
+    // menerima konteks lewat instruksi tahap).
+    if let Some(user_pos) = group.messages.iter().position(|m| m.id == user_msg_id) {
+      cutoff = cutoff.min(user_pos);
     }
 
     let user_msg_opt = group.messages.iter().find(|m| m.id == user_msg_id);
@@ -3323,6 +3899,110 @@ impl SessionManager {
     };
     Some((system_section, user_section, full_prompt, fingerprint, context_ids))
   }
+  /// Validasi lampiran grup di backend sebelum decode/cache: maks 6,
+  /// total <=20 MiB, `local_path` hanya staging sendiri
+  /// (`cache:<nama>` di media_cache, atau berkas di bawah
+  /// dropped_attachments/ media_cache/ app data).
+  pub(super) fn validate_group_attachments(
+    app_data_dir: &std::path::Path,
+    atts: &[crate::protocol_client::DirectUploadAttachment],
+  ) -> Result<(), String> {
+    if atts.len() > 6 {
+      return Err("Lampiran maksimal 6 berkas".to_string());
+    }
+    let mut total: u64 = 0;
+    for att in atts {
+      let data = att.data_base64.trim();
+      let local = att
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+      if data.is_empty() && local.is_none() {
+        return Err(format!("Lampiran \u{ab}{}\u{bb} kosong", att.name));
+      }
+      if !data.is_empty() {
+        // Estimasi ukuran decode sebelum benar-benar decode.
+        let padding = data.bytes().rev().take_while(|b| *b == b'=').count() as u64;
+        let decoded = (data.len() as u64 / 4) * 3;
+        total = total.saturating_add(decoded.saturating_sub(padding.min(decoded)));
+      }
+      if let Some(local_path) = local {
+        let size = if let Some(cache_name) = local_path.strip_prefix("cache:") {
+          let safe = Self::validate_media_cache_filename(cache_name)
+            .map_err(|_| format!("Lampiran \u{ab}{}\u{bb} bukan staging aplikasi", att.name))?;
+          let path = app_data_dir.join("media_cache").join(safe);
+          std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .ok_or_else(|| format!("Lampiran \u{ab}{}\u{bb} tidak ditemukan di staging", att.name))?
+        } else {
+          let canon = std::fs::canonicalize(local_path)
+            .map_err(|_| format!("Lampiran \u{ab}{}\u{bb} tidak ditemukan", att.name))?;
+          let allowed = ["dropped_attachments", "media_cache"].iter().any(|dir| {
+            std::fs::canonicalize(app_data_dir.join(dir))
+              .is_ok_and(|base| canon.starts_with(&base) && canon != base)
+          });
+          if !allowed {
+            return Err(format!(
+              "Lampiran \u{ab}{}\u{bb} ditolak: local_path hanya boleh dari staging aplikasi",
+              att.name
+            ));
+          }
+          std::fs::metadata(&canon)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .ok_or_else(|| format!("Lampiran \u{ab}{}\u{bb} bukan berkas", att.name))?
+        };
+        if data.is_empty() {
+          total = total.saturating_add(size);
+        }
+      }
+      if total > MAX_GROUP_ATTACHMENT_TOTAL_BYTES {
+        return Err("Total lampiran melebihi 20 MiB".to_string());
+      }
+    }
+    Ok(())
+  }
+
+  /// Fingerprint payload kirim grup untuk idempotensi T-15.
+  fn group_submission_payload_fingerprint(
+    content: &str,
+    target_members: &Option<Vec<AccountKey>>,
+    auto_channels: &Option<Vec<String>>,
+    atts: &[crate::protocol_client::DirectUploadAttachment],
+    reply_to_id: &Option<String>,
+    template_id: &Option<String>,
+  ) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    let mut targets: Vec<String> = target_members
+      .as_ref()
+      .map(|list| {
+        list
+          .iter()
+          .map(|k| format!("{}:{}", k.provider_id.as_str(), k.uuid))
+          .collect()
+      })
+      .unwrap_or_default();
+    targets.sort();
+    targets.hash(&mut hasher);
+    auto_channels.hash(&mut hasher);
+    reply_to_id.hash(&mut hasher);
+    template_id.hash(&mut hasher);
+    for att in atts {
+      att.name.hash(&mut hasher);
+      att.mime_type.hash(&mut hasher);
+      att.size.hash(&mut hasher);
+      att.data_base64.hash(&mut hasher);
+      att.local_path.hash(&mut hasher);
+    }
+    hasher.finish()
+  }
+
   pub(crate) async fn send_group_message_inner(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3340,15 +4020,7 @@ impl SessionManager {
       let trimmed = content.trim().to_string();
       let atts = attachments.unwrap_or_default();
       if atts.len() > 6 {
-        return Err("单次最多附加 6 个文件".to_string());
-      }
-      for att in &atts {
-        if att.data_base64.trim().is_empty() && att.local_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-          continue;
-        }
-        if att.data_base64.len() > 70_000_000 {
-          return Err(format!("文件「{}」体积超过 50MB 限制", att.name));
-        }
+        return Err("Lampiran maksimal 6 berkas".to_string());
       }
       if trimmed.is_empty() && atts.is_empty() {
         return Err("发送内容不能为空".to_string());
@@ -3381,17 +4053,60 @@ impl SessionManager {
           .position(|g| g.id == group_id)
           .ok_or_else(|| "未找到对应的群聊".to_string())?;
 
-        // Idempotensi: kirim ganda (ketuk dua kali/invoke berulang)
-        // dengan client_msg_id sama tidak membuat bubble/job baru.
-        let client_id = client_msg_id.as_deref().map(str::trim)
-          .filter(|id| !id.is_empty() && id.len() <= 64
-            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-          .map(ToString::to_string);
+        // Idempotensi T-15: clientMsgId sama + payload sama = duplikat
+        // jujur (tanpa bubble/job baru); ID sama + payload beda ditolak.
+        let client_id = match client_msg_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+          Some(id)
+            if id.len() <= 64
+              && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+          {
+            Some(id.to_string())
+          }
+          Some(_) => return Err("clientMsgId tidak valid".to_string()),
+          None => None,
+        };
+        let payload_fingerprint = Self::group_submission_payload_fingerprint(
+          &trimmed,
+          &target_members,
+          &auto_channels,
+          &atts,
+          &reply_to_id,
+          &template_id,
+        );
         if let Some(cid) = &client_id {
-          if locked.store.group_chats[g_idx].messages.iter().any(|m| &m.id == cid) {
+          if let Some(existing) = locked.store.group_chats[g_idx]
+            .messages
+            .iter()
+            .find(|m| &m.id == cid)
+          {
+            let known = crate::group_transport::group_submission_fingerprint(&group_id, cid);
+            let same_payload = match known {
+              Some(fp) => fp == payload_fingerprint,
+              // Sesudah restart: bandingkan dengan pesan tersimpan.
+              None => {
+                existing.role == "user"
+                  && existing.content == trimmed
+                  && existing.media.len() == atts.len()
+                  && target_members.as_ref().is_none_or(|list| {
+                    list.len() == existing.targets.len()
+                      && list.iter().all(|k| {
+                        Self::normalize_group_member_key(k)
+                          .is_some_and(|nk| existing.targets.contains(&nk))
+                      })
+                  })
+              }
+            };
+            if !same_payload {
+              return Err(
+                "clientMsgId sudah dipakai untuk payload berbeda; gunakan ID baru untuk pesan baru"
+                  .to_string(),
+              );
+            }
+            locked.notice = Some("Pesan duplikat: sudah terkirim, tidak dikirim ulang".to_string());
             return Ok((Self::snapshot_from_locked(&locked), cid.clone()));
           }
         }
+        Self::validate_group_attachments(&locked.app_data_dir.clone(), &atts)?;
         let eligible_members = Self::collect_group_eligible_members_locked(&locked, g_idx);
         if eligible_members.is_empty() {
           return Err("没有可接收消息的可用成员（请检查成员登录或配置状态）".to_string());
@@ -3417,36 +4132,70 @@ impl SessionManager {
         } else {
           None
         };
-        let (mention_all, mentioned) = Self::parse_at_mentions(&trimmed, &eligible_members);
-        let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
-          || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
-          || mention_all
-          || !mentioned.is_empty();
-        let effective_target_members = if let Some(ref tpl) = active_template {
-          let step0_member = tpl
-            .steps
-            .first()
-            .map(|st| st.member.clone())
-            .filter(|m| eligible_members.iter().any(|(em, _)| em == m))
-            .ok_or_else(|| "接力模板第 1 步成员当前不可用或已离开群聊，请检查登录状态或更新模板".to_string())?;
-          Some(vec![step0_member])
+        // Template estafet menentukan peserta dari langkahnya; target/
+        // mention/kanal eksplisit yang bertentangan = error, bukan
+        // ditimpa diam-diam.
+        let dispatch = if let Some(ref tpl) = active_template {
+          if target_members.as_ref().is_some_and(|v| !v.is_empty())
+            || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
+          {
+            return Err(
+              "Template estafet aktif: kosongkan target chip/kanal otomatis agar peserta mengikuti template"
+                .to_string(),
+            );
+          }
+          // Mention tetap divalidasi (typo/logout error) walau template
+          // yang menentukan routing.
+          let all_members: Vec<(AccountKey, String)> = locked.store.group_chats[g_idx]
+            .members
+            .iter()
+            .map(|m| {
+              let alias = Self::resolve_member_alias_locked(&locked, m)
+                .unwrap_or_else(|| m.uuid.chars().take(6).collect());
+              (m.clone(), alias)
+            })
+            .collect();
+          let (mention_all, mentioned) =
+            Self::parse_at_mentions_checked(&trimmed, &all_members, &eligible_members)?;
+          if mention_all || !mentioned.is_empty() {
+            return Err(
+              "Template estafet aktif: hapus mention di teks agar peserta mengikuti template"
+                .to_string(),
+            );
+          }
+          if tpl.steps.is_empty() {
+            return Err("Template estafet tidak punya langkah".to_string());
+          }
+          let mut participants: Vec<(AccountKey, String, Option<ProviderId>)> = Vec::new();
+          for step in &tpl.steps {
+            let Some((_, alias)) = eligible_members.iter().find(|(em, _)| *em == step.member)
+            else {
+              return Err(
+                "Anggota langkah template sedang tidak bisa menerima pesan; periksa login atau ubah template"
+                  .to_string(),
+              );
+            };
+            if !participants.iter().any(|(k, _, _)| *k == step.member) {
+              participants.push((step.member.clone(), alias.clone(), None));
+            }
+          }
+          let jobs = participants.iter().take(1).cloned().collect();
+          GroupDispatch { participants, jobs }
         } else {
-          target_members
+          Self::resolve_group_dispatch_locked(
+            &mut locked,
+            &group_id,
+            &trimmed,
+            &eligible_members,
+            target_members,
+            auto_channels,
+            ts,
+            linked_task_card_id.as_ref().map(|_| GroupWorkflowMode::A2aRelay),
+          )?
         };
-        let (resolved_targets, resolved_auto_channels) = if active_template.is_some() {
-          (effective_target_members, None)
-        } else {
-          (effective_target_members, auto_channels)
-        };
-        let target_accounts = Self::resolve_group_dispatch_targets_locked(
-          &mut locked,
-          &group_id,
-          &trimmed,
-          &eligible_members,
-          resolved_targets,
-          resolved_auto_channels,
-          ts,
-        )?;
+        let target_accounts = dispatch.jobs;
+        let participant_keys: Vec<AccountKey> =
+          dispatch.participants.iter().map(|(k, _, _)| k.clone()).collect();
 
         let user_media = if atts.is_empty() {
           Vec::new()
@@ -3470,8 +4219,16 @@ impl SessionManager {
           })
           .map(ToString::to_string);
         let user_id = client_id.clone().unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
-        let target_keys: Vec<AccountKey> =
-          target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
+        if let Some(cid) = &client_id {
+          crate::group_transport::remember_group_submission_fingerprint(
+            &group_id,
+            cid,
+            payload_fingerprint,
+          );
+        }
+        // targets pesan pengguna = peserta ronde (UUID), bukan hanya
+        // bubble awal; frontend memakai ini + sender.uuid.
+        let target_keys: Vec<AccountKey> = participant_keys;
         let user_msg = GroupChatMessage {
           id: user_id.clone(),
           role: "user".to_string(),
@@ -3495,7 +4252,7 @@ impl SessionManager {
         locked.store.group_chats[g_idx].messages.push(user_msg);
 
         let total_targets = target_accounts.len();
-        let starts_commander = workflow_mode == GroupWorkflowMode::Commander && !has_explicit_targets;
+        let starts_commander = workflow_mode == GroupWorkflowMode::Commander;
         let first_owner_pair = target_accounts
           .first()
           .map(|(k, alias, _)| (k.clone(), alias.clone()));
@@ -3516,7 +4273,7 @@ impl SessionManager {
           let stage_label = if workflow_mode == GroupWorkflowMode::Review && total_targets >= 2 {
             if offset == 0 {
               Some("方案初稿".to_string())
-            } else if offset + 1 == total_targets && total_targets >= 3 {
+            } else if offset + 1 == total_targets {
               Some("综合定稿".to_string())
             } else {
               Some("交叉评审".to_string())
@@ -3654,17 +4411,13 @@ impl SessionManager {
           });
         }
         GroupWorkflowMode::A2aRelay => {
-          for (order_idx, member_key, msg_id, _, _) in dispatch_jobs {
+          for (_order_idx, member_key, msg_id, _, _) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
-              if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 150))
-                  .await;
-              }
               mgr
                 .run_group_a2a_chain(
                   app_handle,
@@ -3681,17 +4434,13 @@ impl SessionManager {
           }
         }
         _ => {
-          for (order_idx, member_key, msg_id, stage_label, auto_ch) in dispatch_jobs {
+          for (_order_idx, member_key, msg_id, stage_label, auto_ch) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
-              if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 150))
-                  .await;
-              }
               let _ = mgr
                 .run_group_member_turn_with_failover(
                   &app_handle,
@@ -3730,5 +4479,47 @@ mod tests {
       &muse_key,
       "muse://session/abc123"
     ));
+  }
+
+  #[test]
+  fn mention_checked_errors_on_typo_logout_and_ambiguous_alias() {
+    let k = |uuid: &str| AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    let members = vec![
+      (k("11111111-1111-4111-8111-111111111111"), "Budi".to_string()),
+      (k("22222222-2222-4222-8222-222222222222"), "Budi".to_string()),
+      (k("33333333-3333-4333-8333-333333333333"), "Sari".to_string()),
+    ];
+    let eligible = vec![members[0].clone(), members[2].clone()];
+    // Typo: error, bukan fallback semua.
+    assert!(SessionManager::parse_at_mentions_checked("@Budii halo", &members, &eligible).is_err());
+    // Alias ambigu: error disambiguasi.
+    assert!(SessionManager::parse_at_mentions_checked("@Budi halo", &members, &eligible).is_err());
+    // Anggota logout (tidak eligible) via token disambiguasi: error.
+    let tok = SessionManager::format_disambiguated_member_mention_token(
+      &members[1].0,
+      "Budi",
+      &members,
+    );
+    assert!(
+      SessionManager::parse_at_mentions_checked(&format!("@{tok} halo"), &members, &eligible)
+        .is_err()
+    );
+    // Inline code + URL diabaikan; @Semua = semua eligible.
+    assert_eq!(
+      SessionManager::parse_at_mentions_checked(
+        "`@Budii contoh` https://x.test/@Budii @Semua ringkas",
+        &members,
+        &eligible,
+      )
+      .unwrap(),
+      (true, Vec::new())
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions_checked("@Sari halo", &members, &eligible).unwrap(),
+      (false, vec![members[2].0.clone()])
+    );
   }
 }

@@ -11,7 +11,7 @@ mod providers;
 mod session_manager;
 mod storage;
 
-use session_manager::{CachedMediaPayload, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE};
+use session_manager::{CachedMediaPayload, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE};
 use storage::{AccountKey, GroupMemberRole, GroupSharedSkill, GroupWorkflowMode, SubscriptionNode};
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,12 +81,25 @@ fn set_app_pin(
   mgr.app_lock.set_pin(&pin, biometric_enabled)
 }
 
+/// Startup yang tertunda karena aplikasi terkunci saat boot dijalankan
+/// sekali setelah unlock sukses (idempoten di run_startup_tasks).
+fn spawn_startup_after_unlock(app: &AppHandle, mgr: &Arc<SessionManager>) {
+  let app = app.clone();
+  let mgr = Arc::clone(mgr);
+  tauri::async_runtime::spawn(async move {
+    mgr.run_startup_tasks(&app).await;
+  });
+}
+
 #[tauri::command]
 fn unlock_with_pin(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   pin: String,
 ) -> Result<secure::LockState, String> {
-  mgr.app_lock.unlock_with_pin(&pin)
+  let state = mgr.app_lock.unlock_with_pin(&pin)?;
+  spawn_startup_after_unlock(&app, &mgr);
+  Ok(state)
 }
 
 #[tauri::command]
@@ -100,7 +113,11 @@ async fn unlock_with_biometric(
       return Err("MH-LOCK-06".to_string());
     }
     match platform::mobile::authenticate_biometric(&app).await?.as_str() {
-      "ok" => mgr.app_lock.unlock_with_biometric(),
+      "ok" => {
+        let state = mgr.app_lock.unlock_with_biometric()?;
+        spawn_startup_after_unlock(&app, &mgr);
+        Ok(state)
+      }
       "cancelled" => Err("MH-LOCK-04".to_string()),
       "lockout" => Err("MH-LOCK-05".to_string()),
       _ => Err("MH-LOCK-06".to_string()),
@@ -120,10 +137,13 @@ fn lock_app(mgr: State<'_, Arc<SessionManager>>) -> Result<secure::LockState, St
 
 #[tauri::command]
 fn disable_app_lock(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   pin: String,
 ) -> Result<secure::LockState, String> {
-  mgr.app_lock.disable_with_pin(&pin)
+  let state = mgr.app_lock.disable_with_pin(&pin)?;
+  spawn_startup_after_unlock(&app, &mgr);
+  Ok(state)
 }
 
 #[tauri::command]
@@ -137,7 +157,11 @@ async fn disable_app_lock_biometric(
       return Err("MH-LOCK-06".to_string());
     }
     match platform::mobile::authenticate_biometric(&app).await?.as_str() {
-      "ok" => mgr.app_lock.disable_verified(),
+      "ok" => {
+        let state = mgr.app_lock.disable_verified()?;
+        spawn_startup_after_unlock(&app, &mgr);
+        Ok(state)
+      }
       "cancelled" => Err("MH-LOCK-04".to_string()),
       "lockout" => Err("MH-LOCK-05".to_string()),
       _ => Err("MH-LOCK-06".to_string()),
@@ -329,13 +353,16 @@ async fn send_direct_message(
   uuid: String,
   content: String,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+  client_msg_id: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr.ensure_unlocked()?;
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送单聊消息".to_string());
   }
   mgr
-    .send_direct_message(&app, &provider_id, &uuid, &content, attachments)
+    .send_direct_message_with_client_id(
+      &app, &provider_id, &uuid, &content, attachments, None, client_msg_id,
+    )
     .await
 }
 
@@ -714,6 +741,9 @@ fn run_cmd_with_timeout(cmd: &mut std::process::Command, timeout: std::time::Dur
 #[cfg(desktop)]
 fn convert_heic_bytes_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
   let token = uuid::Uuid::new_v4().simple().to_string();
+  let tmp = std::env::temp_dir();
+  let in_path = tmp.join(format!("musehub-heic-{token}.heic"));
+  let out_path = tmp.join(format!("musehub-heic-{token}.jpg"));
   if std::fs::write(&in_path, bytes).is_err() {
     return None;
   }
@@ -911,6 +941,9 @@ async fn convert_heic_to_jpeg(
   #[cfg(desktop)]
   {
     use base64::Engine as _;
+    if data_base64.len() > 70_000_000 {
+      return Err("HEIC melebihi batas 50 MB".to_string());
+    }
     let raw = base64::engine::general_purpose::STANDARD
       .decode(data_base64.trim())
       .map_err(|e| format!("解码 HEIC 数据失败: {e}"))?;
@@ -944,7 +977,8 @@ async fn convert_heic_to_jpeg(
   #[cfg(not(desktop))]
   {
     let _ = (name, data_base64);
-    Ok(None)
+    // Android belum punya konverter HEIC: tolak jujur, jangan kirim apa adanya.
+    Err("HEIC/HEIF belum didukung di Android; ubah ke JPG/PNG dulu".to_string())
   }
 }
 
@@ -1868,17 +1902,37 @@ async fn stage_dropped_attachment_chunk(
     .filter(|s| !s.is_empty() && *s != "." && *s != "..")
     .unwrap_or("video.bin")
     .to_string();
+  // Batas chunk sebelum decode: chunk sah <=2 MiB (base64 ~2,8 juta char).
+  if chunk_base64.len() > 2_900_000 {
+    return Err("Chunk lampiran melebihi batas 2 MB".to_string());
+  }
   let dir = app
     .path()
     .app_data_dir()
     .map_err(|e| format!("获取应用数据目录失败: {e}"))?
     .join("dropped_attachments");
   std::fs::create_dir_all(&dir).map_err(|e| format!("创建附件暂存目录失败: {e}"))?;
+  // Kuota agregat folder staging 600 MiB (termasuk berkas ini).
+  let staged_total: u64 = std::fs::read_dir(&dir)
+    .map(|rd| {
+      rd.flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+    })
+    .unwrap_or(0);
+  if staged_total > 600 * 1024 * 1024 {
+    return Err("Kuota staging lampiran penuh (600 MB)".to_string());
+  }
   let target_path = dir.join(format!("{upload_id}_{safe_name}"));
   use base64::Engine as _;
   let bytes = base64::engine::general_purpose::STANDARD
     .decode(chunk_base64.trim())
     .map_err(|e| format!("解码附件分片失败: {e}"))?;
+  if bytes.len() > 2 * 1024 * 1024 {
+    return Err("Chunk lampiran melebihi batas 2 MB".to_string());
+  }
   use std::io::Write;
   let mut file = if append {
     std::fs::OpenOptions::new()
@@ -1908,8 +1962,36 @@ async fn stage_dropped_attachment_chunk(
   let resolved_mime = if mime_type.trim().is_empty() {
     "application/octet-stream".to_string()
   } else {
-    mime_type.trim().to_string()
+    mime_type.trim().to_ascii_lowercase()
   };
+  // Magic bytes: mime yang mengklaim tipe dikenal harus cocok isinya.
+  {
+    use std::io::Read as _;
+    let mut head = [0u8; 16];
+    let n = std::fs::File::open(&target_path)
+      .and_then(|mut f| f.read(&mut head))
+      .unwrap_or(0);
+    let head = &head[..n];
+    let magic_ok = match resolved_mime.as_str() {
+      "image/png" => head.starts_with(&[0x89, b'P', b'N', b'G']),
+      "image/jpeg" => head.starts_with(&[0xFF, 0xD8, 0xFF]),
+      "image/gif" => head.starts_with(b"GIF8"),
+      "image/webp" => head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP",
+      "application/pdf" => head.starts_with(b"%PDF-"),
+      "application/zip"
+      | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      | "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+        head.starts_with(b"PK\x03\x04")
+      }
+      "video/mp4" => head.len() >= 8 && &head[4..8] == b"ftyp",
+      _ => true,
+    };
+    if !magic_ok {
+      let _ = std::fs::remove_file(&target_path);
+      return Err("Isi berkas tidak cocok dengan tipe yang dinyatakan".to_string());
+    }
+  }
   Ok(Some(PickedLocalAttachment {
     name: safe_name,
     mime_type: resolved_mime,

@@ -472,12 +472,6 @@ pub struct ExportProtocolCaptureResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ImportSyncBundleResponse {
-  pub snapshot: ManagerSnapshot,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ExportChatMarkdownResponse {
   pub filename: String,
   pub saved_path: Option<String>,
@@ -812,6 +806,18 @@ struct RemoteToolExecResult {
   outbound_file_size_bytes: Option<u64>,
 }
 
+/// Cermin flag terkunci untuk fungsi emit asosiatif tanpa &self.
+static APP_LOCKED_FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+
+fn app_is_locked() -> bool {
+  APP_LOCKED_FLAG
+    .get()
+    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+/// Auto-lock setelah 5 menit di background (bila PIN terpasang).
+const AUTO_LOCK_BACKGROUND_MS: u64 = 5 * 60 * 1_000;
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -820,11 +826,13 @@ pub struct SessionManager {
   view_counter: AtomicU64,
   last_sync_timestamp: AtomicU64,
   quota_refresh_running: AtomicBool,
+  startup_tasks_started: AtomicBool,
   minimize_to_tray: AtomicBool,
   pub(crate) auto_approve: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
+  background_since_ms: AtomicU64,
   ui_english: AtomicBool,
   notification_seq: std::sync::atomic::AtomicI32,
   notification_targets: std::sync::Mutex<HashMap<i32, NotificationClickTarget>>,
@@ -1073,6 +1081,7 @@ impl SessionManager {
 
   pub fn new(app_data_dir: PathBuf, data_key: crate::secure::DataKey) -> Self {
     let app_lock = crate::secure::AppLock::load(&app_data_dir, data_key);
+    let _ = APP_LOCKED_FLAG.set(app_lock.locked_flag());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"), data_key);
     let mut startup_store_dirty = false;
     #[cfg(desktop)]
@@ -1110,11 +1119,13 @@ impl SessionManager {
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
       quota_refresh_running: AtomicBool::new(false),
+      startup_tasks_started: AtomicBool::new(false),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
+      background_since_ms: AtomicU64::new(0),
       ui_english: AtomicBool::new(false),
       notification_seq: std::sync::atomic::AtomicI32::new(100),
       notification_targets: std::sync::Mutex::new(HashMap::new()),
@@ -2004,6 +2015,19 @@ impl SessionManager {
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub fn set_main_window_focused(&self, focused: bool) {
     self.main_window_focused.store(focused, Ordering::SeqCst);
+    if focused {
+      self.maybe_auto_lock();
+      self.background_since_ms.store(0, Ordering::SeqCst);
+    } else if self.background_since_ms.load(Ordering::SeqCst) == 0 {
+      self.background_since_ms.store(now_ms(), Ordering::SeqCst);
+    }
+  }
+
+  fn maybe_auto_lock(&self) {
+    let since = self.background_since_ms.load(Ordering::SeqCst);
+    if since != 0 && now_ms().saturating_sub(since) >= AUTO_LOCK_BACKGROUND_MS {
+      self.app_lock.lock();
+    }
   }
 
   pub fn set_ui_language(&self, english: bool) {
@@ -2050,22 +2074,31 @@ impl SessionManager {
 
 
 
-  fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
+  fn send_system_notification(
+    app: &AppHandle,
+    notif_id: i32,
+    title: &str,
+    body: &str,
+    locked_flag: &AtomicBool,
+  ) {
     use tauri_plugin_notification::{NotificationExt, PermissionState};
     let notif = app.notification();
     let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
     if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
-      #[cfg(not(desktop))]
-      {
-        static ANDROID_NOTIF_PERM_REQUESTED: AtomicBool = AtomicBool::new(false);
-        if ANDROID_NOTIF_PERM_REQUESTED.swap(true, Ordering::SeqCst) {
-          return;
-        }
-      }
       perm = notif.request_permission().unwrap_or(PermissionState::Denied);
     }
     if perm == PermissionState::Granted {
-      let _ = notif.builder().id(notif_id).title(title).body(body).show();
+      // Cek ulang tepat sebelum tampil: bila baru terkunci, hanya
+      // teks generik yang boleh ke layar kunci.
+      let (title, body) = if locked_flag.load(Ordering::SeqCst) {
+        ("Muse Hub", "Balasan baru")
+      } else {
+        (title, body)
+      };
+      if let Err(err) = notif.builder().id(notif_id).title(title).body(body).show() {
+        // Kode pendek saja; judul/isi pesan tidak pernah ke log.
+        eprintln!("[notify] MH-NOTIF-01 show gagal: {err}");
+      }
     }
   }
 
@@ -2080,6 +2113,19 @@ impl SessionManager {
     account_uuid: Option<String>,
     group_id: Option<String>,
   ) {
+    self.maybe_auto_lock();
+    // Terkunci: notifikasi generik tanpa alias/preview isi pesan,
+    // termasuk payload event ke frontend.
+    let locked_now = self.app_lock.is_locked();
+    let (title, body) = if locked_now {
+      if self.ui_english.load(Ordering::Relaxed) {
+        ("Muse Hub".to_string(), "New reply".to_string())
+      } else {
+        ("Muse Hub".to_string(), "Balasan baru".to_string())
+      }
+    } else {
+      (title, body)
+    };
     let (show_popup, play_sound, only_when_background, is_same_chat) = {
       let locked = self.inner.lock().await;
       let settings = &locked.store.settings;
@@ -2121,13 +2167,14 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let window_focused = false;
 
+    // Payload event minim data saat terkunci: tanpa id akun/grup.
     let payload = AiReplyNotificationPayload {
       kind: kind.to_string(),
       title: title.clone(),
       body: body.clone(),
-      provider_id: provider_id.clone(),
-      account_uuid: account_uuid.clone(),
-      group_id: group_id.clone(),
+      provider_id: if locked_now { None } else { provider_id.clone() },
+      account_uuid: if locked_now { None } else { account_uuid.clone() },
+      group_id: if locked_now { None } else { group_id.clone() },
       play_sound,
       show_popup,
       only_when_background,
@@ -2179,10 +2226,18 @@ impl SessionManager {
         );
       }
       let app_h = app.clone();
-      let title_owned = title;
-      let body_owned = body;
+      // Notifikasi sistem selalu generik (privat di layar kunci,
+      // plugin tidak menyediakan visibilitas PRIVATE yang terverifikasi);
+      // alias/preview hanya di event dalam aplikasi saat tidak terkunci.
+      let (title_owned, body_owned) = if self.ui_english.load(Ordering::Relaxed) {
+        ("Muse Hub".to_string(), "New reply".to_string())
+      } else {
+        ("Muse Hub".to_string(), "Balasan baru".to_string())
+      };
+      let _ = (title, body);
+      let locked_flag = self.app_lock.locked_flag();
       let _ = tokio::task::spawn_blocking(move || {
-        Self::send_system_notification(&app_h, notif_id, &title_owned, &body_owned);
+        Self::send_system_notification(&app_h, notif_id, &title_owned, &body_owned, &locked_flag);
       });
     }
   }
@@ -2423,6 +2478,11 @@ impl SessionManager {
 
 
   pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
+    self.maybe_auto_lock();
+    // Saat terkunci snapshot penuh tidak di-emit ke frontend.
+    if self.app_lock.is_locked() {
+      return;
+    }
     let _ = app.emit_to("manager", "manager-state-changed", snap);
   }
 
@@ -2431,6 +2491,9 @@ impl SessionManager {
     group_id: &str,
     message: &GroupChatMessage,
   ) -> bool {
+    if app_is_locked() {
+      return false;
+    }
     #[derive(Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct GroupMessagePatchEvent<'a> {
@@ -2447,6 +2510,9 @@ impl SessionManager {
   }
 
   fn emit_stream_text(app: &AppHandle, key: &str, id: &str, content: &str) -> bool {
+    if app_is_locked() {
+      return false;
+    }
     static LAST_STREAM_EMIT_MS: std::sync::OnceLock<
       std::sync::Mutex<HashMap<(String, String), u64>>,
     > = std::sync::OnceLock::new();
@@ -2471,6 +2537,7 @@ impl SessionManager {
   }
 
   pub async fn get_snapshot(&self) -> ManagerSnapshot {
+    self.maybe_auto_lock();
     let mut locked = self.inner.lock().await;
     Self::snapshot_from_locked(&locked)
   }
@@ -2489,6 +2556,8 @@ impl SessionManager {
   }
 
   pub async fn load_chat_history(&self, owner: String, before: usize) -> Result<Vec<GroupChatMessage>, String> {
+    self.maybe_auto_lock();
+    self.ensure_unlocked()?;
     let directory = self.app_data_dir().await;
     let key = self.data_key;
     tokio::task::spawn_blocking(move || AccountStorage::history(&directory, &owner, before, &key))
@@ -2496,10 +2565,19 @@ impl SessionManager {
   }
 
   pub async fn run_startup_tasks(self: &Arc<Self>, app: &AppHandle) {
+    // Terkunci saat boot: jangan tandai selesai — dipanggil lagi
+    // setelah unlock PIN/biometrik (lib.rs) dan baru jalan sekali.
     if self.app_lock.is_locked() {
       return;
     }
     if self.storage_error().await.is_some() {
+      return;
+    }
+    if self
+      .startup_tasks_started
+      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+      .is_err()
+    {
       return;
     }
     #[cfg(desktop)]

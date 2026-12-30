@@ -1,6 +1,85 @@
 use super::*;
 
+pub(super) const MAX_USER_ATTACHMENTS: usize = 6;
+pub(super) const MAX_USER_ATTACHMENT_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
+
 impl SessionManager {
+  /// Tulis file cache plaintext dengan izin 0600 (unix). Enkripsi
+  /// cache penuh belum aman tanpa mengubah semua pembaca media;
+  /// batas ini dicatat di laporan.
+  pub(super) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt;
+      options.mode(0o600);
+    }
+    use std::io::Write;
+    let mut file = options.open(path)?;
+    file.write_all(bytes)
+  }
+
+  /// Canonicalize + wajib di bawah folder staging sendiri.
+  pub(super) fn resolve_own_staging_path(
+    app_data_dir: &Path,
+    raw: &str,
+  ) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(raw.trim()).ok()?;
+    if !canonical.is_file() {
+      return None;
+    }
+    for dir in ["media_cache", "dropped_attachments"] {
+      if let Ok(base) = std::fs::canonicalize(app_data_dir.join(dir)) {
+        if canonical.starts_with(&base) {
+          return Some(canonical);
+        }
+      }
+    }
+    None
+  }
+
+  /// Batas lampiran pengguna ditegakkan backend sebelum decode/cache:
+  /// jumlah, total byte (estimasi base64 sebelum decode), dan
+  /// local_path hanya staging sendiri.
+  pub(super) fn validate_user_attachments(
+    app_data_dir: &Path,
+    atts: &[crate::protocol_client::DirectUploadAttachment],
+  ) -> Result<u64, String> {
+    if atts.len() > MAX_USER_ATTACHMENTS {
+      return Err("Lampiran maksimal 6 berkas".to_string());
+    }
+    let mut total: u64 = 0;
+    for att in atts {
+      if att.name.chars().count() > 255 || att.mime_type.len() > 128 {
+        return Err("Metadata lampiran tidak valid".to_string());
+      }
+      let b64 = att.data_base64.trim();
+      let size: u64 = if !b64.is_empty() {
+        (b64.len() as u64).saturating_mul(3) / 4
+      } else if let Some(raw) = att.local_path.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        let path = if let Some(cache_name) = raw.strip_prefix("cache:") {
+          let safe = Self::validate_media_cache_filename(cache_name)?;
+          Self::resolve_own_staging_path(
+            app_data_dir,
+            &app_data_dir.join("media_cache").join(safe).to_string_lossy(),
+          )
+        } else {
+          Self::resolve_own_staging_path(app_data_dir, raw)
+        }
+        .ok_or_else(|| format!("Lampiran「{}」bukan berkas staging aplikasi", att.name))?;
+        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX)
+      } else {
+        return Err(format!("Lampiran「{}」kosong", att.name));
+      };
+      total = total.saturating_add(size);
+      if total > MAX_USER_ATTACHMENT_TOTAL_BYTES {
+        return Err("Total lampiran melebihi 20 MiB".to_string());
+      }
+    }
+    Ok(total)
+  }
+
   pub(super) async fn ensure_media_cache_file_local(
     &self,
     _app: &AppHandle,
@@ -8,10 +87,9 @@ impl SessionManager {
   ) -> Result<PathBuf, String> {
     let locked = self.inner.lock().await;
     let path = locked.app_data_dir.join("media_cache").join(safe_name);
-    if path.exists() {
-      Ok(path)
-    } else {
-      Err("缓存媒体文件不存在".to_string())
+    match Self::resolve_own_staging_path(&locked.app_data_dir, &path.to_string_lossy()) {
+      Some(canonical) => Ok(canonical),
+      None => Err("缓存媒体文件不存在".to_string()),
     }
   }
 
@@ -336,6 +414,17 @@ impl SessionManager {
       let full_token = &text[prefix_start..token_end];
 
       if let Some(path) = Self::resolve_markdown_local_path(raw_target) {
+        // Balasan AI tidak tepercaya: path lokal arbitrer tidak
+        // pernah dibaca. Hanya staging aplikasi sendiri, dan token
+        // yang ditolak diganti label saja (path tidak diteruskan).
+        let Some(path) = Self::resolve_own_staging_path(app_data_dir, &path.to_string_lossy())
+        else {
+          if !is_image {
+            cleaned.push_str(label);
+          }
+          cursor = token_end;
+          continue;
+        };
         let meta_ok = std::fs::metadata(&path)
           .ok()
           .filter(|m| m.is_file() && m.len() <= MAX_LOCAL_FILE_BYTES);
@@ -362,7 +451,7 @@ impl SessionManager {
                 let kind = crate::protocol_client::classify_media_kind("", None, Some(&file_name));
                 let ext = Self::safe_media_cache_ext(None, Some(&file_name), "");
                 let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-                if std::fs::write(cache_dir.join(&cache_name), &bytes).is_ok() {
+                if Self::write_private_file(&cache_dir.join(&cache_name), &bytes).is_ok() {
                   seen_paths.insert(canonical);
                   let resolved_mime = Self::mime_from_cache_filename(&cache_name).to_string();
                   let text_preview =
@@ -471,7 +560,7 @@ impl SessionManager {
       .filter(|s| !s.is_empty())
       .unwrap_or("application/octet-stream")
       .to_string();
-    if payload.len() > 70_000_000 {
+    if payload.len() > 50 * 1024 * 1024 * 4 / 3 + 4 {
       return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD
@@ -535,7 +624,9 @@ impl SessionManager {
       total_bytes = total_bytes.saturating_add(len);
       entries.push((path, len, modified));
     }
-    if entries.len() <= 400 && total_bytes <= 1024 * 1024 * 1024 {
+    const HARD_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+    const HARD_MAX_FILES: usize = 600;
+    if entries.len() <= 400 && total_bytes <= HARD_MAX_BYTES {
       return;
     }
     entries.sort_by_key(|(_, _, modified)| *modified);
@@ -547,7 +638,10 @@ impl SessionManager {
       if remaining_count <= 300 && total_bytes <= 700 * 1024 * 1024 {
         break;
       }
-      if modified > recent_cutoff {
+      // File baru dilindungi dari prune lunak, tetapi batas keras
+      // total tetap ditegakkan agar cache tidak tumbuh tanpa batas.
+      let over_hard = total_bytes > HARD_MAX_BYTES || remaining_count > HARD_MAX_FILES;
+      if modified > recent_cutoff && !over_hard {
         continue;
       }
       if std::fs::remove_file(&path).is_ok() {
@@ -592,6 +686,8 @@ impl SessionManager {
     let _ = std::fs::create_dir_all(&cache_dir);
     let mut out = Vec::with_capacity(items.len().min(10));
     let mut wrote_file = false;
+    let mut batch_bytes: u64 = 0;
+    const MAX_BATCH_BYTES: u64 = 200 * 1024 * 1024;
 
     if provider_id.is_muse() {
       for dropped in items.iter().skip(10) {
@@ -632,6 +728,12 @@ impl SessionManager {
           continue;
         }
         let file_len = meta.len();
+        if file_len > MAX_BATCH_BYTES || batch_bytes.saturating_add(file_len) > MAX_BATCH_BYTES {
+          let _ = std::fs::remove_file(&tmp_path);
+          item.url.clear();
+          continue;
+        }
+        batch_bytes = batch_bytes.saturating_add(file_len);
         let refined_kind = crate::protocol_client::classify_media_kind(
           &trimmed_url,
           fetched_mime.as_deref(),
@@ -719,7 +821,10 @@ impl SessionManager {
         bytes_opt = crate::protocol_client::read_media_bytes(&mut response, max_bytes).await;
       }
 
-      if let Some(bytes) = bytes_opt {
+      if let Some(bytes) = bytes_opt.filter(|b| {
+        batch_bytes.saturating_add(b.len() as u64) <= MAX_BATCH_BYTES
+      }) {
+        batch_bytes = batch_bytes.saturating_add(bytes.len() as u64);
         let missing_or_generic_mime = fetched_mime
           .as_deref()
           .map(str::trim)
@@ -751,7 +856,7 @@ impl SessionManager {
         );
         let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
         let cache_path = cache_dir.join(&cache_name);
-        if std::fs::write(&cache_path, &bytes).is_ok() {
+        if Self::write_private_file(&cache_path, &bytes).is_ok() {
           wrote_file = true;
           item.local_path = Some(cache_name);
           item.size_bytes = Some(bytes.len() as u64);
@@ -809,20 +914,24 @@ impl SessionManager {
           .and_then(|s| s.strip_prefix("本地大文件路径："))
           .map(str::trim)
           .filter(|s| !s.is_empty())
+          .and_then(|raw| Self::resolve_own_staging_path(app_data_dir, raw))
         {
           return Some(format!(
             "- {} ({}, {}, 未经 Base64 上传，请使用本地工具读取) => {}",
-            disp_name, m.kind, mime, abs_path
+            disp_name, m.kind, mime, abs_path.display()
           ));
         }
         if !include_cached {
           return None;
         }
         let local_name = m.local_path.as_deref()?.trim();
-        if local_name.is_empty() {
+        if Self::validate_media_cache_filename(local_name).is_err() {
           return None;
         }
-        let abs = cache_dir.join(local_name);
+        let abs = Self::resolve_own_staging_path(
+          app_data_dir,
+          &cache_dir.join(local_name).to_string_lossy(),
+        )?;
         Some(format!(
           "- {} ({}, {}) => {}",
           disp_name,
@@ -844,6 +953,7 @@ impl SessionManager {
     atts: &[crate::protocol_client::DirectUploadAttachment],
   ) -> Result<Vec<GroupMediaAttachment>, String> {
     use base64::Engine as _;
+    Self::validate_user_attachments(app_data_dir, atts)?;
     let cache_dir = app_data_dir.join("media_cache");
     let _ = std::fs::create_dir_all(&cache_dir);
     let mut out = Vec::with_capacity(atts.len());
@@ -859,7 +969,11 @@ impl SessionManager {
         if let Some(ref abs_path) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
           if let Some(raw_cache) = abs_path.strip_prefix("cache:") {
             let safe_name = Self::validate_media_cache_filename(raw_cache)?;
-            let path = cache_dir.join(safe_name);
+            let path = Self::resolve_own_staging_path(
+              app_data_dir,
+              &cache_dir.join(safe_name).to_string_lossy(),
+            )
+            .ok_or_else(|| format!("群共享附件「{}」本地缓存不存在或已清理", att.name))?;
             let meta = std::fs::metadata(&path)
               .map_err(|_| format!("群共享附件「{}」本地缓存不存在或已清理", att.name))?;
             if !meta.is_file() {
@@ -885,18 +999,30 @@ impl SessionManager {
             });
             continue;
           }
-          let fallback_ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
+          // local_path hanya staging sendiri (sudah divalidasi);
+          // salin ke cache agar path asal tidak disimpan/diteruskan.
+          let staging = Self::resolve_own_staging_path(app_data_dir, abs_path)
+            .ok_or_else(|| format!("Lampiran「{}」bukan berkas staging aplikasi", att.name))?;
+          let bytes = std::fs::read(&staging)
+            .map_err(|e| format!("Membaca lampiran「{}」gagal: {e}", att.name))?;
+          if bytes.len() as u64 > MAX_USER_ATTACHMENT_TOTAL_BYTES {
+            return Err("Total lampiran melebihi 20 MiB".to_string());
+          }
+          let ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
+          let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+          Self::write_private_file(&cache_dir.join(&cache_name), &bytes)
+            .map_err(|e| format!("缓存上传附件「{}」失败: {e}", att.name))?;
           let resolved_mime = mime_opt
             .map(ToString::to_string)
-            .unwrap_or_else(|| Self::mime_from_cache_filename(&format!("file.{fallback_ext}")).to_string());
+            .unwrap_or_else(|| Self::mime_from_cache_filename(&cache_name).to_string());
           out.push(GroupMediaAttachment {
             kind: kind.to_string(),
             url: String::new(),
             mime_type: Some(resolved_mime),
             name: Some(att.name.clone()),
-            local_path: None,
-            text_preview: Some(format!("本地大文件路径：{abs_path}")),
-            size_bytes: Some(att.size as u64),
+            local_path: Some(cache_name),
+            text_preview: Self::extract_utf8_text_preview(&bytes, mime_opt, Some(&att.name), &att.name),
+            size_bytes: Some(bytes.len() as u64),
             sync_blob_sha256: None,
           });
           continue;
@@ -908,7 +1034,7 @@ impl SessionManager {
       let ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
       let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
       let cache_path = cache_dir.join(&cache_name);
-      std::fs::write(&cache_path, &bytes).map_err(|e| format!("缓存上传附件「{}」失败: {e}", att.name))?;
+      Self::write_private_file(&cache_path, &bytes).map_err(|e| format!("缓存上传附件「{}」失败: {e}", att.name))?;
       let text_preview = att
         .extracted_text
         .as_deref()
@@ -1049,7 +1175,9 @@ impl SessionManager {
           .map(str::trim)
           .filter(|s| !s.is_empty())
         {
-          let abs_path = std::path::PathBuf::from(raw_abs);
+          let Some(abs_path) = Self::resolve_own_staging_path(app_data_dir, raw_abs) else {
+            continue;
+          };
           if let Ok(meta) = std::fs::metadata(&abs_path) {
             if meta.is_file() {
               let name = item
@@ -1067,7 +1195,7 @@ impl SessionManager {
                   mime_type,
                   size: meta.len() as usize,
                   data_base64: String::new(),
-                  local_path: Some(raw_abs.to_string()),
+                  local_path: Some(abs_path.to_string_lossy().to_string()),
                   extracted_text: None,
                 },
                 abs_path,
@@ -1080,7 +1208,12 @@ impl SessionManager {
       if Self::validate_media_cache_filename(local_name).is_err() {
         continue;
       }
-      let path = cache_dir.join(local_name);
+      let Some(path) = Self::resolve_own_staging_path(
+        app_data_dir,
+        &cache_dir.join(local_name).to_string_lossy(),
+      ) else {
+        continue;
+      };
       let Ok(meta) = std::fs::metadata(&path) else {
         continue;
       };
@@ -1475,10 +1608,12 @@ impl SessionManager {
       .filter(|name| !name.is_empty())
       .unwrap_or(safe_cache);
     let mut filename = Self::sanitize_download_filename(desired_name);
-    if !filename.contains('.') {
-      filename.push('.');
-      filename.push_str(ext);
+    // Ekstensi mengikuti berkas cache sendiri, bukan nama saran.
+    if let Some((stem, _)) = filename.rsplit_once('.') {
+      filename = stem.to_string();
     }
+    filename.push('.');
+    filename.push_str(ext);
 
     #[cfg(mobile)]
     {
@@ -1536,7 +1671,7 @@ impl SessionManager {
       }
       fetched_mime = Some(mime);
       data
-    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    } else if trimmed.starts_with("https://") {
       let mut resolved_pid = provider_id
         .as_deref()
         .map(str::trim)
@@ -1608,19 +1743,25 @@ impl SessionManager {
       return Err("不支持的媒体链接协议".to_string());
     };
 
+    // Ekstensi dari magic bytes/mime server, bukan nama saran yang
+    // bisa menyamar (mis. .png berisi executable).
+    let magic_mime = Self::detect_media_mime_from_magic(&bytes);
     let ext = Self::safe_media_cache_ext(
-      fetched_mime.as_deref(),
-      desired_name.as_deref(),
-      &trimmed,
+      magic_mime.or(fetched_mime.as_deref()),
+      None,
+      "",
     );
     let raw_filename = desired_name
       .as_deref()
       .unwrap_or("media");
     let mut filename = Self::sanitize_download_filename(raw_filename);
-    if !filename.contains('.') {
-      filename.push('.');
-      filename.push_str(ext);
+    if let Some((stem, _)) = filename.rsplit_once('.') {
+      if !stem.is_empty() {
+        filename = stem.to_string();
+      }
     }
+    filename.push('.');
+    filename.push_str(ext);
 
     #[cfg(mobile)]
     {
@@ -1667,7 +1808,7 @@ impl SessionManager {
       .join("download_staging");
     std::fs::create_dir_all(&directory).map_err(|err| format!("无法创建临时下载目录: {err}"))?;
     let source = directory.join(Uuid::new_v4().to_string());
-    let result = match std::fs::write(&source, content) {
+    let result = match Self::write_private_file(&source, content) {
       Ok(()) => Self::save_mobile_download(app, source.clone(), filename, mime_type).await,
       Err(err) => Err(format!("保存文件失败: {err}")),
     };
@@ -1745,6 +1886,21 @@ impl SessionManager {
         .cloned().collect();
       for k in keys {
         if let Some(tx) = map.remove(&k) { let _ = tx.send(true); }
+      }
+    }
+  }
+
+  pub(super) fn cancel_group_muse_watchers_for_account(&self, muse_uuid: &str) {
+    if let Ok(mut map) = self.group_muse_watchers.lock() {
+      let keys: Vec<_> = map
+        .keys()
+        .filter(|(uuid, _, _)| uuid == muse_uuid)
+        .cloned()
+        .collect();
+      for k in keys {
+        if let Some(tx) = map.remove(&k) {
+          let _ = tx.send(true);
+        }
       }
     }
   }
@@ -1831,6 +1987,10 @@ impl SessionManager {
       while let Some(ev) = ev_rx.recv().await {
         match ev {
           crate::protocol_muse::MuseFollowupEvent::Completed { text, media } => {
+            if Self::group_turn_cancelled(&group_id, &initial_msg_id) {
+              let _ = cancel_tx.send(true);
+              break;
+            }
             let (clean_text, cached_media) = mgr
               .process_reply_text_and_media(
                 text,
@@ -1848,6 +2008,14 @@ impl SessionManager {
               let mut locked = mgr.inner.lock().await;
               if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
                 if let Some(existing) = g.messages.iter_mut().find(|gm| gm.id == initial_msg_id) {
+                  // Status terminal (termasuk dihentikan pengguna)
+                  // tidak dihidupkan lagi oleh watcher terlambat.
+                  if matches!(
+                    existing.status,
+                    GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                  ) {
+                    msg_missing = true;
+                  } else {
                   let mut mutated = false;
                   if !clean_text.trim().is_empty() && clean_text.trim() != existing.content.trim() {
                     existing.content = clean_text;
@@ -1877,6 +2045,7 @@ impl SessionManager {
                     existing.pending_approval = None;
                     locked.persist_or_notify(MessageWrites::All);
                     emitted_snap = Some(Self::snapshot_from_locked(&locked));
+                  }
                   }
                 } else {
                   msg_missing = true;
@@ -1951,7 +2120,7 @@ impl SessionManager {
     msg_id: &str,
     media: Vec<crate::storage::GroupMediaAttachment>,
   ) {
-    if media.is_empty() {
+    if media.is_empty() || Self::group_turn_cancelled(group_id, msg_id) {
       return;
     }
     let snap = {

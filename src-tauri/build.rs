@@ -24,6 +24,8 @@ const APP_COMMANDS: &[&str] = &[
   "retry_direct_message",
   "export_chat_markdown",
   "export_encrypted_backup",
+  "preview_encrypted_backup",
+  "restore_encrypted_backup",
   "set_protocol_capture_enabled",
   "export_protocol_capture",
   "remove_account",

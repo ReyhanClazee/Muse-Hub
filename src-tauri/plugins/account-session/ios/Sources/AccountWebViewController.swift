@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Tauri
@@ -60,6 +61,38 @@ final class LegacyCookieVault {
     return baseDir.appendingPathComponent("\(clean).json")
   }
 
+  // Kunci AES-256 di Keychain (afterFirstUnlock); berkas cookie di disk
+  // hanya ciphertext AES-GCM, bukan JSON plaintext.
+  private func vaultKey() -> SymmetricKey? {
+    let service = "com.clazepl.musehub.cookie-vault"
+    let account = "vault_key_v1"
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+       let data = item as? Data, data.count == 32 {
+      return SymmetricKey(data: data)
+    }
+    let key = SymmetricKey(size: .bits256)
+    let raw = key.withUnsafeBytes { Data($0) }
+    let addQuery: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+      kSecValueData as String: raw,
+    ]
+    guard SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess else {
+      return nil
+    }
+    return key
+  }
+
   func listProfileUuids() -> [String] {
     lock.lock()
     defer { lock.unlock() }
@@ -90,8 +123,28 @@ final class LegacyCookieVault {
   }
 
   private func loadCookiesLocked(uuid: String) -> [HTTPCookie] {
-    guard let data = try? Data(contentsOf: fileUrl(for: uuid)),
-          let items = try? JSONDecoder().decode([StoredCookie].self, from: data) else {
+    guard let stored = try? Data(contentsOf: fileUrl(for: uuid)) else {
+      return []
+    }
+    let data: Data
+    if let key = vaultKey(),
+       let box = try? AES.GCM.SealedBox(combined: stored),
+       let plain = try? AES.GCM.open(box, using: key) {
+      data = plain
+    } else if (try? JSONDecoder().decode([StoredCookie].self, from: stored)) != nil {
+      // Plaintext lama: terima sekali, tulis ulang terenkripsi.
+      data = stored
+      if let items = try? JSONDecoder().decode([StoredCookie].self, from: stored),
+         let json = try? JSONEncoder().encode(items),
+         let key = vaultKey(),
+         let sealed = try? AES.GCM.seal(json, using: key),
+         let combined = sealed.combined {
+        try? combined.write(to: fileUrl(for: uuid), options: [.atomic, .completeFileProtectionUnlessOpen])
+      }
+    } else {
+      return []
+    }
+    guard let items = try? JSONDecoder().decode([StoredCookie].self, from: data) else {
       return []
     }
     let now = Date().timeIntervalSince1970
@@ -130,7 +183,9 @@ final class LegacyCookieVault {
   }
 
   func saveCookies(uuid: String, cookies: [HTTPCookie]) {
+    // Snapshot kosong (logout) menghapus vault, bukan membiarkan sesi lama.
     guard !cookies.isEmpty else {
+      deleteProfile(uuid: uuid)
       return
     }
     lock.lock()
@@ -169,8 +224,17 @@ final class LegacyCookieVault {
       )
     }
     try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
-    let data = try JSONEncoder().encode(items)
-    try data.write(to: fileUrl(for: uuid), options: .atomic)
+    if items.isEmpty {
+      try? FileManager.default.removeItem(at: fileUrl(for: uuid))
+      return
+    }
+    let json = try JSONEncoder().encode(items)
+    guard let key = vaultKey(),
+          let sealed = try? AES.GCM.seal(json, using: key),
+          let combined = sealed.combined else {
+      throw NSError(domain: "MuseHubCookieVault", code: 1)
+    }
+    try combined.write(to: fileUrl(for: uuid), options: [.atomic, .completeFileProtectionUnlessOpen])
   }
 
   func mergeAndSaveCookies(

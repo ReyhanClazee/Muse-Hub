@@ -13,6 +13,26 @@ const MAX_CHARS_TOTAL: usize = 60_000;
 const MAX_SHEETS: usize = 20;
 const MAX_SHEET_ROWS: usize = 400;
 const MAX_SHEET_COLS: usize = 40;
+/// Batas total hasil dekompresi (DOCX XML / stream PDF). Teks hasil
+/// toh dipotong 36k karakter; di atas ini zip/stream bomb ditolak.
+const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+enum LimitedRead {
+  Ok(Vec<u8>),
+  OverLimit,
+  Failed,
+}
+
+/// Baca paling banyak limit+1 byte; bedakan melebihi limit dari
+/// gagal baca (stream PDF tak-terkompresi tetap fallback ke raw).
+fn read_limited(reader: impl Read, limit: usize) -> LimitedRead {
+  let mut buf = Vec::new();
+  match reader.take(limit as u64 + 1).read_to_end(&mut buf) {
+    Ok(_) if buf.len() <= limit => LimitedRead::Ok(buf),
+    Ok(_) => LimitedRead::OverLimit,
+    Err(_) => LimitedRead::Failed,
+  }
+}
 
 fn clip_with_notice(text: &str, max_chars: usize) -> String {
   let trimmed = text.trim();
@@ -69,25 +89,71 @@ pub fn is_document_attachment(att: &DirectUploadAttachment) -> bool {
   )
 }
 
+/// local_path hanya staging aplikasi sendiri (media_cache /
+/// dropped_attachments), canonicalize menolak symlink keluar.
+pub fn staging_local_path(raw: &str) -> Option<std::path::PathBuf> {
+  let canonical = std::fs::canonicalize(raw.trim()).ok()?;
+  let parent_name = canonical.parent()?.file_name()?.to_str()?;
+  if !matches!(parent_name, "media_cache" | "dropped_attachments") {
+    return None;
+  }
+  canonical.is_file().then_some(canonical)
+}
+
 fn load_attachment_bytes(att: &DirectUploadAttachment) -> Option<Vec<u8>> {
   let b64 = att.data_base64.trim();
   if !b64.is_empty() {
-    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-      if bytes.len() <= MAX_READ_BYTES {
-        return Some(bytes);
-      }
-    }
-  }
-  if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-    if let Ok(meta) = std::fs::metadata(lp) {
-      if meta.is_file() && meta.len() as usize <= MAX_READ_BYTES {
-        if let Ok(bytes) = std::fs::read(lp) {
+    // Tolak sebelum decode: estimasi byte dari panjang base64.
+    if b64.len() / 4 * 3 <= MAX_READ_BYTES {
+      if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+        if bytes.len() <= MAX_READ_BYTES {
           return Some(bytes);
         }
       }
     }
   }
+  if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(path) = staging_local_path(lp) {
+      if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.is_file() && meta.len() as usize <= MAX_READ_BYTES {
+          if let Ok(bytes) = std::fs::read(&path) {
+            return Some(bytes);
+          }
+        }
+      }
+    }
+  }
   None
+}
+
+/// Budget dekompresi arsip spreadsheet (XLSX/ODS = ZIP): jumlah byte
+/// hasil dekompresi semua entry dibatasi sebelum calamine membaca.
+fn zip_decompressed_within_budget(bytes: &[u8]) -> bool {
+  let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
+    return false;
+  };
+  if archive.len() > 512 {
+    return false;
+  }
+  let mut budget = MAX_DECOMPRESSED_BYTES;
+  for i in 0..archive.len() {
+    let Ok(entry) = archive.by_index(i) else {
+      return false;
+    };
+    if entry.is_dir() {
+      continue;
+    }
+    // Ukuran deklarasi melebihi budget langsung tolak; read_limited
+    // menegakkan ukuran aktual bila deklarasi berbohong.
+    if entry.size() > budget as u64 {
+      return false;
+    }
+    let LimitedRead::Ok(data) = read_limited(entry, budget) else {
+      return false;
+    };
+    budget -= data.len();
+  }
+  true
 }
 
 fn local_name_of(raw: &[u8]) -> &[u8] {
@@ -264,14 +330,18 @@ fn extract_docx_text(bytes: &[u8]) -> Option<String> {
     }
   });
   let mut sections = Vec::new();
+  let mut budget = MAX_DECOMPRESSED_BYTES;
   for name in part_names {
-    if let Ok(mut entry) = archive.by_name(&name) {
-      let mut xml_bytes = Vec::new();
-      if entry.read_to_end(&mut xml_bytes).is_ok() {
-        let part = parse_docx_xml_part(&xml_bytes);
-        if !part.is_empty() {
-          sections.push(part);
-        }
+    if let Ok(entry) = archive.by_name(&name) {
+      // Entry yang melebihi sisa budget menolak seluruh dokumen,
+      // bukan dibaca tanpa batas ke memori.
+      let LimitedRead::Ok(xml_bytes) = read_limited(entry, budget) else {
+        return None;
+      };
+      budget -= xml_bytes.len();
+      let part = parse_docx_xml_part(&xml_bytes);
+      if !part.is_empty() {
+        sections.push(part);
       }
     }
   }
@@ -288,11 +358,11 @@ fn extract_doc_legacy_text(bytes: &[u8], _att: &DirectUploadAttachment) -> Optio
     if let Some(lp) = _att
       .local_path
       .as_deref()
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
+      .and_then(staging_local_path)
     {
       if let Ok(out) = std::process::Command::new("/usr/bin/textutil")
-        .args(["-convert", "txt", "-stdout", lp])
+        .args(["-convert", "txt", "-stdout"])
+        .arg(&lp)
         .output()
       {
         if out.status.success() {
@@ -370,6 +440,11 @@ fn format_excel_cell(cell: &Data) -> String {
 }
 
 fn extract_excel_text(bytes: &[u8]) -> Option<String> {
+  // XLSX/ODS/XLSB berbasis ZIP wajib lolos budget dekompresi dulu;
+  // XLS OLE lama bukan ZIP dan sudah dibatasi ukuran input.
+  if bytes.starts_with(b"PK\x03\x04") && !zip_decompressed_within_budget(bytes) {
+    return None;
+  }
   let cursor = Cursor::new(bytes);
   let mut wb = calamine::open_workbook_auto_from_rs(cursor).ok()?;
   let names = wb.sheet_names();
@@ -581,6 +656,7 @@ fn extract_pdf_fallback_text(bytes: &[u8]) -> Option<String> {
     return None;
   }
   let mut parts: Vec<String> = Vec::new();
+  let mut budget = MAX_DECOMPRESSED_BYTES;
   let mut pos = 0usize;
   while let Some(stream_idx) = find_bytes(bytes, b"stream", pos) {
     let after = stream_idx + 6;
@@ -596,11 +672,19 @@ fn extract_pdf_fallback_text(bytes: &[u8]) -> Option<String> {
       break;
     };
     let raw_stream = &bytes[content_start..end_idx];
-    let mut inflated = Vec::new();
-    let decoded = if ZlibDecoder::new(raw_stream).read_to_end(&mut inflated).is_ok() && !inflated.is_empty() {
-      &inflated[..]
-    } else {
-      raw_stream
+    // Stream zlib yang mengembang melebihi sisa budget ditolak
+    // (dilewati), bukan didekompresi tanpa batas.
+    let inflated = read_limited(ZlibDecoder::new(raw_stream), budget);
+    let decoded = match &inflated {
+      LimitedRead::Ok(data) if !data.is_empty() => {
+        budget -= data.len();
+        &data[..]
+      }
+      LimitedRead::Ok(_) | LimitedRead::Failed => raw_stream,
+      LimitedRead::OverLimit => {
+        pos = end_idx + 9;
+        continue;
+      }
     };
     if decoded.windows(2).any(|w| w == b"Tj" || w == b"TJ" || w == b"BT") {
       decode_pdf_bytes_chunk(decoded, &mut parts);
@@ -912,6 +996,29 @@ mod tests {
     let extracted = extract_attachment_text(&att).expect("extract xlsx");
     assert!(extracted.contains("### Sheet: 销售表"));
     assert!(extracted.contains("| 产品 | 销量 |"));
+  }
+
+  #[test]
+  fn read_limited_rejects_over_limit() {
+    assert!(matches!(read_limited(&b"abc"[..], 3), LimitedRead::Ok(ref v) if v == b"abc"));
+    assert!(matches!(read_limited(&b"abcd"[..], 3), LimitedRead::OverLimit));
+    // Zip bomb kecil: entry mengembang jauh di atas budget ditolak.
+    let big = "x".repeat(MAX_DECOMPRESSED_BYTES + 1);
+    let xml = format!("<w:document><w:p><w:r><w:t>{big}</w:t></w:r></w:p></w:document>");
+    let bytes = build_zip_bytes(&[("word/document.xml", &xml)]);
+    assert!(bytes.len() < MAX_DECOMPRESSED_BYTES);
+    assert!(extract_docx_text(&bytes).is_none());
+  }
+
+  #[test]
+  fn xlsx_zip_bomb_over_decompression_budget_rejected() {
+    let big = "x".repeat(MAX_DECOMPRESSED_BYTES + 1);
+    let bytes = build_zip_bytes(&[("xl/worksheets/sheet1.xml", &big)]);
+    assert!(bytes.len() < MAX_DECOMPRESSED_BYTES);
+    assert!(!zip_decompressed_within_budget(&bytes));
+    assert!(extract_excel_text(&bytes).is_none());
+    let small = build_zip_bytes(&[("xl/worksheets/sheet1.xml", "<worksheet/>")]);
+    assert!(zip_decompressed_within_budget(&small));
   }
 
   #[test]

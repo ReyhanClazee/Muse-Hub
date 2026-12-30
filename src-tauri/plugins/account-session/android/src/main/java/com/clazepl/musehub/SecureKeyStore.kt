@@ -18,6 +18,13 @@ import javax.crypto.spec.GCMParameterSpec
  * hanya bungkusnya (AES-256-GCM) dengan kunci Android Keystore yang
  * tidak bisa diekspor. Nilai kunci hanya dikembalikan ke proses Rust
  * aplikasi sendiri lewat command plugin internal, tidak ke webview.
+ *
+ * Batas jujur: kunci wrap TIDAK auth-bound (tanpa
+ * setUserAuthenticationRequired) karena kunci data dibutuhkan saat
+ * startup sebelum PIN/biometrik dan pengguna PIN-saja akan terkunci
+ * permanen. PIN/biometrik adalah gerbang aplikasi, bukan pengikat
+ * kriptografis; akses proses/root dapat membuka vault tanpa PIN.
+ * Auth-bound butuh redesign: database dibuka hanya setelah unlock.
  */
 object SecureKeyStore {
     private const val ALIAS = "musehub_data_key_wrap"

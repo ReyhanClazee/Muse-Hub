@@ -12,6 +12,10 @@ const TABLES: &[&str] = &[
 ];
 // Nama tabel hanya boleh dari whitelist konstanta ini; nilai/owner/id
 // selalu parameter ?1/?2/?3, tidak pernah disusun dari input.
+fn row_aad(table: &str, owner: &str, id: &str) -> String {
+  format!("{table}\u{0}{owner}\u{0}{id}")
+}
+
 fn assert_table(table: &str) {
   assert!(
     TABLES.contains(&table) || matches!(table, "messages" | "tasks" | "threads"),
@@ -125,7 +129,7 @@ impl Writer<'_> {
   ) -> DbResult<()> {
     assert_table(table);
     let payload = serde_json::to_string(record)?;
-    let stored = crate::secure::encrypt_text(&self.key, &payload)?;
+    let stored = crate::secure::encrypt_text_aad(&self.key, &row_aad(table, owner, id), &payload)?;
     let key = (table, owner.to_owned(), id.to_owned());
     let stamp = (position, Sha256::digest(payload.as_bytes()).into());
     if self.old.rows.get(&key) != Some(&stamp) {
@@ -278,10 +282,10 @@ impl Reader<'_> {
     let mut rows = statement.query([owner])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
-      let id = row.get(0)?;
-      let position = row.get(1)?;
+      let id: String = row.get(0)?;
+      let position: usize = row.get(1)?;
       let stored: String = row.get(2)?;
-      let payload = crate::secure::decrypt_text(&self.key, &stored)?;
+      let payload = crate::secure::decrypt_text_aad(&self.key, &row_aad(table, owner, &id), &stored)?;
       self.index.rows.insert((table, owner.to_owned(), id), (position, Sha256::digest(payload.as_bytes()).into()));
       items.push(serde_json::from_str(&payload)?);
     }
@@ -304,7 +308,7 @@ impl Reader<'_> {
       let id: String = row.get(0)?;
       let position: usize = row.get(1)?;
       let stored: String = row.get(2)?;
-      let payload = crate::secure::decrypt_text(&self.key, &stored)?;
+      let payload = crate::secure::decrypt_text_aad(&self.key, &row_aad("messages", &owner, &id), &stored)?;
       let mut message: GroupChatMessage = serde_json::from_str(&payload)?;
       if message.id != id || position != first + messages.len() {
         return Err("消息标识或顺序不匹配".into());
@@ -313,7 +317,7 @@ impl Reader<'_> {
         self.index.rows.insert(("messages", owner.clone(), id.clone()), (position, Sha256::digest(payload.as_bytes()).into()));
       }
       if let Some(stored_task) = row.get::<_, Option<String>>(3)? {
-        let task = crate::secure::decrypt_text(&self.key, &stored_task)?;
+        let task = crate::secure::decrypt_text_aad(&self.key, &row_aad("tasks", &owner, &id), &stored_task)?;
         message.task = Some(serde_json::from_str(&task)?);
         if position >= start {
           self.index.rows.insert(("tasks", owner.clone(), id), (position, Sha256::digest(task.as_bytes()).into()));
@@ -410,12 +414,9 @@ fn recover_interrupted(store: &mut AccountsStoreFile) -> bool {
       if let Some(task) = &mut message.task {
         task.submission_unconfirmed |= message.status == GroupReplyStatus::Streaming;
       }
-      if message.task.is_some() || message.content.trim().is_empty() {
-        message.status = GroupReplyStatus::Error;
-        message.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
-      } else {
-        message.status = GroupReplyStatus::Done;
-      }
+      // Parsial terputus bukan Done: isi dipertahankan, status Error.
+      message.status = GroupReplyStatus::Error;
+      message.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
     } else if message.status == GroupReplyStatus::WaitingApproval {
       let in_mem_only = message.pending_approval.as_ref().is_none_or(|ap| {
         matches!(ap.provider.as_str(), "desktop" | "webview_input" | "webview_click")
@@ -468,10 +469,11 @@ impl Database {
     let backup = directory.join("accounts.json.bak");
     let mut connection = Connection::open(path)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let mut migrated = false;
+    let mut reencrypted_plaintext = false;
     let (mut store, index) = match version {
       0 => {
         let nonempty: bool = transaction.query_row(
@@ -496,9 +498,11 @@ impl Database {
         }
         (copy, index)
       }
-      1 => {
+      1 | SCHEMA => {
         // Migrasi Tahap 3: payload plaintext skema 1 ditulis ulang
         // terenkripsi AES-256-GCM di tempat, lalu versi dinaikkan.
+        // Skema 2 juga dipindai: fast-path lama sempat menulis pesan
+        // plaintext, baris seperti itu dienkripsi ulang di sini.
         // VACUUM setelah commit membuang halaman plaintext lama.
         for table in TABLES.iter().chain(["messages", "tasks"].iter()) {
           let rows: Vec<(String, String, String)> = {
@@ -511,8 +515,12 @@ impl Database {
             mapped.collect::<rusqlite::Result<_>>()?
           };
           for (owner, id, payload) in rows {
-            if !crate::secure::is_encrypted(&payload) {
-              let stored = crate::secure::encrypt_text(&key, &payload)?;
+            if !crate::secure::is_encrypted_v2(&payload) {
+              // Plaintext lama dan v1 tanpa AAD ditulis ulang v2
+              // terikat (tabel, owner, id).
+              reencrypted_plaintext = true;
+              let plain = crate::secure::decrypt_text(&key, &payload)?;
+              let stored = crate::secure::encrypt_text_aad(&key, &row_aad(table, &owner, &id), &plain)?;
               transaction.execute(
                 &format!("UPDATE {table} SET payload=?1 WHERE owner=?2 AND id=?3"),
                 params![stored, owner, id],
@@ -520,20 +528,28 @@ impl Database {
             }
           }
         }
-        transaction.pragma_update(None, "user_version", SCHEMA)?;
+        if version == 1 {
+          transaction.pragma_update(None, "user_version", SCHEMA)?;
+        }
         Reader::load(&transaction, false, key)?
       }
-      SCHEMA => Reader::load(&transaction, false, key)?,
       _ => return Err("数据库版本不兼容，请使用更新版本的 Muse Hub".into()),
     };
-    let migrated_schema = version == 1;
+    let migrated_schema = version == 1 || reencrypted_plaintext;
     transaction.commit()?;
-    connection.execute_batch("PRAGMA journal_mode=WAL;")?;
-    if migrated_schema {
-      // Buang halaman/WAL berisi payload plaintext lama.
-      let _ = connection.execute_batch(
+    connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON;")?;
+    let vacuum_marker = directory.join(".vacuum-pending");
+    if migrated_schema || vacuum_marker.exists() {
+      // Buang halaman/WAL berisi payload plaintext lama. Error tidak
+      // ditelan: marker membuat VACUUM diulang saat buka berikutnya
+      // dan pembukaan ini gagal jujur.
+      if let Err(error) = connection.execute_batch(
         "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
-      );
+      ) {
+        let _ = fs::write(&vacuum_marker, b"1");
+        return Err(format!("VACUUM database gagal, akan diulang: {error}").into());
+      }
+      let _ = fs::remove_file(&vacuum_marker);
     }
     if migrated {
       // Tahap 3: cadangan JSON plaintext tidak dipertahankan.
@@ -634,7 +650,7 @@ impl Database {
           "INSERT INTO messages(owner,id,position,payload) VALUES(?1,?2,?3,?4)
            ON CONFLICT(owner,id) DO UPDATE SET position=excluded.position,payload=excluded.payload",
         )?
-        .execute(params![&owner, target_id, position, &msg_payload])?;
+        .execute(params![&owner, target_id, position, crate::secure::encrypt_text_aad(&self.key, &row_aad("messages", &owner, target_id), &msg_payload)?])?;
     }
     if task_upsert {
       if let Some((ref tp, _)) = task_data {
@@ -643,7 +659,7 @@ impl Database {
             "INSERT INTO tasks(owner,id,payload) VALUES(?1,?2,?3)
              ON CONFLICT(owner,id) DO UPDATE SET payload=excluded.payload",
           )?
-          .execute(params![&owner, target_id, crate::secure::encrypt_text(&self.key, tp)?])?;
+          .execute(params![&owner, target_id, crate::secure::encrypt_text_aad(&self.key, &row_aad("tasks", &owner, target_id), tp)?])?;
       }
     } else if task_delete {
       transaction
@@ -739,14 +755,20 @@ impl AccountStorage {
     let database = self.database.as_ref()?.lock().ok()?;
     let mut statement = database
       .connection
-      .prepare_cached("SELECT payload FROM messages")
+      .prepare_cached("SELECT owner,id,payload FROM messages")
       .ok()?;
     let mut rows = statement.query([]).ok()?;
     while let Ok(Some(row)) = rows.next() {
-      let Ok(stored) = row.get::<_, String>(0) else {
+      let (Ok(owner), Ok(id), Ok(stored)) = (
+        row.get::<_, String>(0),
+        row.get::<_, String>(1),
+        row.get::<_, String>(2),
+      ) else {
         continue;
       };
-      let Ok(payload) = crate::secure::decrypt_text(&self.key, &stored) else {
+      let Ok(payload) =
+        crate::secure::decrypt_text_aad(&self.key, &row_aad("messages", &owner, &id), &stored)
+      else {
         continue;
       };
       let Ok(message) = serde_json::from_str::<GroupChatMessage>(&payload) else {
@@ -787,22 +809,22 @@ impl AccountStorage {
     key: &crate::secure::DataKey,
   ) -> Result<Vec<GroupChatMessage>, String> {
     let mut statement = connection.prepare_cached(
-      "SELECT m.payload,t.payload FROM messages m
+      "SELECT m.id,m.payload,t.payload FROM messages m
        LEFT JOIN tasks t ON m.owner=t.owner AND m.id=t.id
        WHERE m.owner=?1 AND m.position<?2 ORDER BY m.position DESC LIMIT ?3"
     ).map_err(|error| error.to_string())?;
     let rows = statement.query_map(params![owner, before, limit], |row| {
-      Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
     })
       .map_err(|error| error.to_string())?;
     let mut messages = Vec::new();
     for row in rows {
-      let (stored, stored_task) = row.map_err(|error| error.to_string())?;
-      let payload = crate::secure::decrypt_text(key, &stored)?;
+      let (id, stored, stored_task) = row.map_err(|error| error.to_string())?;
+      let payload = crate::secure::decrypt_text_aad(key, &row_aad("messages", owner, &id), &stored)?;
       let mut message: GroupChatMessage = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
       message.task = stored_task
         .as_deref()
-        .map(|task| crate::secure::decrypt_text(key, task))
+        .map(|task| crate::secure::decrypt_text_aad(key, &row_aad("tasks", owner, &id), task))
         .transpose()?
         .as_deref()
         .map(serde_json::from_str)
@@ -834,6 +856,13 @@ mod tests {
 
   impl TempDir {
     fn new(prefix: &str) -> Self {
+      static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+      let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      let path = std::env::temp_dir().join(format!(
+        "musehub-db-test-{prefix}-{}-{n}",
+        std::process::id()
+      ));
+      let _ = fs::remove_dir_all(&path);
       fs::create_dir_all(&path).unwrap();
       Self(path)
     }
@@ -941,12 +970,13 @@ mod tests {
     assert_eq!(store.group_chats[0].messages[0].id, "m15");
     assert_eq!(storage.history_starts().get("group:g1").copied(), Some(15));
 
-    let page = AccountStorage::history(&dir.0, "group:g1", 15).unwrap();
+    let page = AccountStorage::history(&dir.0, "group:g1", 15, &[9u8; 32]).unwrap();
     assert_eq!(page.len(), 15);
     assert_eq!(page[0].id, "m0");
     assert_eq!(page[14].id, "m14");
 
     let mut groups_copy = store.group_chats.clone();
+    let mut chats_copy: Vec<DirectChatRecord> = Vec::new();
     storage.include_history(&mut groups_copy, &mut chats_copy).unwrap();
     assert_eq!(groups_copy[0].messages.len(), 135);
     assert_eq!(groups_copy[0].messages[0].id, "m0");
@@ -1077,7 +1107,7 @@ mod tests {
     // Clear task and mark Done via fast path
     {
       let msg = &mut store.group_chats[0].messages[1];
-      msg.content = "final reply".to_string();
+      msg.content = "final-reply-rahasia-xyz".to_string();
       msg.status = GroupReplyStatus::Done;
       msg.task = None;
     }
@@ -1090,11 +1120,19 @@ mod tests {
     storage.save(&mut store, MessageWrites::Only("m2")).unwrap();
 
     drop(storage);
+    for name in ["accounts.db", "accounts.db-wal"] {
+      if let Ok(bytes) = fs::read(dir.0.join(name)) {
+        assert!(
+          !bytes.windows(24).any(|w| w == b"final-reply-rahasia-xyz"),
+          "plaintext fast-path bocor di {name}"
+        );
+      }
+    }
     let (_, restored, notice) = AccountStorage::open(&legacy, [9u8; 32]);
     assert!(notice.is_none());
     let restored_msgs = &restored.group_chats[0].messages;
     assert_eq!(restored_msgs.len(), 3);
-    assert_eq!(restored_msgs[1].content, "final reply");
+    assert_eq!(restored_msgs[1].content, "final-reply-rahasia-xyz");
     assert_eq!(restored_msgs[1].status, GroupReplyStatus::Done);
     assert!(restored_msgs[1].task.is_none());
     assert_eq!(restored_msgs[2].id, "m2");
@@ -1128,7 +1166,7 @@ mod tests {
           .unwrap()
       };
       for (owner, id, payload) in rows {
-        let plain = crate::secure::decrypt_text(&[9u8; 32], &payload).unwrap();
+        let plain = crate::secure::decrypt_text_aad(&[9u8; 32], &row_aad("messages", &owner, &id), &payload).unwrap();
         connection
           .execute(
             "UPDATE messages SET payload=?1 WHERE owner=?2 AND id=?3",
@@ -1145,5 +1183,40 @@ mod tests {
     drop(storage);
     let db_bytes = fs::read(dir.0.join("accounts.db")).unwrap();
     assert!(!db_bytes.windows(15).any(|w| w == b"rahasia-schema1"));
+  }
+
+  #[test]
+  fn schema2_plaintext_message_rows_reencrypt_on_open() {
+    // Baris plaintext peninggalan fast-path lama (skema tetap 2)
+    // dienkripsi ulang saat database dibuka, isi tetap terbaca.
+    let dir = TempDir::new("schema2-plain");
+    let legacy = dir.0.join("accounts.json");
+    {
+      let (mut storage, mut store, _) = AccountStorage::open(&legacy, [9u8; 32]);
+      store.group_chats.push(make_group(
+        "g1",
+        vec![make_msg("m1", "user", "rahasia-schema2", GroupReplyStatus::Done)],
+      ));
+      storage.save(&mut store, MessageWrites::All).unwrap();
+    }
+    {
+      let connection = Connection::open(dir.0.join("accounts.db")).unwrap();
+      let payload: String = connection
+        .query_row("SELECT payload FROM messages WHERE id='m1'", [], |row| row.get(0))
+        .unwrap();
+      let plain = crate::secure::decrypt_text_aad(&[9u8; 32], &row_aad("messages", "group:g1", "m1"), &payload).unwrap();
+      connection
+        .execute("UPDATE messages SET payload=?1 WHERE id='m1'", params![plain])
+        .unwrap();
+    }
+    let (storage, store, notice) = AccountStorage::open(&legacy, [9u8; 32]);
+    assert!(notice.is_none());
+    assert_eq!(store.group_chats[0].messages[0].content, "rahasia-schema2");
+    drop(storage);
+    for name in ["accounts.db", "accounts.db-wal"] {
+      if let Ok(bytes) = fs::read(dir.0.join(name)) {
+        assert!(!bytes.windows(15).any(|w| w == b"rahasia-schema2"), "{name}");
+      }
+    }
   }
 }

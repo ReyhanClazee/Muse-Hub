@@ -44,6 +44,9 @@ pub struct ProtocolReply {
   pub text: String,
   pub media: Vec<GroupMediaAttachment>,
   pub thread_url: Option<String>,
+  /// false = output parsial tanpa konfirmasi final; pemanggil wajib
+  /// memetakannya ke status error/terpotong, bukan Done.
+  pub complete: bool,
 }
 
 pub fn build_fresh_protocol_http_client(
@@ -443,8 +446,9 @@ pub fn extract_markdown_media(text: &str) -> Vec<GroupMediaAttachment> {
             .next()
             .unwrap_or("")
             .trim_matches(['<', '>']);
+          // Unduhan media hanya HTTPS; HTTP polos tidak pernah
+          // diambil otomatis dari balasan AI.
           let allowed_scheme = url.starts_with("https://")
-            || url.starts_with("http://")
             || (is_image_syntax && url.starts_with("data:image/"));
           let keep = allowed_scheme
             && (is_image_syntax || looks_like_link_media_url(url, label));
@@ -588,6 +592,25 @@ pub fn is_provider_first_party_media_url(
     .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+/// Cookie sesi hanya boleh dikirim ke muse.ai (termasuk subdomain).
+/// Domain media first-party lain (metaaivm/hatch/dll) diambil tanpa
+/// cookie; bila server menolak, media gagal jujur, bukan bocor sesi.
+pub fn cookie_may_be_sent_to(provider_id: &crate::providers::ProviderId, raw: &str) -> bool {
+  if !provider_id.is_muse() || !is_safe_public_url(raw, true) {
+    return false;
+  }
+  let Ok(parsed) = url::Url::parse(raw.trim()) else {
+    return false;
+  };
+  if parsed.port().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+    return false;
+  }
+  parsed
+    .host_str()
+    .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    .is_some_and(|host| host == "muse.ai" || host.ends_with(".muse.ai"))
+}
+
 pub async fn fetch_media_response_with_timeout(
   provider_id: &crate::providers::ProviderId,
   cookie_header: &str,
@@ -598,20 +621,21 @@ pub async fn fetch_media_response_with_timeout(
   let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(10));
   let mut send_cookie = !cookie_header.trim().is_empty();
   for _ in 0..=5 {
-    if !is_safe_public_url(url.as_str(), false)
+    if !is_safe_public_url(url.as_str(), true)
       || !url.username().is_empty()
       || url.password().is_some()
     {
       return None;
     }
     let mut builder = crate::platform::new_reqwest_client_builder()
+      .https_only(true)
       .redirect(reqwest::redirect::Policy::none())
       .user_agent(CHROME_UA)
       .connect_timeout(Duration::from_secs(10))
       .timeout(deadline.checked_duration_since(tokio::time::Instant::now())?);
     builder = builder.dns_resolver(std::sync::Arc::new(MediaDnsResolver));
     let client = builder.build().ok()?;
-    send_cookie &= is_provider_first_party_media_url(provider_id, url.as_str());
+    send_cookie &= cookie_may_be_sent_to(provider_id, url.as_str());
     let mut request = client.get(url.clone());
     if send_cookie {
       request = request.header(reqwest::header::COOKIE, cookie_header);
@@ -715,6 +739,25 @@ mod tests {
     assert_eq!(list[3].name.as_deref(), Some("总结.pdf"));
   }
 
+
+  #[test]
+  fn cookie_only_sent_to_muse_ai_not_media_domains() {
+    let muse = crate::providers::ProviderId::muse();
+    assert!(cookie_may_be_sent_to(&muse, "https://muse.ai/media/a.png"));
+    assert!(cookie_may_be_sent_to(&muse, "https://www.muse.ai/media/a.png"));
+    for url in [
+      "https://vm.metaaivm.com/media/a.mp4",
+      "https://hatch.ai/a.png",
+      "https://museai.com/a.png",
+      "https://metaaiusercontent.com/a.png",
+      "https://muse.ai.evil.example/a.png",
+      "http://muse.ai/a.png",
+    ] {
+      assert!(!cookie_may_be_sent_to(&muse, url), "{url}");
+    }
+    // Markdown HTTP tidak lagi jadi media unduhan otomatis.
+    assert!(extract_markdown_media("![x](http://cdn.example.com/a.png)").is_empty());
+  }
 
   #[test]
   fn muse_first_party_media_url_includes_metaaivm() {

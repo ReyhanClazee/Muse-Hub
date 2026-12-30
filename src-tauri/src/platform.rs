@@ -1483,9 +1483,25 @@ fn load_macos13_disk_cookies(app_data_dir: &Path, uuid: Uuid) -> Vec<StoredMacos
   let Ok(raw) = std::fs::read_to_string(&path) else {
     return Vec::new();
   };
-  let Ok(list) = serde_json::from_str::<Vec<StoredMacos13Cookie>>(&raw) else {
+  // Format sekarang terenkripsi (secure::encrypt_text). Plaintext lama
+  // diterima sekali untuk migrasi lalu langsung ditulis ulang terenkripsi.
+  let (json, legacy_plaintext) = if crate::secure::is_encrypted(raw.trim()) {
+    let Ok(key) = crate::secure::load_or_create_key_file(app_data_dir) else {
+      return Vec::new();
+    };
+    let Ok(plain) = crate::secure::decrypt_text_aad(&key, &format!("macos13-cookies:{}", uuid.hyphenated()), raw.trim()) else {
+      return Vec::new();
+    };
+    (plain, false)
+  } else {
+    (raw, true)
+  };
+  let Ok(list) = serde_json::from_str::<Vec<StoredMacos13Cookie>>(&json) else {
     return Vec::new();
   };
+  if legacy_plaintext && !list.is_empty() {
+    save_macos13_disk_cookies(app_data_dir, uuid, &list);
+  }
   list
     .into_iter()
     .filter(|c| c.expires_at_ms.is_none_or(|exp| exp > now_ms))
@@ -1495,14 +1511,36 @@ fn load_macos13_disk_cookies(app_data_dir: &Path, uuid: Uuid) -> Vec<StoredMacos
 #[cfg(target_os = "macos")]
 fn save_macos13_disk_cookies(app_data_dir: &Path, uuid: Uuid, cookies: &[StoredMacos13Cookie]) {
   let path = macos13_cookie_file_path(app_data_dir, uuid);
+  // Snapshot kosong (logout) menghapus vault, bukan membiarkan sesi lama.
+  if cookies.is_empty() {
+    let _ = std::fs::remove_file(&path);
+    return;
+  }
   if let Some(parent) = path.parent() {
     let _ = std::fs::create_dir_all(parent);
-  }
-  if let Ok(json) = serde_json::to_string(cookies) {
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok() {
-      let _ = std::fs::rename(&tmp, &path);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt as _;
+      let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
+  }
+  let Ok(json) = serde_json::to_string(cookies) else {
+    return;
+  };
+  let Ok(key) = crate::secure::load_or_create_key_file(app_data_dir) else {
+    return;
+  };
+  let Ok(stored) = crate::secure::encrypt_text_aad(&key, &format!("macos13-cookies:{}", uuid.hyphenated()), &json) else {
+    return;
+  };
+  let tmp = path.with_extension("json.tmp");
+  if std::fs::write(&tmp, stored).is_ok() {
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt as _;
+      let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = std::fs::rename(&tmp, &path);
   }
 }
 
@@ -1598,9 +1636,8 @@ fn snapshot_ns_cookies_to_macos13_disk(
       expires_at_ms,
     });
   }
-  if !out.is_empty() {
-    save_macos13_disk_cookies(app_data_dir, uuid, &out);
-  }
+  // Kosong pun menimpa: cookie yang sudah logout tidak hidup lagi.
+  save_macos13_disk_cookies(app_data_dir, uuid, &out);
 }
 
 #[cfg(target_os = "macos")]
@@ -1664,10 +1701,9 @@ fn build_host_specs_from_macos13_disk(
         .trim_start_matches('.')
         .to_ascii_lowercase();
       if domain_norm.is_empty()
-        || (!allowed_hosts.is_empty()
-          && !allowed_hosts
-            .iter()
-            .any(|allowed| crate::providers::host_matches(&domain_norm, allowed)))
+        || !allowed_hosts
+          .iter()
+          .any(|allowed| crate::providers::host_matches(&domain_norm, allowed))
       {
         return None;
       }
@@ -1681,8 +1717,8 @@ fn build_host_specs_from_macos13_disk(
 }
 
 #[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
 pub fn unregister_macos13_webview_store(uuid: Uuid) {
+  macos13_store_registry::remove_store(uuid);
 }
 
 #[cfg(target_os = "macos")]
@@ -1690,6 +1726,7 @@ pub async fn hydrate_macos13_webview_cookies(
   app: &tauri::AppHandle,
   webview: &tauri::Webview,
   uuid: Uuid,
+  _allow_persistent_store: bool,
 ) {
   use objc2::runtime::AnyObject;
   use objc2_foundation::{ns_string, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSameSiteLax, NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure, NSHTTPCookieValue, NSMutableDictionary, NSString};
@@ -2783,10 +2820,9 @@ pub async fn read_macos_cookie_specs_for_hosts(
             let raw_domain = cookie.domain().to_string();
             let domain_norm = raw_domain.trim().trim_start_matches('.').to_ascii_lowercase();
             if domain_norm.is_empty()
-              || (!allowed_hosts.is_empty()
-                && !allowed_hosts
-                  .iter()
-                  .any(|allowed| crate::providers::host_matches(&domain_norm, allowed)))
+              || !allowed_hosts
+                .iter()
+                .any(|allowed| crate::providers::host_matches(&domain_norm, allowed))
             {
               continue;
             }
@@ -3346,10 +3382,9 @@ pub async fn read_linux_cookie_specs(
         .to_ascii_lowercase();
       let host = domain.trim_start_matches('.');
       if host.is_empty()
-        || (!allowed_hosts.is_empty()
-          && !allowed_hosts
-            .iter()
-            .any(|allowed| crate::providers::host_matches(host, allowed)))
+        || !allowed_hosts
+          .iter()
+          .any(|allowed| crate::providers::host_matches(host, allowed))
       {
         continue;
       }
@@ -3612,8 +3647,7 @@ pub async fn read_windows_cookie_specs(
                 let domain = take_pwstr(raw_domain).to_ascii_lowercase();
                 let host = domain.trim_start_matches('.');
                 if host.is_empty()
-                  || (!allowed_hosts.is_empty()
-                    && !allowed_hosts.iter().any(|allowed| crate::providers::host_matches(host, allowed)))
+                  || !allowed_hosts.iter().any(|allowed| crate::providers::host_matches(host, allowed))
                 {
                   continue;
                 }
@@ -3783,10 +3817,13 @@ pub async fn delete_desktop_profile(
       })
       .map_err(|e| format!("调度主线程清理 WKWebsiteDataStore 失败: {e}"))?;
 
-    tokio::time::timeout(std::time::Duration::from_secs(15), rx)
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
       .await
       .map_err(|_| "等待 WKWebsiteDataStore 清理完成超时".to_string())?
-      .map_err(|_| "等待 WKWebsiteDataStore 清理完成中断".to_string())?
+      .map_err(|_| "等待 WKWebsiteDataStore 清理完成中断".to_string())?;
+    let _ = std::fs::remove_file(macos13_cookie_file_path(app_data_dir, parsed));
+    unregister_macos13_webview_store(parsed);
+    outcome
   }
 
   #[cfg(not(target_os = "macos"))]

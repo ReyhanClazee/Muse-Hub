@@ -115,6 +115,7 @@ class AccountWebActivity : AppCompatActivity() {
     private val pendingBlobTokens = HashMap<String, BlobInitMeta>()
     private val activeBlobSessions = HashMap<String, BlobTransferSession>()
     private val blobBridge = AndroidBlobDownloadBridge()
+    @Volatile private var lastUserTouchMs = 0L
     private var downloadBannerHideRunnable: Runnable? = null
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
@@ -403,7 +404,7 @@ class AccountWebActivity : AppCompatActivity() {
         """
 
         private const val ANDROID_DOWNLOAD_BRIDGE_NAME = "__musehubAndroidDownload"
-        private const val MAX_BLOB_DOWNLOAD_BYTES = 256L * 1024L * 1024L
+        private const val MAX_BLOB_DOWNLOAD_BYTES = 64L * 1024L * 1024L
         private const val BLOB_DOWNLOAD_INIT_SCRIPT = """
             (() => {
               try {
@@ -464,7 +465,7 @@ class AccountWebActivity : AppCompatActivity() {
                         blob = await res.blob();
                       }
                       if (blob.size > $MAX_BLOB_DOWNLOAD_BYTES) {
-                        throw new Error('File exceeds 256MB limit');
+                        throw new Error('File exceeds 64MB limit');
                       }
                       bridge.beginDirectBlobDownload(token, hintName || '', blob.type || '');
                       const chunkSize = 384 * 1024;
@@ -934,6 +935,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         AccountSessionLanguage.init(this)
         runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
@@ -1422,7 +1424,12 @@ class AccountWebActivity : AppCompatActivity() {
             created.visibility = View.INVISIBLE
             created.isFocusable = false
             created.isFocusableInTouchMode = false
-            created.setOnTouchListener { _, _ -> !mainInputEnabled }
+            created.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                lastUserTouchMs = android.os.SystemClock.elapsedRealtime()
+            }
+            !mainInputEnabled
+        }
 
             configureAccountWebView(
                 wv = created,
@@ -1698,7 +1705,12 @@ class AccountWebActivity : AppCompatActivity() {
         popup.visibility = View.INVISIBLE
         popup.isFocusable = false
         popup.isFocusableInTouchMode = false
-        popup.setOnTouchListener { _, _ -> !popupInputEnabled }
+        popup.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                lastUserTouchMs = android.os.SystemClock.elapsedRealtime()
+            }
+            !popupInputEnabled
+        }
 
         configureAccountWebView(
             wv = popup,
@@ -2703,7 +2715,7 @@ class AccountWebActivity : AppCompatActivity() {
                     blob = await response.blob();
                   }
                   if (blob.size > $MAX_BLOB_DOWNLOAD_BYTES) {
-                    throw new Error(${JSONObject.quote(AccountSessionLanguage.text("Berkas melebihi batas 256 MB", "Berkas melebihi batas 256 MB"))});
+                    throw new Error(${JSONObject.quote(AccountSessionLanguage.text("Berkas melebihi batas 64 MB", "Berkas melebihi batas 64 MB"))});
                   }
                   const mime = blob.type || '';
                   bridge.beginBlobDownload(token, hintName, mime);
@@ -2734,11 +2746,29 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private inner class AndroidBlobDownloadBridge {
+        // Bridge terekspos ke semua frame: panggilan langsung hanya sah
+        // dari halaman origin terpercaya sesaat setelah gestur pengguna.
+        private fun directCallAllowed(): Boolean {
+            val spec = currentSpec ?: return false
+            val view = if (popupOverlayRoot.visibility == View.VISIBLE && popupWebView != null) {
+                popupWebView
+            } else {
+                mainWebView
+            } ?: return false
+            val pageUrl = view.url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            if (!AccountSessionCoordinator.hostMatchesAllowed(pageUrl, spec.allowedHosts)) {
+                return false
+            }
+            val sinceTouch = android.os.SystemClock.elapsedRealtime() - lastUserTouchMs
+            return lastUserTouchMs > 0L && sinceTouch in 0..60_000L
+        }
+
         @JavascriptInterface
         fun requestDirectDownload(url: String, filename: String) {
             val cleanedUrl = url.trim()
             if (cleanedUrl.isEmpty()) return
             uiHandler.post {
+                if (!directCallAllowed()) return@post
                 val spec = currentSpec ?: return@post
                 val view = if (popupOverlayRoot.visibility == View.VISIBLE && popupWebView != null) {
                     popupWebView
@@ -2762,6 +2792,15 @@ class AccountWebActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun beginDirectBlobDownload(token: String, hintName: String, mimeType: String) {
+            if (!android.os.Looper.getMainLooper().isCurrentThread) {
+                uiHandler.post { beginDirectBlobDownload(token, hintName, mimeType) }
+                return
+            }
+            if (!directCallAllowed()) return
+            if (token.length !in 4..128) return
+            synchronized(blobLock) {
+                if (activeBlobSessions.size + pendingBlobTokens.size >= 2) return
+            }
             val gen = activeSessionGeneration.get()
             val defaultName = sanitizeDownloadFilename(hintName.trim().ifEmpty { null }, mimeType)
             synchronized(blobLock) {
@@ -2823,6 +2862,10 @@ class AccountWebActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun appendBlobChunk(token: String, base64Chunk: String) {
+            if (base64Chunk.length > 1_400_000) {
+                abortBlobSession(token)
+                return
+            }
             val session = synchronized(blobLock) { activeBlobSessions[token] } ?: return
             if (session.generation != activeSessionGeneration.get()) {
                 abortBlobSession(token)
@@ -2842,7 +2885,7 @@ class AccountWebActivity : AppCompatActivity() {
                         activeBlobSessions.remove(token)
                         runCatching { active.stream.close() }
                         active.tempFile.delete()
-                        onDownloadFailed(active.generation, AccountSessionLanguage.text("Berkas melebihi batas 256 MB", "Berkas melebihi batas 256 MB"))
+                        onDownloadFailed(active.generation, AccountSessionLanguage.text("Berkas melebihi batas 64 MB", "Berkas melebihi batas 64 MB"))
                         return
                     }
                     active.stream.write(bytes)

@@ -3,6 +3,19 @@ use super::*;
 
 
 impl SessionManager {
+  /// Status terminal tidak ditimpa update terlambat (mis. hasil
+  /// dispatch lama tiba setelah cancel/retry). Retry/approval
+  /// mereset status ke Sending lebih dulu, jadi tetap bisa jalan.
+  pub(super) fn direct_reply_transition_allowed(
+    prev: GroupReplyStatus,
+    _next: GroupReplyStatus,
+  ) -> bool {
+    !matches!(
+      prev,
+      GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+    )
+  }
+
   pub(super) async fn finalize_cancelled_direct_reply(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -26,13 +39,14 @@ impl SessionManager {
           ) {
             msg.stage_label = None;
             msg.pending_approval = None;
-            if msg.content.trim().is_empty() {
-              msg.status = GroupReplyStatus::Error;
-              msg.error = Some("已手动停止生成".to_string());
+            // Dibatalkan = Error walau ada isi parsial (isi tetap
+            // dipertahankan), bukan Done.
+            msg.status = GroupReplyStatus::Error;
+            msg.error = Some(if msg.content.trim().is_empty() {
+              "已手动停止生成".to_string()
             } else {
-              msg.status = GroupReplyStatus::Done;
-              msg.error = None;
-            }
+              "Dihentikan sebelum selesai; balasan parsial di atas belum tentu lengkap".to_string()
+            });
             changed = true;
           }
         }
@@ -49,6 +63,38 @@ impl SessionManager {
 
 
 
+
+  /// Batalkan semua turn direct akun ini (hapus/logout/clear).
+  /// Hasil terlambat tidak ditulis karena dispatch memilih cabang
+  /// cancel dan update_direct_reply menolak status terminal.
+  pub(super) fn cancel_direct_turns_for_account(&self, key: &AccountKey) -> usize {
+    let mut count = 0;
+    if let Ok(mut map) = self.direct_inflight_cancels.lock() {
+      let keys: Vec<_> = map
+        .keys()
+        .filter(|(pid, uuid, _)| pid == &key.provider_id && uuid == &key.uuid)
+        .cloned()
+        .collect();
+      for k in keys {
+        if let Some(tx) = map.remove(&k) {
+          let _ = tx.send(());
+          count += 1;
+        }
+      }
+    }
+    count
+  }
+
+  pub(super) fn cancel_all_direct_turns(&self) -> usize {
+    let mut count = 0;
+    if let Ok(mut map) = self.direct_inflight_cancels.lock() {
+      for (_, tx) in map.drain() {
+        let _ = tx.send(());
+        count += 1;
+      }
+    }
+    count
+  }
 
   pub(super) fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
     acc.provider_id.is_muse()
@@ -236,13 +282,21 @@ impl SessionManager {
     let attempted = keys.len();
     let mut succeeded = 0usize;
     let mut any_changed = false;
+    // Deadline total di bawah timeout frontend (60 dtk): akun yang
+    // tidak terjangkau dihitung belum berhasil (Partial), bukan
+    // membuat frontend menyerah sementara backend masih jalan.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
     for (idx, key) in keys.into_iter().enumerate() {
+      let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if remaining.is_zero() {
+        break;
+      }
       if idx > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(180)).await;
       }
       // Timeout per akun: satu akun macet tidak menggantung sinkron.
       if let Ok((ok, changed)) = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
+        remaining.min(std::time::Duration::from_secs(20)),
         self.refresh_account_quota_only_inner(app, key, allow_cold_spawn, false),
       )
       .await
@@ -650,26 +704,77 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+    include_history: Option<bool>,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .send_direct_message_with_client_id(
+        app,
+        raw_provider,
+        raw_uuid,
+        raw_content,
+        attachments,
+        include_history,
+        None,
+      )
+      .await
+  }
+
+  /// client_msg_id mengikat payload: kirim ulang ID sama + payload
+  /// sama = snapshot tanpa turn baru; ID sama payload beda = error.
+  #[allow(clippy::too_many_arguments)]
+  pub async fn send_direct_message_with_client_id(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    raw_content: &str,
+    attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
     _include_history: Option<bool>,
+    client_msg_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let content = raw_content.trim().chars().take(60000).collect::<String>();
     let atts = attachments.unwrap_or_default();
-    if atts.len() > 6 {
-      return Err("单次最多附加 6 个文件".to_string());
-    }
-    for att in &atts {
-      if att.data_base64.trim().is_empty() && att.local_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-        continue;
-      }
-      if att.data_base64.len() > 70_000_000 {
-        return Err(format!("文件「{}」体积超过 50MB 限制", att.name));
-      }
-    }
     if content.is_empty() && atts.is_empty() {
       return Err("请输入要发送的消息内容".to_string());
+    }
+    let client_msg_id = match client_msg_id {
+      Some(raw) => {
+        let id = raw.trim().to_string();
+        if id.len() < 8
+          || id.len() > 128
+          || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+          return Err("clientMsgId tidak valid".to_string());
+        }
+        Some(id)
+      }
+      None => None,
+    };
+    let client_fingerprint = client_msg_id.as_ref().map(|_| {
+      use sha2::{Digest, Sha256};
+      let mut hasher = Sha256::new();
+      hasher.update(content.as_bytes());
+      for att in &atts {
+        hasher.update([0u8]);
+        hasher.update(att.name.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(att.mime_type.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(att.data_base64.trim().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(att.local_path.as_deref().unwrap_or_default().as_bytes());
+      }
+      format!("{:x}", hasher.finalize())
+    });
+    {
+      let app_data_dir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.clone()
+      };
+      Self::validate_user_attachments(&app_data_dir, &atts)?;
     }
 
     let key = AccountKey {
@@ -696,6 +801,25 @@ impl SessionManager {
         (acc.alias, timezone)
       };
 
+      if let (Some(cid), Some(fp)) = (&client_msg_id, &client_fingerprint) {
+        let prefix = format!("client:{cid}:");
+        if let Some(chat) = locked.store.direct_chats.iter().find(|c| {
+          c.provider_id.as_ref() == Some(&key.provider_id) && c.account_uuid == uuid
+        }) {
+          let existing = chat
+            .messages
+            .iter()
+            .chain(chat.archived_topics.iter().flat_map(|t| t.messages.iter()))
+            .filter(|m| m.role == "user")
+            .find_map(|m| m.remote_id.as_deref().filter(|r| r.starts_with(&prefix)));
+          if let Some(found) = existing {
+            if found == format!("{prefix}{fp}") {
+              return Ok(Self::snapshot_from_locked(&locked));
+            }
+            return Err("clientMsgId sudah dipakai dengan payload berbeda".to_string());
+          }
+        }
+      }
       let user_media = if atts.is_empty() {
         Vec::new()
       } else {
@@ -718,7 +842,10 @@ impl SessionManager {
         auto_routed_channel: None,
         media: user_media,
         pending_approval: None,
-        remote_id: None,
+        remote_id: match (&client_msg_id, &client_fingerprint) {
+          (Some(cid), Some(fp)) => Some(format!("client:{cid}:{fp}")),
+          _ => None,
+        },
         note_actions: Vec::new(),
         reply_to_id: None,
         task: None,
@@ -785,16 +912,9 @@ impl SessionManager {
       let _ = &recent_user_texts;
       
       
+      // Balasan Streaming lama dibiarkan: dispatch-nya sendiri yang
+      // menentukan Done/Error. Memaksanya Done di sini = status palsu.
       let msgs = &mut locked.store.direct_chats[pos].messages;
-      for prev in msgs.iter_mut() {
-        if prev.role == "assistant"
-          && prev.status == GroupReplyStatus::Streaming
-          && !prev.content.trim().is_empty()
-        {
-          prev.status = GroupReplyStatus::Done;
-          prev.stage_label = None;
-        }
-      }
       msgs.push(user_msg);
       msgs.push(assistant_msg);
       if let Err(error) = locked.persist_metadata() {
@@ -852,7 +972,18 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let cancel_key = (key.provider_id.clone(), key.uuid.clone(), assistant_msg_id.clone());
       let prompt = context_prompt.as_deref().unwrap_or(&content).to_string();
-      let cookie_header = match mgr.read_protocol_cookie_header_for_key(&app_handle, &key).await {
+      let cookie_result = tokio::select! {
+        _ = &mut cancel_rx => None,
+        res = mgr.read_protocol_cookie_header_for_key(&app_handle, &key) => Some(res),
+      };
+      let Some(cookie_result) = cookie_result else {
+        if let Ok(mut map) = mgr.direct_inflight_cancels.lock() { map.remove(&cancel_key); }
+        mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
+          GroupReplyStatus::Error, None, Some(Some("已取消".to_string())),
+          None, None, Some(None), true).await;
+        return;
+      };
+      let cookie_header = match cookie_result {
         Ok(c) if !c.trim().is_empty() => c,
         Ok(_) => {
           mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
@@ -903,10 +1034,20 @@ impl SessionManager {
       };
       match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(reply) => {
+          let reply_complete = reply.complete;
           let (clean_text, media) = mgr.process_reply_text_and_media(
             reply.text, reply.media, &key.provider_id, &cookie_header).await;
+          // Balasan kosong bukan Done; parsial tanpa penanda selesai
+          // dari protokol ditangani kontrak ProtocolOutcome::Partial.
+          let (status, error) = if clean_text.trim().is_empty() && media.is_empty() {
+            (GroupReplyStatus::Error, Some(Some("Balasan kosong atau terpotong".to_string())))
+          } else if !reply_complete {
+            (GroupReplyStatus::Error, Some(Some("MH-PARSIAL-01 Balasan baru sebagian dan belum terkonfirmasi final; sinkronkan untuk mengambil sisanya".to_string())))
+          } else {
+            (GroupReplyStatus::Done, Some(None))
+          };
           mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
-            GroupReplyStatus::Done, Some(clean_text), Some(None), Some(media),
+            status, Some(clean_text), error, Some(media),
             reply.thread_url, Some(None), true).await;
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
@@ -979,8 +1120,11 @@ impl SessionManager {
           let Some(m) = topic_messages.iter_mut().find(|m| m.id == msg_id) else { return; };
           (m, topic_thread_url)
         };
-      if let Some(tu) = new_thread_url { *owner_thread_url = Some(tu); }
       let prev_status = msg.status;
+      if !Self::direct_reply_transition_allowed(prev_status, status) {
+        return;
+      }
+      if let Some(tu) = new_thread_url { *owner_thread_url = Some(tu); }
       msg.status = status;
       msg.stage_label = match status {
         GroupReplyStatus::Sending => Some("Berpikir…".to_string()),
@@ -1138,7 +1282,12 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_handle = app.clone();
     let mid = msg_id.to_string();
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(mut map) = self.direct_inflight_cancels.lock() {
+      map.insert((key.provider_id.clone(), key.uuid.clone(), mid.clone()), cancel_tx);
+    }
     tauri::async_runtime::spawn(async move {
+      let cancel_key = (key.provider_id.clone(), key.uuid.clone(), mid.clone());
       let cookie_header = match mgr.read_protocol_cookie_header_for_key(&app_handle, &key).await {
         Ok(c) => c,
         Err(hint) => {
@@ -1164,19 +1313,37 @@ impl SessionManager {
         .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
         .or_else(|| approval.conversation_id.as_deref().map(str::trim)
           .filter(|s| !s.is_empty()).map(ToString::to_string));
-      let outcome = mgr.resolve_muse_approval_with_tracking(
-        &key, &cookie_header, muse_sid.as_deref(), &approval.approval_id,
-        &clean_decision, approval.message_revision,
-        approval.allow_always_scope.as_deref(), Some(prog_tx),
-        !is_negative_approval_decision(&clean_decision)).await;
+      let outcome = tokio::select! {
+        _ = &mut cancel_rx => None,
+        res = mgr.resolve_muse_approval_with_tracking(
+          &key, &cookie_header, muse_sid.as_deref(), &approval.approval_id,
+          &clean_decision, approval.message_revision,
+          approval.allow_always_scope.as_deref(), Some(prog_tx),
+          !is_negative_approval_decision(&clean_decision)) => Some(res),
+      };
       let _ = fwd.await;
+      if let Ok(mut map) = mgr.direct_inflight_cancels.lock() { map.remove(&cancel_key); }
+      let Some(outcome) = outcome else {
+        mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &mid,
+          GroupReplyStatus::Error, None, Some(Some("已取消".to_string())),
+          None, None, Some(None), true).await;
+        return;
+      };
       match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(reply) => {
+          let reply_complete = reply.complete;
           let final_text = merge_protocol_reply_text(&base_text, &reply.text);
           let (clean_text, media) = mgr.process_reply_text_and_media(
             final_text, reply.media, &key.provider_id, &cookie_header).await;
+          let (status, error) = if clean_text.trim().is_empty() && media.is_empty() {
+            (GroupReplyStatus::Error, Some(Some("Balasan kosong atau terpotong".to_string())))
+          } else if !reply_complete {
+            (GroupReplyStatus::Error, Some(Some("MH-PARSIAL-01 Balasan baru sebagian dan belum terkonfirmasi final; sinkronkan untuk mengambil sisanya".to_string())))
+          } else {
+            (GroupReplyStatus::Done, Some(None))
+          };
           mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &mid,
-            GroupReplyStatus::Done, Some(clean_text), Some(None), Some(media),
+            status, Some(clean_text), error, Some(media),
             reply.thread_url, Some(None), true).await;
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
@@ -1491,15 +1658,21 @@ impl SessionManager {
           } else {
             0
           };
+          let reply_complete = reply.complete;
           let final_text = merge_protocol_reply_text(&base_text, &reply.text);
+          let (done_status, done_error) = if reply_complete {
+            (GroupReplyStatus::Done, Some(None))
+          } else {
+            (GroupReplyStatus::Error, Some(Some("MH-PARSIAL-01 Balasan baru sebagian dan belum terkonfirmasi final; sinkronkan untuk mengambil sisanya".to_string())))
+          };
           let updated_done = mgr
             .update_group_message_state(
               &app_handle,
               &gid,
               &mid,
-              GroupReplyStatus::Done,
+              done_status,
               Some(final_text.clone()),
-              Some(None),
+              done_error,
               true,
             )
             .await;
@@ -1523,6 +1696,7 @@ impl SessionManager {
               true,
             )
             .await;
+          mgr.resume_group_workflow_after_recovery(&app_handle, &gid, &mid).await;
         }
         crate::protocol_client::ProtocolOutcome::NeedsApproval {
           partial_text,
@@ -1565,6 +1739,7 @@ impl SessionManager {
               true,
             )
             .await;
+          mgr.resume_group_workflow_after_recovery(&app_handle, &gid, &mid).await;
         }
       }
     });
@@ -1631,7 +1806,10 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    
+    self.cancel_direct_turns_for_account(&AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.clone(),
+    });
     let snap = {
       let mut locked = self.inner.lock().await;
       let display_label = resolve_provider(&provider_id)
