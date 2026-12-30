@@ -126,8 +126,9 @@ impl SessionManager {
         .map(|(att, _)| att)
         .collect()
     };
+    let app_data_dir = self.app_data_dir().await;
     let doc_block_opt = if !user_uploads.is_empty() {
-      crate::doc_extract::format_extracted_documents_block(&user_uploads)
+      crate::doc_extract::format_extracted_documents_block(Some(&app_data_dir), &user_uploads)
     } else {
       None
     };
@@ -235,7 +236,12 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
-      while let Some(partial) = prog_rx.recv().await {
+      while let Some(mut partial) = prog_rx.recv().await {
+        // Coalesce: partial kumulatif, hanya terbaru yang diteruskan
+        // agar antrean tidak memproses teks basi satu per satu.
+        while let Ok(next) = prog_rx.try_recv() {
+          partial = next;
+        }
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
@@ -434,12 +440,12 @@ impl SessionManager {
         switch_count = switch_count.saturating_add(1);
         let switch_msg = match limit_kind {
           Some(crate::protocol_muse::MuseVideoLimitKind::Region) => {
-            format!("当前账号/代理地区不支持视频生成，自动切换至 {next_alias} 重试...")
+            format!("Akun/proksi saat ini tidak mendukung pembuatan video di wilayah ini, beralih otomatis ke {next_alias} dan mencoba lagi…")
           }
           Some(crate::protocol_muse::MuseVideoLimitKind::Daily) => {
-            format!("当前账号 24h 视频额度已达上限，自动切换至 {next_alias} 重试...")
+            format!("Kuota video 24 jam akun ini habis, beralih otomatis ke {next_alias} dan mencoba lagi…")
           }
-          _ => format!("当前账号本周视频额度已达上限，自动切换至 {next_alias} 重试..."),
+          _ => format!("Kuota video mingguan akun ini habis, beralih otomatis ke {next_alias} dan mencoba lagi…"),
         };
         let _ = prog_tx.send(switch_msg);
         active_muse_key = next_key.clone();
@@ -1527,7 +1533,7 @@ impl SessionManager {
                       msg_id,
                       GroupReplyStatus::Error,
                       None,
-                      Some(Some("已取消交互输入".to_string())),
+                      Some(Some("Input interaksi dibatalkan".to_string())),
                       true,
                     )
                     .await;
@@ -1734,13 +1740,13 @@ impl SessionManager {
         "【退回重做】按接力模板「{}」第 {}/{} 步处理",
         tpl.name, step_no, total
       ));
-      format!("退回·{} {}/{}", tpl.name, step_no, total)
+      format!("Ulang·{} {}/{}", tpl.name, step_no, total)
     } else {
       parts.push(format!(
         "按接力模板「{}」第 {}/{} 步执行",
         tpl.name, step_no, total
       ));
-      format!("模板·{} {}/{}", tpl.name, step_no, total)
+      format!("Templat·{} {}/{}", tpl.name, step_no, total)
     };
     if !step.stage_prompt.trim().is_empty() {
       parts.push(format!("要求：{}", step.stage_prompt.trim()));
@@ -1889,7 +1895,7 @@ impl SessionManager {
   }
 
   pub(super) fn is_group_review_stage(stage_label: Option<&str>) -> bool {
-    matches!(stage_label, Some("方案初稿" | "交叉评审" | "综合定稿"))
+    matches!(stage_label, Some("Draf awal" | "Review silang" | "Sintesis final" | "方案初稿" | "交叉评审" | "综合定稿"))
   }
 
   pub(super) fn build_group_review_stage(
@@ -1917,7 +1923,7 @@ impl SessionManager {
       })
       .collect::<Vec<_>>()
       .join("\n\n");
-    let is_final = stage_label == Some("综合定稿");
+    let is_final = matches!(stage_label, Some("Sintesis final" | "综合定稿"));
     let format_with_body = |body: &str| match is_final {
       true => format!("请结合以下初稿与审阅意见，整合输出最终可直接落地的完整结论：\n{body}"),
       false => format!("请检查以下初稿中的漏洞、边界风险与遗漏，并给出具体修正建议：\n{body}"),
@@ -2176,7 +2182,7 @@ impl SessionManager {
         .max_relay_hops
         .clamp(1, MAX_GROUP_RELAY_HOPS);
       let commander_alias = Self::resolve_member_alias_locked(&locked, &commander_key)
-        .unwrap_or_else(|| "指挥官".to_string());
+        .unwrap_or_else(|| "Komandan".to_string());
       let workers =
         Self::commander_workers_for_round(&locked, group_index, &commander_key, &user_msg_id);
       let Some(task) = locked.store.group_chats[group_index].messages.iter_mut()
@@ -2270,7 +2276,7 @@ impl SessionManager {
         }
         let previous_len = messages.len();
         let ts = now_ms();
-        let stage_label = format!("指挥派单 · R{round}");
+        let stage_label = format!("Tugas dari komandan · R{round}");
         let mut created = Vec::with_capacity(tasks.len());
         for (offset, task) in tasks.into_iter().enumerate() {
           let w_msg_id = Uuid::new_v4().hyphenated().to_string();
@@ -2359,7 +2365,7 @@ impl SessionManager {
           round, max_rounds, &raw_user_content, &worker_outcomes,
         );
         let sid = Uuid::new_v4().hyphenated().to_string();
-        let stage_label = format!("指挥汇总 · R{round}");
+        let stage_label = format!("Ringkasan komandan · R{round}");
         let mut task = GroupReplyTask::new(&user_msg_id, &raw_user_content, GroupTaskKind::CommanderSummary);
         task.instruction = Some(synth_inst.clone());
         task.await_dispatch = false;
@@ -2475,6 +2481,17 @@ impl SessionManager {
       }
     };
 
+    // Semaphore global sebelum member lock: turn yang antre permit
+    // tidak memegang lock akun, jadi switch video/direct akun sama
+    // tidak terblokir dan tidak ada inversi urutan lock (pemegang
+    // permit yang mengambil channel lock anggota lain).
+    let _turn_permit = crate::group_transport::group_turn_semaphore()
+      .acquire_owned()
+      .await
+      .ok();
+    if Self::group_turn_cancelled(group_id, msg_id) {
+      return None;
+    }
     let member_guard = if matches!(&transport, ResolvedMemberTransport::WebView { .. }) {
       let member_lock = {
         let mut locked = self.inner.lock().await;
@@ -2502,14 +2519,6 @@ impl SessionManager {
     } else {
       None
     };
-    // Cap turn grup bersamaan; antre di sini belum submit apa pun.
-    let _turn_permit = crate::group_transport::group_turn_semaphore()
-      .acquire_owned()
-      .await
-      .ok();
-    if Self::group_turn_cancelled(group_id, msg_id) {
-      return None;
-    }
     let reply_opt = match transport {
       ResolvedMemberTransport::WebView { .. } => {
         let mut proto_done: Option<Option<String>> = None;
@@ -2959,7 +2968,7 @@ impl SessionManager {
                 .find(|m| m.id == msg_id)
               {
                 pingpong_intercepted_msg = Some(cur_msg.stage_label.clone());
-                cur_msg.stage_label = Some("已拦截空转".to_string());
+                cur_msg.stage_label = Some("Estafet dihentikan".to_string());
               }
               blocked_reason = Some(reason);
             }
@@ -3146,7 +3155,7 @@ impl SessionManager {
         let stage_label = primary_template_step
           .as_ref()
           .map(|s| s.1.clone())
-          .unwrap_or_else(|| format!("A2A 接力 #{next_hop}"));
+          .unwrap_or_else(|| format!("Estafet A2A #{next_hop}"));
 
         let relay_prompt = Self::build_a2a_relay_prompt(
           &speaker_alias,
@@ -3175,7 +3184,7 @@ impl SessionManager {
               if target_count == 1 {
                 stage_label.clone()
               } else {
-                format!("A2A 接力 #{next_hop}")
+                format!("Estafet A2A #{next_hop}")
               }
             });
           let target_step_instr = target_step.as_ref().map(|s| s.2.clone());

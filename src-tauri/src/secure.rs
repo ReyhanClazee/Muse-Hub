@@ -407,10 +407,19 @@ impl AppLock {
     if record.locked_until_ms > now_ms() {
       return Err("MH-LOCK-03".to_string());
     }
+    // Batas digit sebelum PBKDF2: PIN sah 4-12 digit (set_pin);
+    // input raksasa/non-digit langsung gagal tanpa hashing mahal,
+    // tetap dihitung sebagai percobaan salah di bawah.
+    let format_ok =
+      (4..=12).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit());
     let salt = B64.decode(&record.salt_b64).map_err(|_| "MH-LOCK-07")?;
     let expected = B64.decode(&record.hash_b64).map_err(|_| "MH-LOCK-07")?;
-    let actual = hash_pin(pin, &salt, record.iterations);
-    if constant_time_eq(&actual, &expected) {
+    let actual = if format_ok {
+      hash_pin(pin, &salt, record.iterations)
+    } else {
+      [0u8; 32]
+    };
+    if format_ok && constant_time_eq(&actual, &expected) {
       record.failed_attempts = 0;
       record.locked_until_ms = 0;
       Ok(true)
@@ -439,7 +448,9 @@ impl AppLock {
       true => {
         let snapshot = record.clone();
         drop(guard);
-        self.persist(&Some(snapshot))?;
+        // Persist reset hitungan best-effort: PIN benar tidak boleh
+        // tetap terkunci hanya karena tulis file gagal sesaat.
+        let _ = self.persist(&Some(snapshot));
         self.locked.store(false, Ordering::SeqCst);
         Ok(self.state())
       }

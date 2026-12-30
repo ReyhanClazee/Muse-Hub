@@ -34,6 +34,10 @@ pub enum MessageWrites<'a> {
   All,
   Only(&'a str),
   Unchanged,
+  /// Ganti seluruh koleksi pesan (restore timpa): baris cold owner
+  /// lama tidak boleh hidup lagi. Seluruh threads/messages/tasks
+  /// dihapus dan ditulis ulang dalam transaksi yang sama.
+  ReplaceAll,
 }
 
 #[derive(Default)]
@@ -178,7 +182,7 @@ impl Writer<'_> {
     for (offset, message) in messages.iter().enumerate() {
       let position = base + offset;
       let unchanged = match self.messages {
-        MessageWrites::All => false,
+        MessageWrites::All | MessageWrites::ReplaceAll => false,
         MessageWrites::Only(id) => message.id != id,
         MessageWrites::Unchanged => true,
       };
@@ -692,7 +696,18 @@ impl Database {
       self.filter_history(store)?;
     }
     let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let writer = Writer { connection: &transaction, old: &self.index, next: Index::default(), messages, key: self.key };
+    // ReplaceAll: hapus semua thread (cascade messages/tasks) dan
+    // tulis dari index kosong agar posisi mulai 0 dan tidak ada
+    // baris cold owner lama yang tertinggal/resurrect.
+    let empty_index;
+    let old_index = if matches!(messages, MessageWrites::ReplaceAll) {
+      transaction.execute_batch("DELETE FROM threads;")?;
+      empty_index = Index::default();
+      &empty_index
+    } else {
+      &self.index
+    };
+    let writer = Writer { connection: &transaction, old: old_index, next: Index::default(), messages, key: self.key };
     let next = writer.write(store)?;
     transaction.commit()?;
     self.index = next;
@@ -785,6 +800,60 @@ impl AccountStorage {
       }
     }
     None
+  }
+
+  /// Nama file media_cache yang masih dirujuk baris pesan mana pun
+  /// (termasuk cold history) dari daftar kandidat. Dipakai cleanup
+  /// sesudah hapus grup/akun/clear agar file bersama tidak ikut hilang.
+  pub fn referenced_media_names(
+    &self,
+    candidates: &std::collections::HashSet<String>,
+  ) -> std::collections::HashSet<String> {
+    let mut found = std::collections::HashSet::new();
+    if candidates.is_empty() {
+      return found;
+    }
+    let Some(database) = self.database.as_ref().and_then(|d| d.lock().ok()) else {
+      // Database tidak terbaca: anggap semua masih dirujuk (aman).
+      return candidates.clone();
+    };
+    let Ok(mut statement) = database
+      .connection
+      .prepare_cached("SELECT owner,id,payload FROM messages")
+    else {
+      return candidates.clone();
+    };
+    let Ok(mut rows) = statement.query([]) else {
+      return candidates.clone();
+    };
+    while let Ok(Some(row)) = rows.next() {
+      let (Ok(owner), Ok(id), Ok(stored)) = (
+        row.get::<_, String>(0),
+        row.get::<_, String>(1),
+        row.get::<_, String>(2),
+      ) else {
+        continue;
+      };
+      let Ok(payload) =
+        crate::secure::decrypt_text_aad(&self.key, &row_aad("messages", &owner, &id), &stored)
+      else {
+        continue;
+      };
+      let Ok(message) = serde_json::from_str::<GroupChatMessage>(&payload) else {
+        continue;
+      };
+      for media in message.media {
+        if let Some(name) = media.local_path.as_deref().map(str::trim) {
+          if candidates.contains(name) {
+            found.insert(name.to_string());
+          }
+        }
+      }
+      if found.len() == candidates.len() {
+        break;
+      }
+    }
+    found
   }
 
   pub fn history(directory: &Path, owner: &str, before: usize, key: &crate::secure::DataKey) -> Result<Vec<GroupChatMessage>, String> {
@@ -981,6 +1050,37 @@ mod tests {
     assert_eq!(groups_copy[0].messages.len(), 135);
     assert_eq!(groups_copy[0].messages[0].id, "m0");
     assert_eq!(groups_copy[0].messages[134].id, "m134");
+  }
+
+  #[test]
+  fn replace_all_purges_cold_rows_of_replaced_owner() {
+    let dir = TempDir::new("replace-all");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy, [9u8; 32]);
+    let msgs: Vec<GroupChatMessage> = (0..135)
+      .map(|i| make_msg(&format!("m{i}"), "user", &format!("msg-{i}"), GroupReplyStatus::Done))
+      .collect();
+    store.group_chats.push(make_group("g1", msgs));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(storage.history_starts().get("group:g1").copied(), Some(15));
+
+    // Restore timpa owner sama dengan isi baru yang lebih sedikit:
+    // cold lama (m0..m14) tidak boleh resurrect.
+    store.group_chats[0].messages = vec![
+      make_msg("r1", "user", "baru", GroupReplyStatus::Done),
+      make_msg("r2", "assistant", "balasan", GroupReplyStatus::Done),
+    ];
+    storage.save(&mut store, MessageWrites::ReplaceAll).unwrap();
+    assert_eq!(storage.history_starts().get("group:g1").copied(), None);
+    drop(storage);
+    let (_reopened, restored, notice) = AccountStorage::open(&legacy, [9u8; 32]);
+    assert!(notice.is_none());
+    let ids: Vec<&str> = restored.group_chats[0]
+      .messages
+      .iter()
+      .map(|m| m.id.as_str())
+      .collect();
+    assert_eq!(ids, vec!["r1", "r2"]);
   }
 
   #[test]

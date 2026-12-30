@@ -26,7 +26,18 @@ object SecureCookieVault {
     // halaman dengan cookie profil yang salah.
     private var switchInProgress = false
     private var switchGeneration = 0L
-    private val pendingSwitches = ArrayDeque<Triple<Context, String, Pair<Collection<String>, () -> Unit>>>()
+
+    // Generasi dibawa antrean apa adanya: switch yang menunggu tidak
+    // boleh dianggap "terbaru" hanya karena baru dijalankan.
+    private data class PendingSwitch(
+        val ctx: Context,
+        val uuid: String,
+        val urls: Collection<String>,
+        val generation: Long,
+        val onReady: () -> Unit,
+    )
+
+    private val pendingSwitches = ArrayDeque<PendingSwitch>()
 
     // Tahap 3: semua nilai prefs (cookie per akun, daftar profil, akun aktif)
     // disimpan terenkripsi AES-256-GCM dengan kunci Android Keystore yang
@@ -193,16 +204,20 @@ object SecureCookieVault {
         synchronized(lock) {
             generation = ++switchGeneration
             if (switchInProgress) {
-                pendingSwitches.addLast(Triple(ctx, targetUuid, Pair(targetUrls, onReady)))
+                pendingSwitches.addLast(PendingSwitch(ctx, targetUuid, targetUrls, generation, onReady))
                 return
             }
             switchInProgress = true
         }
-        runSwitch(ctx, targetUuid, targetUrls) {
-            val next: Triple<Context, String, Pair<Collection<String>, () -> Unit>>?
+        runQueuedSwitch(PendingSwitch(ctx, targetUuid, targetUrls, generation, onReady))
+    }
+
+    private fun runQueuedSwitch(current: PendingSwitch) {
+        runSwitch(current.ctx, current.uuid, current.urls) {
+            val next: PendingSwitch?
             val isLatest: Boolean
             synchronized(lock) {
-                isLatest = generation == switchGeneration
+                isLatest = current.generation == switchGeneration
                 next = if (pendingSwitches.isEmpty()) {
                     switchInProgress = false
                     null
@@ -210,14 +225,15 @@ object SecureCookieVault {
                     pendingSwitches.removeFirst()
                 }
             }
-            // onReady hanya untuk switch terakhir yang diminta; yang sudah
-            // digantikan tidak boleh membuka halaman.
-            if (isLatest) onReady()
-            if (next != null) {
-                // Jalankan antrean berikutnya sebagai switch aktif baru.
-                synchronized(lock) { switchInProgress = false }
-                switchToProfile(next.first, next.second, next.third.first, next.third.second)
-            }
+            // onReady hanya untuk switch terakhir yang diminta; perantara
+            // yang sudah digantikan antrean berikutnya tidak boleh membuka
+            // halaman. Generasi antrean tidak dinaikkan ulang saat
+            // dijalankan, jadi perbandingan ini tetap jujur. Bila isLatest,
+            // antrean pasti kosong (next == null).
+            if (isLatest) current.onReady()
+            // switchInProgress tetap true selama antrean berjalan: tidak
+            // ada celah bagi switch baru menyalip di tengah.
+            if (next != null) runQueuedSwitch(next)
         }
     }
 
@@ -245,7 +261,10 @@ object SecureCookieVault {
                 return@synchronized Pair(true, emptyList<Pair<String, String>>())
             }
             if (prevUuid.isNotEmpty()) {
-                snapshotFromCookieManager(ctx, prevUuid, targetUrls, duringSwitch = true)
+                // Snapshot profil lama hanya dari active_urls miliknya;
+                // targetUrls milik profil tujuan tidak boleh ikut tersimpan
+                // (atau mengotori active_urls) atas nama profil lama.
+                snapshotFromCookieManager(ctx, prevUuid, emptyList(), duringSwitch = true)
             }
             val map = loadProfileMapLocked(ctx, cleanTarget)
             val restorePairs = ArrayList<Pair<String, String>>()

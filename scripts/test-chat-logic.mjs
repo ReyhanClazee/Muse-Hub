@@ -7,6 +7,10 @@ import {
   applyGroupMessagePatch, applyStreamText, mergePatchedMessages,
   isSuperseded, senderUuidOf, submissionFingerprint, drainQueueLoop,
   quotaAgeLabel, quotaFreshness, quotaSyncTimeoutMs,
+  TERMINAL_STATUSES, hasCjk, cleanSystemLabel, sanitizeNotice,
+  safeBackgroundUrl, isUnknownProven, dropFirstFingerprint,
+  queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
+  parseMuseOptions, renderMarkdown, escapeHtml,
 } from "../src/chat_logic.ts";
 
 // Nama mention/pengirim utuh, bukan fragmen "p".
@@ -224,5 +228,156 @@ assert.equal(attachmentError([], [1024]), null);
 assert.match(attachmentError([1, 1, 1, 1, 1, 1], [1]), /Maksimal 6/);
 assert.match(attachmentError([15 * 1024 * 1024], [6 * 1024 * 1024]), /20 MB/);
 assert.equal(attachmentError([10 * 1024 * 1024], [10 * 1024 * 1024]), null);
+
+// --- 0.9.28: patch terminal dipertahankan, yang bekerja tidak.
+assert.deepEqual(mergePatchedMessages(
+  [{ id: "m1", status: "done", content: "final" },
+   { id: "m2", status: "streaming", content: "…" },
+   { id: "u2", status: "done", content: "lagi" }],
+  [{ id: "u1", status: "done", content: "tanya" },
+   { id: "u2", status: "done", content: "lagi" }],
+  new Set(["m1", "m2"])).map((m) => m.id), ["u1", "m1", "u2"]);
+assert.deepEqual(mergePatchedMessages(
+  [{ id: "m1", status: "error", content: "" }],
+  [], new Set(["m1"])).map((m) => m.id), ["m1"]);
+assert.deepEqual(mergePatchedMessages(
+  [{ id: "m1", status: "needs_auth", content: "" }],
+  [], new Set(["m1"])).length, 1);
+assert.equal(TERMINAL_STATUSES.has("streaming"), false);
+
+// Ronde dedupe per pengirim; selesai penuh terbaca 2/2.
+const senderOf = (m) => m.sender;
+assert.deepEqual(roundProgress([
+  { role: "user", status: "done", sender: "" },
+  { role: "assistant", status: "streaming", sender: "u1" },
+  { role: "assistant", status: "done", sender: "u1" },
+  { role: "assistant", status: "done", sender: "u2" },
+], senderOf), { working: 0, done: 2, failed: 0, total: 2 });
+assert.deepEqual(roundProgress([
+  { role: "user", status: "done", sender: "" },
+  { role: "assistant", status: "done", sender: "u1" },
+  { role: "assistant", status: "streaming", sender: "u1" },
+], senderOf), { working: 1, done: 0, failed: 0, total: 1 });
+
+// Final bermedia tanpa teks menggantikan placeholder.
+assert.equal(isSuperseded([
+  { role: "assistant", status: "streaming", content: "", sender: "u1" },
+  { role: "assistant", status: "done", content: "", media: [{}], sender: "u1" },
+], 0, keyOf), true);
+assert.equal(isSuperseded([
+  { role: "assistant", status: "streaming", content: "", sender: "u1" },
+  { role: "assistant", status: "done", content: "", media: [], sender: "u1" },
+], 0, keyOf), false);
+
+// muse_options: format persis, dedupe, maks 10, fence, belum tertutup.
+assert.deepEqual(parseMuseOptions(
+  "Pilih:\n[[muse_options]]\n- Gas\n- Tunggu\n- Gas\n[[/muse_options]]"),
+  { text: "Pilih:", options: ["Gas", "Tunggu"] });
+assert.equal(parseMuseOptions("[[muse_options]]\n" +
+  Array.from({ length: 15 }, (_, i) => `- O${i}`).join("\n") +
+  "\n[[/muse_options]]").options.length, 10);
+{
+  const unclosed = parseMuseOptions("Halo\n[[muse_options]]\n- Gas");
+  assert.deepEqual(unclosed.options, []);
+  assert.ok(!unclosed.text.includes("muse_options"));
+  assert.ok(!unclosed.text.includes("- Gas"));
+  const fenced = parseMuseOptions(
+    "```\n[[muse_options]]\n- Gas\n[[/muse_options]]\n```");
+  assert.deepEqual(fenced.options, []);
+  assert.ok(fenced.text.includes("[[muse_options]]"));
+  assert.deepEqual(parseMuseOptions("tanpa blok"),
+    { text: "tanpa blok", options: [] });
+}
+
+// Markdown aman: XSS tidak lolos, subset tampil, link hanya http(s).
+{
+  const xss = renderMarkdown('<script>alert(1)</script> <img src=x onerror=alert(1)>');
+  assert.ok(!xss.includes("<script>") && !xss.includes("<img"));
+  assert.ok(xss.includes("&lt;script&gt;"));
+  assert.ok(!renderMarkdown("[klik](javascript:alert(1))").includes("<a "));
+  assert.ok(!renderMarkdown("[klik](data:text/html;base64,AAAA)").includes("<a "));
+  assert.match(renderMarkdown("[situs](https://example.com/a?b=1&c=2)"),
+    /<a href="https:\/\/example\.com\/a\?b=1&amp;c=2"/);
+  assert.match(renderMarkdown("# Judul\n\n**tebal** dan *miring*"),
+    /<h3>Judul<\/h3><p><strong>tebal<\/strong> dan <em>miring<\/em><\/p>/);
+  assert.match(renderMarkdown("- satu\n- dua"), /<ul><li>satu<\/li><li>dua<\/li><\/ul>/);
+  assert.match(renderMarkdown("1. satu\n2. dua"), /<ol>/);
+  assert.match(renderMarkdown("> kutip"), /<blockquote>kutip<\/blockquote>/);
+  assert.match(renderMarkdown("---"), /<hr>/);
+  // Kode dilindungi: markdown di dalamnya tidak diproses, HTML di-escape.
+  assert.match(renderMarkdown("`**bukan tebal** <b>`"),
+    /<code>\*\*bukan tebal\*\* &lt;b&gt;<\/code>/);
+  const fence = renderMarkdown("```js\nconst a = '<x>'; // **tetap**\n```");
+  assert.ok(fence.includes("<pre><code>") && fence.includes("&lt;x&gt;") &&
+    !fence.includes("<strong>"));
+  assert.ok(renderMarkdown("| a | b |").includes("| a | b |")); // tabel = teks
+  assert.equal(escapeHtml('<a href="x">'), "&lt;a href=&quot;x&quot;&gt;");
+}
+
+// Label sistem & notice anti-Han/path; isi bersih lolos.
+assert.equal(hasCjk("步骤"), true);
+assert.equal(cleanSystemLabel("步骤一", "Sedang dikerjakan"), "Sedang dikerjakan");
+assert.equal(cleanSystemLabel("Review draf", "x"), "Review draf");
+assert.equal(cleanSystemLabel("", "Muse"), "Muse");
+assert.equal(sanitizeNotice(""), null);
+assert.equal(sanitizeNotice(null), null);
+assert.match(sanitizeNotice("检测到账号 UUID 归属冲突"), /tidak bisa ditampilkan/);
+assert.match(sanitizeNotice("gagal membuka /data/user/0/app/store.db"),
+  /tidak bisa ditampilkan/);
+assert.equal(sanitizeNotice("Sinkronisasi selesai."), "Sinkronisasi selesai.");
+
+// backgroundUrl: hanya data:image base64 murni.
+assert.equal(safeBackgroundUrl("data:image/jpeg;base64,/9j/abc="),
+  "data:image/jpeg;base64,/9j/abc=");
+assert.equal(safeBackgroundUrl('data:image/png;base64,AAA");}body{display:none}'), "");
+assert.equal(safeBackgroundUrl("https://example.com/bg.png"), "");
+assert.equal(safeBackgroundUrl("data:image/svg+xml;base64,PHN2Zz4="), "");
+
+// Bukti timeout: pribadi hanya remoteId client:<subId>:, bukan isi sama.
+assert.equal(isUnknownProven("direct", "s1", [
+  { id: "m1", role: "user", remoteId: null }]), false);
+assert.equal(isUnknownProven("direct", "s1", [
+  { id: "m1", role: "user", remoteId: "client:s1:123" }]), true);
+assert.equal(isUnknownProven("direct", "s1", [
+  { id: "m1", role: "user", remoteId: "client:s10:123" }]), false);
+assert.equal(isUnknownProven("grup", "s1", [{ id: "s1", role: "user" }]), true);
+
+// Antrean fingerprint sama: buang maks satu.
+assert.deepEqual(dropFirstFingerprint(
+  [{ fingerprint: "a" }, { fingerprint: "a" }, { fingerprint: "b" }], "a")
+  .map((q) => q.fingerprint), ["a", "b"]);
+assert.equal(dropFirstFingerprint([{ fingerprint: "a" }], "z").length, 1);
+
+// Antrean persisten basi: mode/target/akun berubah.
+assert.equal(queuedSendStaleReason(
+  { kind: "grup", mode: "parallel", target: ALL_TARGET },
+  { exists: true, canSend: true, mode: "parallel", targetOk: true }), null);
+assert.match(queuedSendStaleReason(
+  { kind: "grup", mode: "parallel", target: ALL_TARGET },
+  { exists: true, canSend: true, mode: "review", targetOk: true }), /mode grup/);
+assert.match(queuedSendStaleReason(
+  { kind: "grup", mode: "parallel", target: "u9" },
+  { exists: true, canSend: true, mode: "parallel", targetOk: false }), /tujuan/);
+assert.match(queuedSendStaleReason(
+  { kind: "direct", mode: "", target: "" },
+  { exists: true, canSend: false }), /belum login/);
+assert.match(queuedSendStaleReason(
+  { kind: "direct", mode: "", target: "" },
+  { exists: false, canSend: false }), /tidak ada/);
+
+// Batas gambar + kebutuhan sinkron kuota.
+assert.equal(imageTooLarge(21 * 1024 * 1024), true);
+assert.equal(imageTooLarge(1024, 13000, 10), true);
+assert.equal(imageTooLarge(1024, 8000, 8000), true);
+assert.equal(imageTooLarge(1024, 4000, 3000), false);
+assert.equal(quotaNeedsSync([], now), false);
+assert.equal(quotaNeedsSync(
+  [{ authState: "logged_out", quotaPercent: null }], now), false);
+assert.equal(quotaNeedsSync(
+  [{ authState: "authenticated", quotaPercent: null, quotaSyncedAtMs: now }], now), true);
+assert.equal(quotaNeedsSync(
+  [{ authState: "authenticated", quotaPercent: 80, quotaSyncedAtMs: now - 2 * 3600_000 }], now), true);
+assert.equal(quotaNeedsSync(
+  [{ authState: "authenticated", quotaPercent: 80, quotaSyncedAtMs: now - 60_000 }], now), false);
 
 console.log("test-chat-logic: semua lolos");

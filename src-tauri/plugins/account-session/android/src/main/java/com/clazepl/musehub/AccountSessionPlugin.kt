@@ -112,6 +112,11 @@ class UiThemeArgs {
 }
 
 @InvokeArg
+class AppLockedArgs {
+    var locked: Boolean = false
+}
+
+@InvokeArg
 class SubscribeEventsArgs {
     lateinit var channel: Channel
 }
@@ -574,6 +579,34 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject())
     }
 
+    // Cermin status kunci aplikasi dari Rust (sumber kebenaran tetap
+    // AppLock di Rust; Kotlin tidak bisa membaca AtomicBool-nya).
+    // Kontrak: Rust wajib memanggil setAppLocked pada setiap perubahan
+    // (lock/unlock/disable/set-pin) dan sekali saat boot dengan nilai
+    // get_lock_state. AccountWebActivity membaca prefs ini di
+    // onCreate/onResume dan menutup diri bila terkunci.
+    @Command
+    fun setAppLocked(invoke: Invoke) {
+        val locked = invoke.parseArgs(AppLockedArgs::class.java).locked
+        // commit(), bukan apply(): nilai harus tahan proses mati agar
+        // activity akun dari recents tidak tampil sebelum sinkron ulang.
+        activity.applicationContext
+            .getSharedPreferences("musehub_ui_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("app_locked", locked)
+            .commit()
+        if (locked) {
+            activity.runOnUiThread {
+                val spec = AccountSessionCoordinator.currentActiveSpec()
+                if (spec != null) {
+                    AccountSessionCoordinator.currentActivityIfMatching(spec.switchSeq)
+                        ?.finishIfAppLocked()
+                }
+            }
+        }
+        invoke.resolve(JSObject())
+    }
+
     // Tahap 3: kunci data database (dibungkus Android Keystore) hanya
     // untuk proses Rust aplikasi sendiri, tidak diekspos ke webview.
     @Command
@@ -652,6 +685,15 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             val args = invoke.parseArgs(OpenSessionArgs::class.java)
             activity.runOnUiThread {
                 try {
+                    // Pertahanan kedua di sisi Kotlin; gerbang utama tetap
+                    // ensure_unlocked di Rust sebelum perintah ini dikirim.
+                    val appLocked = activity.applicationContext
+                        .getSharedPreferences("musehub_ui_prefs", Context.MODE_PRIVATE)
+                        .getBoolean("app_locked", false)
+                    if (appLocked) {
+                        invoke.reject(AccountSessionLanguage.text("Aplikasi terkunci", "Aplikasi terkunci"))
+                        return@runOnUiThread
+                    }
                     val hasMultiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
                     if (hasMultiProfile) {
                         if (args.isColdStart) {
@@ -911,7 +953,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     } else {
                         null
                     }
-                val arr = JSArray()
+                var arr = JSArray()
                 val allowedSet = args.allowedHosts
                     .map { it.trim().trimStart('.').lowercase() }
                     .filter { it.isNotEmpty() }
@@ -980,6 +1022,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             arr.put(item)
                         }
                     }
+                }
+                if (arr.length() == 0) {
+                    // Profil multi-profile kosong/tidak ada (mis. cookie
+                    // hanya pernah diimpor ke vault, atau perangkat lama):
+                    // kuota tetap harus bisa dibuka dari vault terenkripsi
+                    // untuk uuid yang sama. Vault menegakkan allowedHosts
+                    // sendiri; nilai cookie tidak dicatat ke log.
+                    arr = SecureCookieVault.exportCookies(
+                        activity,
+                        args.uuid,
+                        args.urls.toList(),
+                        args.allowedHosts.toList(),
+                    )
                 }
                 val ret = JSObject().apply {
                     put("cookies", arr)

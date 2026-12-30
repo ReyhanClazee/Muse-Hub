@@ -10,9 +10,13 @@ import {
   isNewerSnapshot, applyGroupMessagePatch, applyStreamText,
   mergePatchedMessages, isSuperseded, senderUuidOf, submissionFingerprint,
   drainQueueLoop, quotaAgeLabel, quotaFreshness, quotaSyncTimeoutMs,
+  TERMINAL_STATUSES, cleanSystemLabel, sanitizeNotice,
+  safeBackgroundUrl, isUnknownProven, dropFirstFingerprint,
+  queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
+  parseMuseOptions, renderMarkdown,
 } from "./chat_logic";
 
-const APP_VERSION = "0.9.27";
+const APP_VERSION = "0.9.28";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -63,7 +67,8 @@ interface Snapshot {
   accounts: Account[]; groupChats: GroupChat[];
   directChats: { accountUuid: string; messages: Msg[] }[];
   activeAccount?: { providerId: string; uuid: string } | null;
-  settings?: { replyNotificationEnabled?: boolean; replySoundEnabled?: boolean } | null;
+  settings?: { replyNotificationEnabled?: boolean; replySoundEnabled?: boolean;
+    autoApprove?: boolean } | null;
   notice?: string | null;
   accountErrors?: { providerId: string; uuid: string; message: string }[];
 }
@@ -113,7 +118,8 @@ const pendingSubmission = new Map<string, { fingerprint: string; id: string }>()
 interface QueuedSend { kind: "direct" | "grup"; id: string; raw: string;
   text: string; atts: Attachment[]; target: string; subId: string;
   fingerprint: string; gen: number; mode: string; queued: boolean;
-  attNames?: string[] }
+  attNames?: string[]; restored?: boolean; preset?: boolean;
+  optionKey?: string; failed?: boolean }
 // Antrean kirim per chat (boleh lebih dari satu) saat kirim sebelumnya
 // masih berjalan; dipersist teks+metadata saja (lampiran tidak bisa).
 const sendQueue = new Map<string, QueuedSend[]>();
@@ -142,6 +148,12 @@ let restorePreview: { exportedAtMs?: number; accounts: number; groups: number;
   directChats: number } | null = null;
 const prevAuth = new Map<string, string>();  // deteksi login berhasil
 let pendingLoginUuid = "";                   // akun yang baru diminta login
+const clickedOptions = new Set<string>();    // "chatKey:msgId" kartu pilihan terkirim
+let dismissedNotice = "";                    // isi notice yang sudah ditutup
+let queuePersistOk = true;                   // antrean benar-benar tersimpan?
+let quotaAutoSynced = false;                 // sinkron kuota otomatis sekali/sesi
+let pendingNotifTarget: { kind?: string; accountUuid?: string | null;
+  groupId?: string | null } | null = null;   // tujuan notifikasi sebelum unlock
 
 const AVATAR_COLORS = ["#3b3fd6", "#7c3aed", "#12805c", "#d97706"];
 
@@ -153,8 +165,9 @@ const AVATAR_COLORS = ["#3b3fd6", "#7c3aed", "#12805c", "#d97706"];
 const LS_DRAFT = "mh-draft-chat-v1";
 const LS_QUEUE = "mh-antrean-v1";
 const LS_TARGET = "mh-target-grup-v1";
-function lsSet(key: string, value: unknown): void {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* penuh: abaikan */ }
+function lsSet(key: string, value: unknown): boolean {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  catch { return false; } // penuh: pemanggil wajib jujur ke pengguna
 }
 function lsGet<T>(key: string): T | null {
   try {
@@ -168,13 +181,14 @@ function persistDrafts(): void {
     if (k.startsWith("chat:") && v) out[k] = v.slice(0, 20_000);
   lsSet(LS_DRAFT, out);
 }
-function persistQueue(): void {
+function persistQueue(): boolean {
   const items = [...sendQueue.values()].flat().map((i) => ({
     kind: i.kind, id: i.id, raw: i.raw, text: i.text, target: i.target,
     subId: i.subId, fingerprint: i.fingerprint, mode: i.mode,
     attNames: i.atts.map((f) => f.name),
   }));
-  lsSet(LS_QUEUE, items);
+  queuePersistOk = lsSet(LS_QUEUE, items);
+  return queuePersistOk;
 }
 function persistTargets(): void {
   lsSet(LS_TARGET, Object.fromEntries(mentionTarget));
@@ -201,7 +215,7 @@ function restorePersisted(): { attDropped: number; queuedChats: string[] } {
       atts: [], target: String(raw.target ?? ALL_TARGET),
       subId: String(raw.subId ?? crypto.randomUUID()),
       fingerprint: String(raw.fingerprint ?? ""), gen: 0,
-      mode: String(raw.mode ?? ""), queued: true, attNames,
+      mode: String(raw.mode ?? ""), queued: true, attNames, restored: true,
     };
     if (attNames.length) {
       // Tidak bisa terkirim utuh: kembalikan sebagai draft.
@@ -357,10 +371,14 @@ const label = (a: Account): string => accountLabel(a.alias, a.role, a.accountEma
 const directMsgs = (uuid: string): Msg[] =>
   snap?.directChats.find((d) => d.accountUuid === uuid)?.messages ?? [];
 const WORKING = new Set(["queued", "sending", "streaming", "waiting_approval"]);
-// Identitas pengirim: UUID dari payload bila ada; nama hanya cadangan
-// bila UUID tidak ada sama sekali (alias duplikat tidak salah akun).
+// Identitas pengirim: UUID dari payload; bila payload hanya membawa
+// nama, nama itu diselesaikan ke UUID akun yang cocok — placeholder
+// bernama dan final ber-UUID pengirim yang sama harus satu kunci,
+// kalau tidak status "Menyiapkan…" tidak pernah tergantikan.
 const senderKey = (m: Msg): string =>
-  senderUuidOf(m) || `nama:${m.senderName || ""}`;
+  senderUuidOf(m) ||
+  (m.senderName ? accountByName(m.senderName)?.uuid : undefined) ||
+  `nama:${m.senderName || ""}`;
 function senderAccount(m: Msg): Account | undefined {
   const uuid = senderUuidOf(m);
   if (uuid) return accountBy(uuid);
@@ -378,8 +396,7 @@ function isWorking(a: Account): boolean {
   if (chatWorking(directMsgs(a.uuid))) return true;
   return groups().some((g) => g.messages.some((m, i) =>
     WORKING.has(m.status) && !superseded(g.messages, i) &&
-    (senderUuidOf(m) ? senderUuidOf(m) === a.uuid
-      : m.senderName === a.alias)));
+    senderKey(m) === a.uuid));
 }
 function statusOf(a: Account): { label: string; cls: string } {
   if (isWorking(a)) return { label: "Sedang bekerja", cls: "work" };
@@ -436,6 +453,16 @@ const emptyHtml = (icon: IconName, judul: string, isi: string, tombol = ""): str
    <p class="sub">${esc(isi)}</p>${tombol}</div>`;
 const offlineBanner = (): string => online ? "" :
   `<div class="banner warn" role="alert">${ico("wifioff")} Kamu sedang offline. Pesan mungkin gagal terkirim sampai koneksi kembali.</div>`;
+// Snapshot.notice tersanitasi, sekali per isi: banner tetap (bukan
+// toast berulang tiap render), bisa ditutup, isi baru tampil lagi.
+function noticeHtml(): string {
+  const raw = snap?.notice ?? "";
+  const clean = sanitizeNotice(raw);
+  if (!clean || dismissedNotice === raw) return "";
+  return `<div class="banner info" role="status"><span class="grow">${esc(clean)}</span>
+    <button class="icon-btn plain" data-act="dismiss-notice"
+      aria-label="Tutup pemberitahuan">${ico("x")}</button></div>`;
+}
 const backBtn = (target: string, label = "Kembali"): string =>
   `<button class="icon-btn" data-act="nav" data-arg="${target}" aria-label="${esc(label)}">${ico("back")}</button>`;
 
@@ -495,7 +522,7 @@ const navHtml = (active: Tab): string =>
       <span class="ico" aria-hidden="true">${ico(t.icon)}</span>${t.label}</button>`).join("")}
   </div></nav>`;
 const page = (inner: string, tab?: Tab): string =>
-  `<main class="page ${tab ? "" : "no-nav"}">${offlineBanner()}${inner}</main>${tab ? navHtml(tab) : ""}`;
+  `<main class="page ${tab ? "" : "no-nav"}">${offlineBanner()}${noticeHtml()}${inner}</main>${tab ? navHtml(tab) : ""}`;
 
 /* ---------- Beranda ---------- */
 function berandaHtml(): string {
@@ -590,7 +617,7 @@ function profilFormHtml(mode: "tambah" | "edit", a?: Account): string {
   const nama = drafts.get("profil-nama") ?? a?.alias ?? "";
   const role = drafts.get("profil-role") ?? a?.role ?? "";
   const avatarImg = formAvatar || safeImg(a?.profileAvatarUrl) || safeImg(a?.avatarUrl);
-  const bgImg = formBg || safeImg(a?.backgroundUrl);
+  const bgImg = safeBackgroundUrl(formBg) || safeBackgroundUrl(a?.backgroundUrl);
   return page(`
     <div class="topbar">${backBtn(mode === "edit" && a ? `detail:${a.uuid}` : "akun")}
       <span class="title">${mode === "tambah" ? "Tambah akun" : "Edit profil"}</span></div>
@@ -632,7 +659,7 @@ function detailAkunHtml(uuid: string): string {
   if (!a) return page(`<div class="topbar">${backBtn("akun")}<span class="title">Akun</span></div>
     ${emptyHtml("user", "Akun tidak ditemukan", "Akun ini mungkin sudah dihapus.")}`);
   const st = statusOf(a); const err = accountError(uuid);
-  const bg = safeImg(a.backgroundUrl); const d = a.quotaDetail;
+  const bg = safeBackgroundUrl(a.backgroundUrl); const d = a.quotaDetail;
   const quotaRow = (label?: string | null, value?: string | null, sub?: string | null,
                     used?: number | null): string => !label && !value ? "" : `
     <div style="margin-top:12px"><div class="row"><span class="grow"><b>${esc(label ?? "")}</b>
@@ -725,10 +752,14 @@ function approvalHtml(m: Msg, opts: MsgOpts): string {
 function msgHtml(m: Msg, opts: MsgOpts, msgs: Msg[], idx: number): string {
   const prev = msgs[idx - 1];
   const me = m.role === "user";
-  const senderRaw = m.senderName || (me ? "" : "Muse");
+  const senderRaw = cleanSystemLabel(m.senderName, me ? "" : "Muse");
   const senderAcc = senderAccount(m);
   const sender = senderAcc ? label(senderAcc) : senderRaw;
   const content = cleanContent(m.content ?? "");
+  // Kartu pilihan hanya dari pesan assistant; label dibaca ulang dari
+  // snapshot saat klik (bukan atribut), tombol hanya membawa indeks.
+  const parsed = me ? { text: content, options: [] as string[] }
+    : parseMuseOptions(content);
   const hasAtt = Array.isArray(m.media) && m.media.length > 0;
   const av = !me && opts.group
     ? avatarHtml(senderAcc ?? ({ alias: sender || "?" } as Account), "sm") : "";
@@ -764,11 +795,28 @@ function msgHtml(m: Msg, opts: MsgOpts, msgs: Msg[], idx: number): string {
   // di dalam bubble, bukan bubble mengetik terpisah.
   const workHtml = !me && WORKING.has(m.status) && !superseded(msgs, idx)
     ? `<div class="work-label" role="status">${esc(workingLabel(m.status, m.stageLabel))}</div>` : "";
+  const bodyHtml = me
+    ? `<span class="msg-text">${esc(content)}</span>`
+    : `<span class="msg-text md">${renderMarkdown(parsed.text)}</span>`;
   const bubble = `<div class="bubble ${first ? "tail" : ""}">${senderHtml}${att}` +
-    `<span class="msg-text">${esc(content)}</span>${workHtml}` +
+    `${bodyHtml}${workHtml}` +
     `<span class="meta">${esc(metaText)}${tick}</span></div>`;
   let html = !me && !content && !hasAtt ? ""
     : `<div class="msg-row ${me ? "me" : ""} ${first ? "first" : ""}">${av}${bubble}</div>`;
+  if (parsed.options.length) {
+    // Kartu lama (sudah ada pesan user sesudahnya), yang sudah
+    // diklik, atau chat sedang sibuk/bekerja: tombol nonaktif.
+    const stale = msgs.slice(idx + 1).some((n) => n.role === "user");
+    const disabled = stale || WORKING.has(m.status) ||
+      isBusy(opts.chatKey) ||
+      clickedOptions.has(`${opts.chatKey}:${m.id}`);
+    html += `<div class="muse-options ${opts.group ? "group" : ""}" role="group" aria-label="Pilihan jawaban">${
+      parsed.options.map((label, i) =>
+        `<button class="btn sm soft" data-act="muse-option"
+           data-arg="${esc(opts.chatKey)}" data-msg="${esc(m.id)}"
+           data-idx="${i}" ${disabled ? "disabled" : ""}>${esc(label)}</button>`)
+        .join("")}</div>`;
+  }
   html += approvalHtml(m, opts);
   if (m.status === "error" || m.status === "needs_auth") {
     // needs_auth memakai UUID pengirim dari payload, bukan tebakan nama.
@@ -804,7 +852,7 @@ function typingHtml(msgs: Msg[], group: boolean): string {
     if (m.role === "user" || !WORKING.has(m.status)) return;
     if (m.status === "waiting_approval" && m.pendingApproval) return;
     if (cleanContent(m.content ?? "") !== "" || superseded(msgs, i)) return;
-    const senderRaw = m.senderName || "Muse";
+    const senderRaw = cleanSystemLabel(m.senderName, "Muse");
     const key = senderKey(m);
     if (seen.has(key)) return;
     seen.add(key);
@@ -832,17 +880,20 @@ const workingMsgs = (msgs: Msg[]): Msg[] =>
 function roundBarHtml(msgs: Msg[], stopAct: string, stopArg: string,
                       chatKey: string): string {
   const live = msgs.filter((_, i) => !superseded(msgs, i));
-  const r = roundProgress(live);
-  if (r.working === 0) return "";
-  const parts = [`${r.working} berjalan`];
+  const r = roundProgress(live, senderKey);
+  // Selesai pun tetap tampil (mis. 2/2) agar hasil ronde terbaca;
+  // tombol Berhenti hanya saat masih ada yang berjalan.
+  if (r.working === 0 && r.done === 0 && r.failed === 0) return "";
+  const parts: string[] = [];
+  if (r.working > 0) parts.push(`${r.working} berjalan`);
   if (r.total > 0) parts.push(`${r.done}/${r.total} selesai ronde ini`);
   if (r.failed > 0) parts.push(`${r.failed} gagal`);
   return `<div class="round-bar" role="status">
-    <span class="dot work" aria-hidden="true"></span>
+    <span class="dot ${r.working > 0 ? "work" : "ok"}" aria-hidden="true"></span>
     <span class="grow">${esc(parts.join(" \u00b7 "))}</span>
-    <button class="btn sm soft" data-act="${stopAct}" data-arg="${esc(stopArg)}"
+    ${r.working > 0 ? `<button class="btn sm soft" data-act="${stopAct}" data-arg="${esc(stopArg)}"
       title="Berhenti menunggu di aplikasi; proses yang sudah terkirim ke server mungkin masih lanjut"
-      ${isBusy(chatKey) ? "disabled" : ""}>Berhenti</button></div>`;
+      ${isBusy(chatKey) ? "disabled" : ""}>Berhenti</button>` : ""}</div>`;
 }
 const accountByName = (name: string): Account | undefined =>
   accounts().find((a) => a.alias === name || label(a) === name);
@@ -860,7 +911,9 @@ function composerHtml(chatKey: string, placeholder: string, sendAct: string, sen
   const sending = isBusy(chatKey);
   return `<div class="composer">
     ${mentionOpenFor === chatKey ? mentionHtml(chatKey) : ""}
-    ${queuedCount ? `<p class="queue-note" role="status">${queuedCount} pesan antre — terkirim berurutan setelah pesan sebelumnya. Antrean teks tersimpan di HP ini.</p>` : ""}
+    ${queuedCount ? `<p class="queue-note" role="status">${queuedCount} pesan antre — terkirim berurutan setelah pesan sebelumnya. ${queuePersistOk
+      ? "Antrean teks tersimpan di HP ini."
+      : "Penyimpanan HP penuh: antrean hanya ada di sesi ini dan hilang bila aplikasi ditutup."}</p>` : ""}
     ${unknownSend.has(chatKey) ? `<p class="queue-note" role="status">Status kirim pesan sebelumnya belum diketahui — antrean ditahan sampai tersinkron.</p>` : ""}
     ${atts.length ? `<div class="attach-chips">${atts.map((f, i) =>
       `<span class="attach-chip">${thumbHtml(f)} <span class="ellipsis">${esc(f.name)}</span> ${fmtSize(f.size)}
@@ -909,7 +962,8 @@ function chatPribadiHtml(uuid: string): string {
       <div class="grow"><b class="ellipsis" style="display:block">${esc(a.alias)}</b>
       <span class="muted small">${esc([a.role, st.label].filter(Boolean).join(" \u00b7 "))}</span></div></div>
     ${online ? "" : `<div style="padding:0 16px">${offlineBanner()}</div>`}
-    ${stopMsg ? roundBarHtml(msgs, "stop-direct", stopMsg.id, chatKey) : ""}
+    ${noticeHtml() ? `<div style="padding:10px 12px 0">${noticeHtml()}</div>` : ""}
+    ${roundBarHtml(msgs, "stop-direct", stopMsg?.id ?? "", chatKey)}
     <div class="chat-scroll" id="chat-scroll">
       ${msgs.length ? msgsHtml(msgs, { group: false, retryAct: "retry-direct",
           retryArg: uuid, chatKey, loginUuid: uuid })
@@ -945,6 +999,7 @@ function chatGrupHtml(id: string): string {
       <span class="muted small">${members.length} anggota \u00b7 ${esc(workflowLabel(g.workflowMode))}</span></div>
       <button class="icon-btn plain" data-act="menu-grup" data-arg="${esc(id)}" aria-label="Menu grup">${ico("dots")}</button></div>
     ${online ? "" : `<div style="padding:0 16px">${offlineBanner()}</div>`}
+    ${noticeHtml() ? `<div style="padding:10px 12px 0">${noticeHtml()}</div>` : ""}
     ${members.length === 0
       ? `<div style="padding:16px">${emptyHtml("users", "Grup tanpa anggota",
           "Grup ini tidak punya anggota, jadi pesan tidak bisa dikirim. Buat grup baru dengan anggota.")}</div>`
@@ -1009,7 +1064,7 @@ function buatGrupHtml(): string {
     <div class="topbar">${backBtn("grup")}<span class="title">Buat grup</span></div>
     <div class="field"><label for="g-nama">Nama grup</label>
       <input id="g-nama" type="text" data-keep="grup-nama" value="${esc(drafts.get("grup-nama") ?? "")}"
-        placeholder="mis. Tim Riset" maxlength="60" autocomplete="off" /></div>
+        placeholder="mis. Tim Riset" maxlength="32" autocomplete="off" /></div>
     <div class="field"><label>Anggota (${grupSelected.size} dipilih)</label>
       <div class="stack">${accounts().map((a) => {
         const on = grupSelected.has(a.uuid);
@@ -1056,7 +1111,10 @@ function tugasHtml(): string {
           return `<button class="list-item" data-act="chat-grup" data-arg="${esc(grup.id)}">
             <span class="grow"><span class="name" style="display:block">${esc(t.title)}</span>
             <span class="muted small" style="display:block">${esc(
-              [grup.name, t.currentOwnerName, t.stepLabel].filter(Boolean).join(" · "))}</span>
+              [grup.name,
+               t.currentOwnerName ? cleanSystemLabel(t.currentOwnerName, "Anggota grup") : "",
+               t.stepLabel ? cleanSystemLabel(t.stepLabel, "Sedang dikerjakan") : ""]
+                .filter(Boolean).join(" · "))}</span>
             <span class="muted small">${esc(fmtDate(t.updatedAtMs))}</span></span>
             <span class="badge ${st.cls}">${esc(st.label)}</span></button>`;
         }).join("")}</div>`}`, "tugas");
@@ -1075,6 +1133,7 @@ const switchHtml = (on: boolean, act: string, label: string): string =>
 
 function pengaturanHtml(): string {
   const notif = snap?.settings?.replyNotificationEnabled ?? true;
+  const autoApprove = snap?.settings?.autoApprove ?? false;
   const tema = themeMode();
   const temaLabel = tema === "terang" ? "Terang" : tema === "gelap" ? "Gelap" : "Sistem";
   const kunciOn = lock?.pinSet ?? false;
@@ -1094,6 +1153,12 @@ function pengaturanHtml(): string {
       ${notif ? menuRow("bell", "Kirim notifikasi uji",
         "Meminta izin sistem bila belum diberikan, lalu menampilkan notifikasi uji",
         "uji-notif") : ""}
+      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("checkcheck")}</span>
+        <span class="grow"><span class="name" style="display:block">Setujui otomatis</span>
+        <span class="muted small">Permintaan persetujuan biasa dari Muse disetujui
+        tanpa bertanya dulu. Permintaan yang ditandai berbahaya tetap
+        meminta persetujuanmu. Matikan bila ingin memeriksa sendiri.</span></span>
+        ${switchHtml(autoApprove, "toggle-auto-approve", "Setujui otomatis")}</div>
     </div>
     <div class="menu-group">
       <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("lock")}</span>
@@ -1146,6 +1211,8 @@ function keamananHtml(): string {
       ${row("bell", "Notifikasi", "Periksa di Pengaturan HP > Aplikasi > Muse Hub > Notifikasi", notifStatus)}
       ${row("fingerprint", "Sidik jari / wajah", "Untuk membuka kunci aplikasi",
         lock?.biometricStatus === "available" ? "Tersedia" : "Tidak tersedia")}
+      ${row("monitor", "Screenshot", "Tangkapan layar diizinkan di aplikasi ini. " +
+        "Isi chat bisa ikut tertangkap — hati-hati saat membagikannya", "Diizinkan")}
     </div>`);
 }
 function tentangHtml(): string {
@@ -1278,7 +1345,8 @@ function sheetHtml(): string {
 let lastScreenKey = "";
 function render(): void {
   const screenKey = JSON.stringify(screen);
-  document.body.classList.toggle("same-screen", screenKey === lastScreenKey);
+  const sameScreen = screenKey === lastScreenKey;
+  document.body.classList.toggle("same-screen", sameScreen);
   lastScreenKey = screenKey;
   const keep = new Map<string, string>();
   app.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-keep]")
@@ -1290,6 +1358,7 @@ function render(): void {
   const selStart = (active as HTMLInputElement | null)?.selectionStart ?? null;
   const chatScroll = app.querySelector<HTMLElement>("#chat-scroll");
   const prevScrollTop = chatScroll?.scrollTop ?? 0;
+  const prevWinScroll = window.scrollY;
   const wasBottom = !chatScroll ||
     chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 90;
 
@@ -1327,6 +1396,9 @@ function render(): void {
   // Di bawah: ikuti pesan baru. Sedang membaca ke atas: posisi lama
   // dipulihkan agar tidak lompat saat snapshot masuk.
   if (cs) cs.scrollTop = wasBottom ? cs.scrollHeight : prevScrollTop;
+  // Layar non-chat yang sama dirender ulang (snapshot/toast): posisi
+  // scroll jendela dipertahankan, tidak lompat ke atas.
+  else if (sameScreen && prevWinScroll > 0) window.scrollTo(0, prevWinScroll);
 }
 
 /* ---------- snapshot masuk ---------- */
@@ -1336,17 +1408,15 @@ function scheduleRender(): void {
   renderQueued = true;
   requestAnimationFrame(() => { renderQueued = false; render(); });
 }
-// Bukti kirim timeout sudah diterima backend: grup = pesan user ber-id
-// clientMsgId; pribadi = remoteId "client:<clientMsgId>:…" atau pesan
-// user ber-isi sama.
+// Bukti kirim timeout sudah diterima backend (isUnknownProven):
+// grup = pesan ber-id clientMsgId; pribadi hanya remoteId
+// "client:<clientMsgId>:…" — kesamaan isi bukan bukti.
 function unknownProven(item: QueuedSend): boolean {
   if (!snap) return false;
-  if (item.kind === "grup")
-    return groups().find((g) => g.id === item.id)
-      ?.messages.some((m) => m.id === item.subId) ?? false;
-  return directMsgs(item.id).some((m) => m.role === "user" &&
-    ((m.remoteId ?? "").startsWith(`client:${item.subId}:`) ||
-      cleanContent(m.content ?? "") === cleanContent(item.text)));
+  const msgs = item.kind === "grup"
+    ? groups().find((g) => g.id === item.id)?.messages ?? []
+    : directMsgs(item.id);
+  return isUnknownProven(item.kind, item.subId, msgs);
 }
 function applySnapshot(next: Snapshot): boolean {
   if (!isNewerSnapshot(lastStateVersion, next.stateVersion)) return false;
@@ -1387,11 +1457,11 @@ function applySnapshot(next: Snapshot): boolean {
   for (const [chatKey, item] of [...unknownSend]) {
     if (unknownProven(item)) {
       unknownSend.delete(chatKey);
-      // Item antre berpayload persis sama adalah kirim ulang yang
-      // sama, bukan pesan baru: buang agar tidak dobel.
-      const queue = (sendQueue.get(chatKey) ?? [])
-        .filter((q) => q.fingerprint !== item.fingerprint);
-      sendQueue.set(chatKey, queue); persistQueue();
+      // Paling banyak satu item antre berpayload sama adalah kirim
+      // ulang yang sama; sisanya bisa memang sengaja diantrekan.
+      sendQueue.set(chatKey,
+        dropFirstFingerprint(sendQueue.get(chatKey) ?? [], item.fingerprint));
+      persistQueue();
       clearSentComposer(chatKey, item);
       if (pendingSubmission.get(chatKey)?.id === item.subId)
         pendingSubmission.delete(chatKey);
@@ -1403,14 +1473,28 @@ function applySnapshot(next: Snapshot): boolean {
 async function refresh(): Promise<void> {
   applySnapshot(await withTimeout(invoke<Snapshot>("get_manager_state"), 20_000));
 }
+// Patch/stream target tak dikenal: satu refresh terkoalesce (sedang
+// berjalan atau baru <3 dtk lalu = lewati) agar tidak loop refresh.
+let refreshCoalesceUntil = 0;
+function scheduleRefresh(): void {
+  const now = Date.now();
+  if (now < refreshCoalesceUntil) return;
+  refreshCoalesceUntil = now + 3_000;
+  void refresh().catch(() => undefined)
+    .finally(() => { refreshCoalesceUntil = Date.now() + 3_000; });
+}
 
 /* ---------- berkas: gambar profil + lampiran ---------- */
 function resizeImage(file: File, maxDim = 512): Promise<string> {
   return new Promise((res, rej) => {
+    if (imageTooLarge(file.size)) { rej(new Error("gambar-terlalu-besar")); return; }
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
+      if (imageTooLarge(file.size, img.naturalWidth, img.naturalHeight)) {
+        rej(new Error("gambar-terlalu-besar")); return;
+      }
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const c = document.createElement("canvas");
       c.width = Math.max(1, Math.round(img.width * scale));
@@ -1440,6 +1524,7 @@ async function fileToAttachment(file: File): Promise<Attachment> {
 }
 let pendingImageKind: "avatar" | "latar" = "avatar";
 let pendingAttachKey = "";
+const attachingChats = new Set<string>(); // kunci baca lampiran per chat
 document.addEventListener("change", (e) => {
   const input = e.target as HTMLInputElement;
   if (input.id === "s-bio") { sheetBio = input.checked; return; }
@@ -1450,7 +1535,9 @@ document.addEventListener("change", (e) => {
     void resizeImage(file).then((dataUrl) => {
       if (pendingImageKind === "avatar") formAvatar = dataUrl; else formBg = dataUrl;
       render();
-    }).catch(() => toast("Gambar tidak bisa dibaca. Coba gambar lain."));
+    }).catch((e: Error) => toast(e.message === "gambar-terlalu-besar"
+      ? "Gambar terlalu besar (maks 20 MB / 12000 piksel). Pilih gambar lebih kecil."
+      : "Gambar tidak bisa dibaca. Coba gambar lain."));
   } else if (input.id === "file-backup") {
     if (file.size > 25 * 1024 * 1024) { toast("Berkas backup lebih dari 25 MB."); return; }
     void file.text().then((text) => {
@@ -1458,14 +1545,28 @@ document.addEventListener("change", (e) => {
       sheetError = ""; render();
     }).catch(() => toast("Berkas backup tidak bisa dibaca."));
   } else if (input.id === "file-lampiran") {
-    const existing = attachMap.get(pendingAttachKey) ?? [];
-    const err = attachmentError(existing.map((f) => f.size),
+    const chatKey = pendingAttachKey;
+    // Kunci per chat: pilihan kedua selagi yang pertama dibaca tidak
+    // boleh menimpa/menggandakan daftar lampiran.
+    if (attachingChats.has(chatKey)) {
+      toast("Lampiran sebelumnya masih diproses. Tunggu sebentar."); return;
+    }
+    const err = attachmentError(
+      (attachMap.get(chatKey) ?? []).map((f) => f.size),
       files.map((f) => f.size));
     if (err) { toast(err); return; } // sheet tetap terbuka, tidak ada yang ditambah
+    attachingChats.add(chatKey);
     void Promise.all(files.map(fileToAttachment)).then((atts) => {
-      attachMap.set(pendingAttachKey, [...existing, ...atts]);
+      // Baca ulang daftar terkini saat selesai + validasi lagi:
+      // daftar bisa berubah selagi berkas dibaca.
+      const current = attachMap.get(chatKey) ?? [];
+      const lateErr = attachmentError(current.map((f) => f.size),
+        atts.map((f) => f.size));
+      if (lateErr) { toast(lateErr); return; }
+      attachMap.set(chatKey, [...current, ...atts]);
       closeSheet(); render();
-    }).catch(() => toast("Berkas tidak bisa dibaca. Coba berkas lain."));
+    }).catch(() => toast("Berkas tidak bisa dibaca. Coba berkas lain."))
+      .finally(() => attachingChats.delete(chatKey));
   }
 });
 
@@ -1489,6 +1590,7 @@ const chatKeyOf = (kind: "direct" | "grup", id: string): string =>
 // (generasi sama + isi sama): teks yang diketik ulang persis sama
 // sesudahnya adalah draft baru dan tidak boleh ikut terhapus.
 function clearSentComposer(chatKey: string, item: QueuedSend): void {
+  if (item.preset) return; // pilihan kartu: draft/lampiran bukan miliknya
   if ((draftGen.get(chatKey) ?? 0) === item.gen &&
       (drafts.get(`chat:${chatKey}`) ?? "") === item.raw) {
     drafts.set(`chat:${chatKey}`, "");
@@ -1504,6 +1606,7 @@ function clearSentComposer(chatKey: string, item: QueuedSend): void {
 // Kirim gagal pasti: kembalikan isi ke composer agar tidak hilang,
 // digabung dengan draft baru bila ada.
 function restoreQueued(chatKey: string, item: QueuedSend): void {
+  if (item.preset) return; // label pilihan tetap di kartu, draft utuh
   const cur = drafts.get(`chat:${chatKey}`) ?? "";
   drafts.set(`chat:${chatKey}`,
     cur.trim() && cur !== item.raw ? `${item.raw}\n${cur}` : item.raw);
@@ -1559,6 +1662,8 @@ async function dispatchSend(item: QueuedSend): Promise<boolean> {
   }, () => {
     if (!timedOut) return;
     unknownSend.delete(chatKey);
+    item.failed = true;
+    if (item.optionKey) clickedOptions.delete(item.optionKey);
     restoreQueued(chatKey, item);
     toast("Pesan sebelumnya ternyata gagal terkirim dan dikembalikan ke kolom tulis.");
     render();
@@ -1585,55 +1690,65 @@ async function dispatchSend(item: QueuedSend): Promise<boolean> {
       return false;
     }
     toast(errText(e));
+    item.failed = true;
+    // Gagal pasti: kartu pilihan boleh diklik lagi.
+    if (item.optionKey) clickedOptions.delete(item.optionKey);
     if (item.queued) restoreQueued(chatKey, item);
     render();
     return true;
   }
 }
 
-async function sendChat(kind: "direct" | "grup", id: string): Promise<void> {
+// preset = label kartu muse_options: jalur kirim yang sama (target/
+// mode chip tetap), tanpa membaca/menimpa draft & lampiran composer.
+// Hasil true = diterima (terkirim/antre/hasil belum diketahui).
+async function sendChat(kind: "direct" | "grup", id: string,
+                        preset?: { text: string; optionKey: string },
+): Promise<boolean> {
   const chatKey = chatKeyOf(kind, id);
-  const raw = drafts.get(`chat:${chatKey}`) ?? "";
+  const raw = preset ? preset.text : drafts.get(`chat:${chatKey}`) ?? "";
   const text = raw.trim();
-  const atts = [...(attachMap.get(chatKey) ?? [])];
-  if (!text && atts.length === 0) return;
+  const atts = preset ? [] : [...(attachMap.get(chatKey) ?? [])];
+  if (!text && atts.length === 0) return false;
   const attErr = attachmentError([], atts.map((f) => f.size));
-  if (attErr) { toast(attErr); return; }
+  if (attErr) { toast(attErr); return false; }
   const target = kind === "grup" ? (mentionTarget.get(id) ?? ALL_TARGET) : "";
   let mode = "";
   if (kind === "grup") {
     const g = groups().find((x) => x.id === id);
-    if (!g) return;
+    if (!g) return false;
     mode = g.workflowMode;
     // Chip "Ke" sumber kebenaran: mention dikenal di teks ditolak
     // terang-terangan, bukan diam-diam mengalahkan chip.
     const mention = findKnownMention(text, memberNames(g));
     if (mention) {
-      toast(`Sebutan ${mention} di teks tidak dipakai untuk routing. Hapus sebutan itu dan atur tujuan lewat chip Ke.`);
-      return;
+      toast(preset
+        ? `Pilihan ini mengandung sebutan ${mention} yang akan mengubah tujuan. Ketik jawabanmu sendiri lewat kolom tulis.`
+        : `Sebutan ${mention} di teks tidak dipakai untuk routing. Hapus sebutan itu dan atur tujuan lewat chip Ke.`);
+      return false;
     }
     const eligible = eligibleMembers(g);
     if (eligible.length === 0) {
       toast("Tidak ada anggota terhubung di grup ini. Login ulang anggota dulu.");
-      return;
+      return false;
     }
     if (target !== ALL_TARGET && target !== AUTO_TARGET &&
         !eligible.some((a) => a.uuid === target)) {
       toast("Anggota tujuan belum login atau tidak tersedia. Pilih tujuan lain atau login ulang.");
-      return;
+      return false;
     }
     if (mode === "review" &&
         (target === AUTO_TARGET ||
           (target !== ALL_TARGET) ||
           eligible.length < 2)) {
       toast("Mode Review butuh minimal 2 peserta. Pilih Semua atau ganti mode.");
-      return;
+      return false;
     }
     if (mode === "commander" &&
         (eligible.length < 2 ||
           (g.commander && target === g.commander.uuid))) {
       toast("Mode Komandan butuh pekerja selain komandan. Pilih Semua atau anggota pekerja.");
-      return;
+      return false;
     }
   }
   const content = text || atts.map((f) => f.name).join(", ");
@@ -1649,29 +1764,53 @@ async function sendChat(kind: "direct" | "grup", id: string): Promise<void> {
   const item: QueuedSend = {
     kind, id, raw, text, atts, target, subId: sub.id, fingerprint,
     gen: draftGen.get(chatKey) ?? 0, mode, queued: false,
+    preset: !!preset, optionKey: preset?.optionKey,
   };
   if (isBusy(chatKey) || unknownSend.has(chatKey) ||
       (sendQueue.get(chatKey)?.length ?? 0) > 0) {
     const queue = sendQueue.get(chatKey) ?? [];
     if (queue.length >= 10) {
       toast("Antrean chat ini penuh (10 pesan). Tunggu sampai terkirim dulu.");
-      return;
+      return false;
     }
     item.queued = true;
     sendQueue.set(chatKey, [...queue, item]);
-    persistQueue();
+    const saved = persistQueue();
     clearSentComposer(chatKey, item);
-    toast("Pesan diantrekan — terkirim berurutan setelah pesan sebelumnya.");
+    toast(saved
+      ? "Pesan diantrekan — terkirim berurutan setelah pesan sebelumnya."
+      : "Pesan diantrekan di sesi ini, tetapi penyimpanan HP penuh — antrean hilang bila aplikasi ditutup.");
     render();
     void drainQueue(chatKey);
-    return;
+    return true;
   }
   if (await dispatchSend(item)) await drainQueue(chatKey);
+  return !item.failed;
 }
 // Drain antrean chat ini sampai kosong, termasuk item yang masuk
 // selagi item sebelumnya dikirim (pesan ketiga+ tidak macet).
 // Dipanggil juga setelah retry/berhenti/ganti mode selesai.
 const draining = new Set<string>();
+function restoredStaleReason(item: QueuedSend): string | null {
+  // Fingerprint tersimpan harus cocok payloadnya; tidak cocok =
+  // data antrean rusak/berubah, jangan dipercaya.
+  if (item.fingerprint && item.fingerprint !== submissionFingerprint({
+    kind: item.kind, id: item.id, content: item.text,
+    target: item.target, mode: item.mode, attachments: [],
+  })) return "data antrean berubah";
+  if (item.kind === "direct") {
+    const a = accountBy(item.id);
+    return queuedSendStaleReason(item, {
+      exists: !!a, canSend: a?.authState === "authenticated" });
+  }
+  const g = groups().find((x) => x.id === item.id);
+  const eligible = g ? eligibleMembers(g) : [];
+  return queuedSendStaleReason(item, {
+    exists: !!g, canSend: eligible.length > 0, mode: g?.workflowMode,
+    targetOk: item.target === ALL_TARGET || item.target === AUTO_TARGET ||
+      eligible.some((a) => a.uuid === item.target),
+  });
+}
 async function drainQueue(chatKey: string): Promise<void> {
   if (draining.has(chatKey) || isBusy(chatKey) || unknownSend.has(chatKey))
     return;
@@ -1686,6 +1825,19 @@ async function drainQueue(chatKey: string): Promise<void> {
       persistQueue();
       return next;
     }, async (item) => {
+      // Antrean persisten: mode/target/akun bisa berubah selagi
+      // aplikasi tertutup. Berubah = kembalikan jadi draft + beri
+      // tahu, jangan kirim diam-diam dengan routing baru.
+      if (item.restored) {
+        const stale = restoredStaleReason(item);
+        if (stale) {
+          restoreQueued(chatKey, item);
+          toast(`Pesan antre tidak dikirim otomatis (${stale}) — dikembalikan ke kolom tulis.`);
+          persistQueue(); render();
+          return true;
+        }
+        item.restored = false;
+      }
       const ok = await dispatchSend(item);
       persistQueue();
       return ok;
@@ -1693,6 +1845,29 @@ async function drainQueue(chatKey: string): Promise<void> {
   } finally {
     draining.delete(chatKey);
     render();
+  }
+}
+
+// Sinkron kuota: manual ber-toast; otomatis sesudah unlock senyap
+// (tanpa toast mengganggu), guard busy yang sama.
+async function syncQuota(silent: boolean): Promise<void> {
+  if (isBusy("kuota")) return;
+  const authCount = accounts()
+    .filter((a) => a.authState === "authenticated").length;
+  try {
+    const r = await withBusy("Menyinkronkan kuota\u2026", () =>
+      invoke<{ snapshot: Snapshot; attempted: number; succeeded: number }>(
+        "trigger_quota_sync"),
+      { key: "kuota", timeoutMs: quotaSyncTimeoutMs(authCount) });
+    applySnapshot(r.snapshot);
+    if (!silent) toast(quotaSyncMessage(r.attempted, r.succeeded));
+  } catch (e) {
+    if (silent) return;
+    // Timeout frontend bukan kegagalan backend: sinkron mungkin
+    // masih berjalan dan snapshotnya tiba lewat event.
+    if (isTimeout(e))
+      toast("Sinkron kuota masih berjalan di latar. Data diperbarui saat selesai.");
+    else toast(errText(e));
   }
 }
 
@@ -1748,24 +1923,37 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
     case "chat-grup": go({ name: "chatGrup", id: arg }); return;
     case "akun-filter": akunFilter = arg as typeof akunFilter; render(); return;
     case "tugas-tab": tugasTab = arg as typeof tugasTab; render(); return;
-    case "sync-kuota": {
-      if (isBusy("kuota")) return;
-      const authCount = accounts()
-        .filter((a) => a.authState === "authenticated").length;
-      try {
-        const r = await withBusy("Menyinkronkan kuota\u2026", () =>
-          invoke<{ snapshot: Snapshot; attempted: number; succeeded: number }>(
-            "trigger_quota_sync"),
-          { key: "kuota", timeoutMs: quotaSyncTimeoutMs(authCount) });
-        applySnapshot(r.snapshot);
-        toast(quotaSyncMessage(r.attempted, r.succeeded));
-      } catch (e) {
-        // Timeout frontend bukan kegagalan backend: sinkron mungkin
-        // masih berjalan dan snapshotnya tiba lewat event.
-        if (isTimeout(e))
-          toast("Sinkron kuota masih berjalan di latar. Data diperbarui saat selesai.");
-        else toast(errText(e));
-      }
+    case "sync-kuota": await syncQuota(false); return;
+    case "dismiss-notice": {
+      dismissedNotice = snap?.notice ?? "";
+      render();
+      const r = await run("Menutup pemberitahuan…", () =>
+        invoke<Snapshot>("dismiss_notice"));
+      if (r) applySnapshot(r);
+      return;
+    }
+    case "muse-option": {
+      const chatKey = arg; const msgId = el.dataset.msg ?? "";
+      const idx = Number(el.dataset.idx ?? -1);
+      const optionKey = `${chatKey}:${msgId}`;
+      if (!msgId || idx < 0 || clickedOptions.has(optionKey) ||
+          isBusy(chatKey)) return;
+      // Label dibaca ulang dari snapshot, bukan dari atribut tombol.
+      const msgs = chatKey.startsWith("grup:")
+        ? groups().find((g) => g.id === chatKey.slice(5))?.messages ?? []
+        : directMsgs(chatKey.slice(8));
+      const msg = msgs.find((m) => m.id === msgId);
+      const label = msg
+        ? parseMuseOptions(cleanContent(msg.content ?? "")).options[idx]
+        : undefined;
+      if (!msg || !label) return;
+      if (msgs.slice(msgs.indexOf(msg) + 1).some((n) => n.role === "user"))
+        return; // kartu lama
+      clickedOptions.add(optionKey); render();
+      const accepted = chatKey.startsWith("grup:")
+        ? await sendChat("grup", chatKey.slice(5), { text: label, optionKey })
+        : await sendChat("direct", chatKey.slice(8), { text: label, optionKey });
+      if (!accepted) { clickedOptions.delete(optionKey); render(); }
       return;
     }
     /* --- PIN terkunci --- */
@@ -2079,18 +2267,27 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
     case "buka-tema": sheet = { kind: "tema" }; render(); return;
     case "pilih-tema":
       localStorage.setItem("mh-tema", arg); applyTheme(); closeSheet(); render(); return;
-    case "toggle-notif": {
-      const next = !(snap?.settings?.replyNotificationEnabled ?? true);
+    case "toggle-notif": case "toggle-auto-approve": {
+      const notifNext = act === "toggle-notif"
+        ? !(snap?.settings?.replyNotificationEnabled ?? true)
+        : snap?.settings?.replyNotificationEnabled ?? true;
+      const autoNext = act === "toggle-auto-approve"
+        ? !(snap?.settings?.autoApprove ?? false)
+        : snap?.settings?.autoApprove ?? false;
       const r = await run("Menyimpan…", () => invoke<Snapshot>("update_app_settings", {
-        minimizeToTray: true, globalShortcut: "",
-        replyNotificationEnabled: next,
+        minimizeToTray: true, globalShortcut: "", autoApprove: autoNext,
+        replyNotificationEnabled: notifNext,
         replySoundEnabled: snap?.settings?.replySoundEnabled ?? true,
       }));
       if (r) {
         applySnapshot(r);
-        toast(next
-          ? "Notifikasi aplikasi aktif. Izin sistem HP tetap menentukan tampil/tidaknya."
-          : "Notifikasi aplikasi mati.");
+        toast(act === "toggle-auto-approve"
+          ? autoNext
+            ? "Setujui otomatis aktif. Permintaan berbahaya tetap meminta persetujuanmu."
+            : "Setujui otomatis mati. Setiap permintaan akan bertanya dulu."
+          : notifNext
+            ? "Notifikasi aplikasi aktif. Izin sistem HP tetap menentukan tampil/tidaknya."
+            : "Notifikasi aplikasi mati.");
       }
       return;
     }
@@ -2215,6 +2412,19 @@ function startCountdown(secs: number): void {
   }, 1000);
 }
 let persistedRestored = false;
+// Tujuan klik notifikasi: payload backend {kind, providerId,
+// accountUuid, groupId}. Navigasi hanya bila targetnya benar ada.
+function openNotifTarget(t: typeof pendingNotifTarget): boolean {
+  if (!t || !snap) return false;
+  if (t.kind === "group" && t.groupId &&
+      groups().some((g) => g.id === t.groupId)) {
+    go({ name: "chatGrup", id: t.groupId }); return true;
+  }
+  if (t.kind === "direct" && t.accountUuid && accountBy(t.accountUuid)) {
+    go({ name: "chatPribadi", uuid: t.accountUuid }); return true;
+  }
+  return false;
+}
 async function afterUnlock(): Promise<void> {
   try {
     await refresh();
@@ -2226,6 +2436,17 @@ async function afterUnlock(): Promise<void> {
         toast(`${attDropped} pesan antre berlampiran dipulihkan sebagai draft — lampirkan ulang berkasnya sebelum mengirim.`);
       render();
       for (const chatKey of queuedChats) void drainQueue(chatKey);
+    }
+    // Klik notifikasi saat terkunci/boot: navigasi sesudah unlock.
+    if (pendingNotifTarget) {
+      const t = pendingNotifTarget; pendingNotifTarget = null;
+      openNotifTarget(t);
+    }
+    // Kuota otomatis sekali per sesi sesudah unlock (boot tanpa
+    // kunci juga lewat sini), senyap, hanya bila perlu.
+    if (!quotaAutoSynced && quotaNeedsSync(accounts(), Date.now())) {
+      quotaAutoSynced = true;
+      void syncQuota(true);
     }
   } catch (e) {
     if (errorCode(e) === "MH-LOCK-01") { go({ name: "terkunci" }); return; }
@@ -2265,12 +2486,15 @@ void listen<{ groupId: string; message: Msg }>(
     if (!uiReady() || !e.payload?.groupId || !e.payload?.message) return;
     const next = applyGroupMessagePatch(
       snap!.groupChats, e.payload.groupId, e.payload.message);
-    if (next === snap!.groupChats) return;
+    if (next === snap!.groupChats) { scheduleRefresh(); return; }
     snap = { ...snap!, groupChats: next };
     const ids = patchedMsgIds.get(e.payload.groupId) ?? new Set<string>();
     ids.add(e.payload.message.id);
     patchedMsgIds.set(e.payload.groupId, ids);
-    scheduleRender();
+    // Patch terminal render sinkron: status selesai tidak menunggu
+    // frame berikutnya (rAF bisa tertahan saat WebView sibuk).
+    if (TERMINAL_STATUSES.has(e.payload.message.status)) render();
+    else scheduleRender();
   }).catch(() => undefined);
 void listen<unknown>("manager-stream-text", (e) => {
   if (!uiReady()) return;
@@ -2281,7 +2505,15 @@ void listen<unknown>("manager-stream-text", (e) => {
     ? p : [p?.key, p?.id, p?.content];
   if (!key || !id || typeof content !== "string") return;
   const next = applyStreamText(snap!.groupChats, key, id, content);
-  if (next === snap!.groupChats) return;
+  if (next === snap!.groupChats) {
+    // Target grup/pesan tak dikenal: snapshot mungkin tertinggal.
+    // Potongan basi untuk target dikenal tidak memicu refresh.
+    if (key.startsWith("group:")) {
+      const g = snap!.groupChats.find((x) => x.id === key.slice(6));
+      if (!g || !g.messages.some((m) => m.id === id)) scheduleRefresh();
+    }
+    return;
+  }
   snap = { ...snap!, groupChats: next };
   if (key.startsWith("group:")) {
     const gid = key.slice(6);
@@ -2289,6 +2521,14 @@ void listen<unknown>("manager-stream-text", (e) => {
     ids.add(id); patchedMsgIds.set(gid, ids);
   }
   scheduleRender();
+}).catch(() => undefined);
+// Klik notifikasi sistem: payload {kind, providerId, accountUuid,
+// groupId}. Terkunci/boot = simpan, navigasi sesudah unlock.
+void listen<{ kind?: string; accountUuid?: string | null;
+  groupId?: string | null }>("notification-open-target", (e) => {
+  if (!e.payload?.kind) return;
+  if (uiReady()) openNotifTarget(e.payload);
+  else pendingNotifTarget = e.payload;
 }).catch(() => undefined);
 applyTheme();
 void boot();

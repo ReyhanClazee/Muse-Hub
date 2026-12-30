@@ -987,11 +987,16 @@ impl SessionManager {
       self.invalidate_windows_protocol_cookie_cache(key);
     }
 
-    let (removed_keys, closed_desktop_view, all_profile_dirs) = {
+    let (removed_keys, closed_desktop_view, all_profile_dirs, media_candidates) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
       }
+      let media_candidates = Self::media_candidates_locked(
+        &locked,
+        &[],
+        &normalized_keys.iter().map(|k| k.uuid.clone()).collect::<Vec<_>>(),
+      );
       let previous = locked.store.clone();
       let removed = Self::remove_accounts_from_store(&mut locked.store, &key_set);
       if removed.is_empty() {
@@ -1065,8 +1070,9 @@ impl SessionManager {
         .iter()
         .map(|k| locked.app_data_dir.join("profiles").join(&k.uuid))
         .collect();
-      (removed_keys, closed_desktop_view, all_profile_dirs)
+      (removed_keys, closed_desktop_view, all_profile_dirs, media_candidates)
     };
+    self.cleanup_unreferenced_media(media_candidates).await;
 
     for pdir in &all_profile_dirs {
       Self::clear_deferred_windows_cookies(pdir);
@@ -1108,8 +1114,10 @@ impl SessionManager {
     self.cancel_group_muse_watchers_for_account(&key.uuid);
     self.invalidate_windows_protocol_cookie_cache(&key);
 
-    let (closed_desktop_view, profile_dir_for_dot) = {
+    let (closed_desktop_view, profile_dir_for_dot, media_candidates) = {
       let mut locked = self.inner.lock().await;
+      let media_candidates =
+        Self::media_candidates_locked(&locked, &[], std::slice::from_ref(&uuid));
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
       }
@@ -1186,14 +1194,15 @@ impl SessionManager {
           false
         };
         let pdir = locked.app_data_dir.join("profiles").join(&uuid);
-        (closed, pdir)
+        (closed, pdir, media_candidates)
       }
       #[cfg(not(desktop))]
       {
         let pdir = locked.app_data_dir.join("profiles").join(&uuid);
-        (false, pdir)
+        (false, pdir, media_candidates)
       }
     };
+    self.cleanup_unreferenced_media(media_candidates).await;
 
     Self::clear_deferred_windows_cookies(&profile_dir_for_dot);
     
@@ -1774,11 +1783,20 @@ impl SessionManager {
     }
     let payload = {
       let locked = self.inner.lock().await;
+      // Ekspor memuat full history (cold + window) pada clone khusus
+      // ekspor; store aktif tetap window. Gagal muat = error jujur,
+      // bukan backup parsial yang terlihat lengkap.
+      let mut group_chats = locked.store.group_chats.clone();
+      let mut direct_chats = locked.store.direct_chats.clone();
+      locked
+        .storage
+        .include_history(&mut group_chats, &mut direct_chats)
+        .map_err(|err| format!("MH-BACKUP-03 Riwayat lengkap gagal dimuat untuk ekspor: {err}"))?;
       let mut payload = serde_json::json!({
         "exportedAtMs": now_ms(),
         "accounts": locked.store.accounts,
-        "groupChats": locked.store.group_chats,
-        "directChats": locked.store.direct_chats,
+        "groupChats": group_chats,
+        "directChats": direct_chats,
         "settings": locked.store.settings,
         "promptTemplates": locked.store.prompt_templates,
         "notes": locked.store.notes,
@@ -1787,6 +1805,14 @@ impl SessionManager {
       payload.to_string()
     };
     let content = crate::secure::encrypt_with_password(password, &payload)?;
+    // Batas yang sama dengan restore (25 MiB): jangan hasilkan
+    // backup yang tidak bisa dipulihkan aplikasi sendiri.
+    if content.len() > 25 * 1024 * 1024 {
+      return Err(
+        "MH-BACKUP-04 Backup melebihi batas pemulihan 25 MiB; hapus riwayat/media lama lalu coba lagi"
+          .to_string(),
+      );
+    }
     let filename = format!("muse-hub-backup-{}.json", now_ms());
     #[cfg(desktop)]
     let saved_path = {
@@ -1878,7 +1904,14 @@ impl SessionManager {
         let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.hide_foreground_slot(app, next_seq, &mut locked).await;
       }
-      if let Err(err) = locked.persist() {
+      // Timpa: ReplaceAll menghapus baris cold owner lama dalam
+      // transaksi yang sama; gabung mempertahankan cold lokal.
+      let persist_result = if mode == "timpa" {
+        locked.persist_replace_all()
+      } else {
+        locked.persist()
+      };
+      if let Err(err) = persist_result {
         locked.store = before;
         let _ = locked.persist();
         return Err(format!("MH-BACKUP-02 ({err})"));
@@ -3384,16 +3417,23 @@ fn apply_backup_payload(
       store.accounts.push(account);
     }
   }
+  // Gabung pesan per id lalu urut created_at (stabil untuk seri);
+  // topik arsip direct ikut digabung, bukan dibuang.
+  fn merge_messages(
+    existing: &mut Vec<GroupChatMessage>,
+    incoming: Vec<GroupChatMessage>,
+  ) {
+    for message in incoming {
+      if !existing.iter().any(|m| m.id == message.id) {
+        existing.push(message);
+      }
+    }
+    existing.sort_by_key(|m| m.created_at_ms);
+  }
   for group in payload.group_chats {
     match store.group_chats.iter_mut().find(|g| g.id == group.id) {
       None => store.group_chats.push(group),
-      Some(existing) => {
-        for message in group.messages {
-          if !existing.messages.iter().any(|m| m.id == message.id) {
-            existing.messages.push(message);
-          }
-        }
-      }
+      Some(existing) => merge_messages(&mut existing.messages, group.messages),
     }
   }
   for chat in payload.direct_chats {
@@ -3404,11 +3444,20 @@ fn apply_backup_payload(
     {
       None => store.direct_chats.push(chat),
       Some(existing) => {
-        for message in chat.messages {
-          if !existing.messages.iter().any(|m| m.id == message.id) {
-            existing.messages.push(message);
+        merge_messages(&mut existing.messages, chat.messages);
+        for topic in chat.archived_topics {
+          match existing.archived_topics.iter_mut().find(|t| t.id == topic.id) {
+            None => existing.archived_topics.push(topic),
+            Some(existing_topic) => {
+              merge_messages(&mut existing_topic.messages, topic.messages);
+              existing_topic.updated_at_ms =
+                existing_topic.updated_at_ms.max(topic.updated_at_ms);
+            }
           }
         }
+        existing
+          .archived_topics
+          .sort_by_key(|t| t.updated_at_ms);
       }
     }
   }

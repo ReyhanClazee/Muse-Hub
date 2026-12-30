@@ -42,11 +42,8 @@ impl SessionManager {
             // Dibatalkan = Error walau ada isi parsial (isi tetap
             // dipertahankan), bukan Done.
             msg.status = GroupReplyStatus::Error;
-            msg.error = Some(if msg.content.trim().is_empty() {
-              "已手动停止生成".to_string()
-            } else {
-              "Dihentikan sebelum selesai; balasan parsial di atas belum tentu lengkap".to_string()
-            });
+            // Sentinel cancelled yang sama dengan grup, persisten.
+            msg.error = Some(super::group_chat::GROUP_STOPPED_ERROR.to_string());
             changed = true;
           }
         }
@@ -204,18 +201,19 @@ impl SessionManager {
     quota_detail_opt: Option<QuotaDetail>,
     persist: bool,
   ) -> bool {
-    let Some(target) = locked
-      .store
-      .accounts
-      .iter_mut()
-      .find(|a| {
-        a.provider_id == key.provider_id
-          && a.uuid == key.uuid
-          && a.auth_state == AuthState::Authenticated
-      })
-    else {
+    let Some(target) = locked.store.accounts.iter_mut().find(|a| {
+      a.provider_id == key.provider_id
+        && a.uuid == key.uuid
+        && a.auth_state != AuthState::LoggedOut
+    }) else {
       return false;
     };
+    // Data kuota valid membuktikan sesi vault hidup: Unknown naik
+    // menjadi Authenticated, bukan tetap unknown selamanya.
+    let auth_changed = target.auth_state == AuthState::Unknown;
+    if auth_changed {
+      target.auth_state = AuthState::Authenticated;
+    }
     let mut fields = crate::quota_sync::QuotaFields {
       text: target.quota_text.take(),
       percent: target.quota_percent,
@@ -235,6 +233,7 @@ impl SessionManager {
     target.quota_percent = fields.percent;
     target.quota_detail = fields.detail;
     target.quota_synced_at_ms = fields.synced_at_ms;
+    let changed = changed || auth_changed;
     if changed && persist {
       locked.persist_metadata().is_ok()
     } else {
@@ -264,18 +263,24 @@ impl SessionManager {
       }
     }
     let _guard = QuotaRefreshGuard(Arc::clone(self));
-    let keys: Vec<AccountKey> = {
+    // Unknown yang punya sesi/vault ikut dicoba; LoggedOut tidak.
+    // attempted=0 hanya bila memang tidak ada akun Muse yang bisa
+    // dicoba, jadi MH-KUOTA-02 tidak palsu saat akun ada.
+    let keys: Vec<(AccountKey, String)> = {
       let locked = self.inner.lock().await;
       locked
         .store
         .accounts
         .iter()
-        .filter(|a| {
-          a.auth_state == AuthState::Authenticated && a.provider_id.is_muse()
-        })
-        .map(|a| AccountKey {
-          provider_id: a.provider_id.clone(),
-          uuid: a.uuid.clone(),
+        .filter(|a| a.auth_state != AuthState::LoggedOut && a.provider_id.is_muse())
+        .map(|a| {
+          (
+            AccountKey {
+              provider_id: a.provider_id.clone(),
+              uuid: a.uuid.clone(),
+            },
+            a.alias.clone(),
+          )
         })
         .collect()
     };
@@ -286,26 +291,46 @@ impl SessionManager {
     // tidak terjangkau dihitung belum berhasil (Partial), bukan
     // membuat frontend menyerah sementara backend masih jalan.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
-    for (idx, key) in keys.into_iter().enumerate() {
+    let mut failures: Vec<String> = Vec::new();
+    for (idx, (key, alias)) in keys.into_iter().enumerate() {
       let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
       if remaining.is_zero() {
-        break;
+        eprintln!("[quota] {} reason=timeout", key.uuid);
+        failures.push(format!("{alias}=timeout"));
+        continue;
       }
       if idx > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(180)).await;
       }
       // Timeout per akun: satu akun macet tidak menggantung sinkron.
-      if let Ok((ok, changed)) = tokio::time::timeout(
+      match tokio::time::timeout(
         remaining.min(std::time::Duration::from_secs(20)),
-        self.refresh_account_quota_only_inner(app, key, allow_cold_spawn, false),
+        self.refresh_account_quota_only_inner(app, key.clone(), allow_cold_spawn, false),
       )
       .await
       {
-        if ok {
-          succeeded += 1;
+        Ok((ok, changed, reason)) => {
+          eprintln!("[quota] {} reason={reason}", key.uuid);
+          if ok {
+            succeeded += 1;
+          } else {
+            failures.push(format!("{alias}={reason}"));
+          }
+          any_changed |= changed;
         }
-        any_changed |= changed;
+        Err(_) => {
+          eprintln!("[quota] {} reason=timeout", key.uuid);
+          failures.push(format!("{alias}=timeout"));
+        }
       }
+    }
+    if allow_cold_spawn && !failures.is_empty() {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(format!(
+        "Kuota sebagian akun gagal disinkronkan: {}",
+        failures.join(", ")
+      ));
+      any_changed = true;
     }
     if any_changed {
       let snap_opt = {
@@ -735,7 +760,10 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    let content = raw_content.trim().chars().take(60000).collect::<String>();
+    if raw_content.trim().chars().count() > 60_000 {
+      return Err("Pesan melebihi 60000 karakter; persingkat lalu kirim lagi".to_string());
+    }
+    let content = raw_content.trim().to_string();
     let atts = attachments.unwrap_or_default();
     if content.is_empty() && atts.is_empty() {
       return Err("请输入要发送的消息内容".to_string());
@@ -979,7 +1007,7 @@ impl SessionManager {
       let Some(cookie_result) = cookie_result else {
         if let Ok(mut map) = mgr.direct_inflight_cancels.lock() { map.remove(&cancel_key); }
         mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
-          GroupReplyStatus::Error, None, Some(Some("已取消".to_string())),
+          GroupReplyStatus::Error, None, Some(Some(super::group_chat::GROUP_STOPPED_ERROR.to_string())),
           None, None, Some(None), true).await;
         return;
       };
@@ -1001,7 +1029,9 @@ impl SessionManager {
           return;
         }
       };
-      let doc_block = crate::doc_extract::format_extracted_documents_block(&attachments);
+      let app_data_dir = mgr.app_data_dir().await;
+      let doc_block =
+        crate::doc_extract::format_extracted_documents_block(Some(&app_data_dir), &attachments);
       let prompt_for_proto = match doc_block {
         Some(block) if prompt.trim().is_empty() => block,
         Some(block) => format!("{prompt}\n\n{block}"),
@@ -1028,7 +1058,7 @@ impl SessionManager {
       if let Ok(mut map) = mgr.direct_inflight_cancels.lock() { map.remove(&cancel_key); }
       let Some(outcome) = outcome else {
         mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &assistant_msg_id,
-          GroupReplyStatus::Error, None, Some(Some("已取消".to_string())),
+          GroupReplyStatus::Error, None, Some(Some(super::group_chat::GROUP_STOPPED_ERROR.to_string())),
           None, None, Some(None), true).await;
         return;
       };
@@ -1142,8 +1172,23 @@ impl SessionManager {
         let preview = Self::format_notification_preview(
           &msg.content, !msg.media.is_empty(), self.ui_english.load(Ordering::Relaxed));
         Some((format!("{provider_label} · {display_alias}"), preview))
+      } else if prev_status != GroupReplyStatus::WaitingApproval
+        && status == GroupReplyStatus::WaitingApproval
+        && msg.role == "assistant"
+      {
+        // Notifikasi approval direct generik: summary approval tidak
+        // bocor ke notifikasi sistem.
+        let body = self.notification_text(
+          "Perlu persetujuanmu untuk melanjutkan.",
+          "Your approval is required to continue.",
+        );
+        Some((format!("{provider_label} · {display_alias}"), body.to_string()))
       } else { None };
-      if persist { let _ = locked.persist_metadata(); }
+      if persist {
+        // Jalur final wajib persist pesan ini (bukan metadata saja)
+        // dan kegagalan tampil sebagai notice, bukan ditelan.
+        locked.persist_or_notify(MessageWrites::Only(msg_id));
+      }
       (Self::snapshot_from_locked(&locked), notify_info)
     };
     self.emit_snapshot(app, &snap);
@@ -1220,10 +1265,27 @@ impl SessionManager {
       let retry_atts: Vec<crate::protocol_client::DirectUploadAttachment> =
         Self::load_cached_attachments_from_media(&locked.app_data_dir, &user_msg.media, true)
           .into_iter().map(|(att, _)| att).collect();
-      let prompt = user_msg.content.trim().chars().take(60000).collect::<String>();
+      // Lampiran berkurang saat retry = error jujur, jangan kirim
+      // diam-diam tanpa lampiran yang hilang.
+      let expected_atts = user_msg
+        .media
+        .iter()
+        .filter(|m| m.local_path.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .count();
+      if retry_atts.len() < expected_atts {
+        return Err(format!(
+          "Sebagian lampiran tidak lagi tersedia di cache ({}/{expected_atts}); pilih ulang lampiran lalu kirim lagi",
+          retry_atts.len()
+        ));
+      }
+      if user_msg.content.trim().chars().count() > 60_000 {
+        return Err("Pesan melebihi 60000 karakter; persingkat lalu kirim lagi".to_string());
+      }
+      let prompt = user_msg.content.trim().to_string();
       if prompt.is_empty() && retry_atts.is_empty() {
         return Err("纯附件消息缓存已失效，请重新选择附件发送".to_string());
       }
+      let prev_msg = locked.store.direct_chats[pos].messages[msg_idx].clone();
       let target_msg = &mut locked.store.direct_chats[pos].messages[msg_idx];
       target_msg.status = GroupReplyStatus::Sending;
       target_msg.content.clear();
@@ -1231,7 +1293,11 @@ impl SessionManager {
       target_msg.stage_label = Some("Berpikir…".to_string());
       target_msg.media.clear();
       target_msg.pending_approval = None;
-      locked.persist_metadata()?;
+      if let Err(err) = locked.persist_message(msg_id) {
+        // Rollback status direct bila persist gagal.
+        locked.store.direct_chats[pos].messages[msg_idx] = prev_msg;
+        return Err(err);
+      }
       let snap = Self::snapshot_from_locked(&locked);
       (timezone, prompt, retry_atts, bound_thread_url, last_remote_event_id, retry_user_id, snap)
     };
@@ -1266,15 +1332,29 @@ impl SessionManager {
       let msg_idx = locked.store.direct_chats[pos].messages.iter()
         .position(|m| m.id == msg_id && m.role == "assistant")
         .ok_or_else(|| "未找到待授权的回复消息".to_string())?;
+      // Whitelist dari options + take() atomik di bawah lock yang
+      // sama: panggilan bersamaan kedua tidak menemukan approval.
+      let approval_ref = locked.store.direct_chats[pos].messages[msg_idx]
+        .pending_approval
+        .as_ref()
+        .ok_or_else(|| "该消息没有待处理的授权请求".to_string())?;
+      if !approval_decision_allowed(approval_ref, &clean_decision) {
+        return Err("Keputusan persetujuan tidak ada di opsi yang tersedia".to_string());
+      }
+      let prev_msg = locked.store.direct_chats[pos].messages[msg_idx].clone();
       let approval = locked.store.direct_chats[pos].messages[msg_idx]
-        .pending_approval.clone()
+        .pending_approval
+        .take()
         .ok_or_else(|| "该消息没有待处理的授权请求".to_string())?;
       let base_text = locked.store.direct_chats[pos].messages[msg_idx].content.clone();
       let msg_mut = &mut locked.store.direct_chats[pos].messages[msg_idx];
       msg_mut.status = GroupReplyStatus::Sending;
       msg_mut.stage_label = Some("Berpikir…".to_string());
       msg_mut.error = None;
-      locked.persist_metadata()?;
+      if let Err(err) = locked.persist_message(msg_id) {
+        locked.store.direct_chats[pos].messages[msg_idx] = prev_msg;
+        return Err(err);
+      }
       let snap = Self::snapshot_from_locked(&locked);
       (bound_thread, approval, base_text, snap)
     };
@@ -1291,6 +1371,9 @@ impl SessionManager {
       let cookie_header = match mgr.read_protocol_cookie_header_for_key(&app_handle, &key).await {
         Ok(c) => c,
         Err(hint) => {
+          if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
+            map.remove(&cancel_key);
+          }
           mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &mid,
             GroupReplyStatus::NeedsAuth, None, Some(Some(hint)),
             None, None, Some(Some(approval)), true).await;
@@ -1313,6 +1396,9 @@ impl SessionManager {
         .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
         .or_else(|| approval.conversation_id.as_deref().map(str::trim)
           .filter(|s| !s.is_empty()).map(ToString::to_string));
+      // Channel lock akun yang sama dengan dispatch direct/grup:
+      // decide approval tidak jalan bersamaan dengan turn lain.
+      let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
       let outcome = tokio::select! {
         _ = &mut cancel_rx => None,
         res = mgr.resolve_muse_approval_with_tracking(
@@ -1325,7 +1411,8 @@ impl SessionManager {
       if let Ok(mut map) = mgr.direct_inflight_cancels.lock() { map.remove(&cancel_key); }
       let Some(outcome) = outcome else {
         mgr.update_direct_reply(&app_handle, &key.provider_id, &key.uuid, &mid,
-          GroupReplyStatus::Error, None, Some(Some("已取消".to_string())),
+          GroupReplyStatus::Error, None,
+          Some(Some(super::group_chat::GROUP_STOPPED_ERROR.to_string())),
           None, None, Some(None), true).await;
         return;
       };
@@ -1411,10 +1498,17 @@ impl SessionManager {
         .or_else(|| group.messages[..msg_idx].iter().rev().find(|m| m.role == "user")
           .map(|m| (m.id.clone(), m.content.clone())))
         .unwrap_or_default();
+      // Cek cancelled sesudah lock, sebelum take approval.
+      if Self::group_turn_cancelled(&group_id, &msg_id) {
+        return Err(super::group_chat::GROUP_STOPPED_ERROR.to_string());
+      }
       let pending_ref = locked.store.group_chats[g_idx].messages[msg_idx]
         .pending_approval
         .as_ref()
         .ok_or_else(|| "当前消息没有待处理的交互或授权请求".to_string())?;
+      if !approval_decision_allowed(pending_ref, &clean_decision) {
+        return Err("Keputusan persetujuan tidak ada di opsi yang tersedia".to_string());
+      }
       let member_key = locked.store.group_chats[g_idx].messages[msg_idx]
         .sender
         .clone()
@@ -1883,8 +1977,10 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    let snap = {
+    let (snap, media_candidates) = {
       let mut locked = self.inner.lock().await;
+      let media_candidates =
+        Self::media_candidates_locked(&locked, &[], std::slice::from_ref(&uuid));
       if let Some(chat) = locked.store.direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref() == Some(&provider_id) && c.account_uuid == uuid
       }) {
@@ -1900,8 +1996,9 @@ impl SessionManager {
         locked.persist_metadata()?;
         self.mark_store_dirty();
       }
-      Self::snapshot_from_locked(&locked)
+      (Self::snapshot_from_locked(&locked), media_candidates)
     };
+    self.cleanup_unreferenced_media(media_candidates).await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -2290,36 +2387,55 @@ impl SessionManager {
     }
   }
 
+  /// (berhasil, berubah, alasan berkode tanpa secret):
+  /// ok/no_cookie/not_authenticated/fetch_failed/invalid_data.
+  /// Cookie hasil export vault dipakai apa adanya sebagai header.
   async fn refresh_account_quota_only_inner(
     self: &Arc<Self>,
     app: &AppHandle,
     key: AccountKey,
     allow_cold_spawn: bool,
     persist_and_emit: bool,
-  ) -> (bool, bool) {
-    if !key.provider_id.is_muse() { return (false, false); }
+  ) -> (bool, bool, &'static str) {
+    if !key.provider_id.is_muse() {
+      return (false, false, "not_authenticated");
+    }
     {
       let locked = self.inner.lock().await;
-      if !locked.store.accounts.iter().any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.auth_state == AuthState::Authenticated) {
-        return (false, false);
+      if !locked.store.accounts.iter().any(|a| {
+        a.provider_id == key.provider_id
+          && a.uuid == key.uuid
+          && a.auth_state != AuthState::LoggedOut
+      }) {
+        return (false, false, "not_authenticated");
       }
     }
     let cookie_header = if allow_cold_spawn {
       self.read_protocol_cookie_header_for_key(app, &key).await
     } else {
       self.read_protocol_cookie_header_no_spawn(app, &key).await
-    }.unwrap_or_default();
-    if cookie_header.trim().is_empty() { return (false, false); }
+    }
+    .unwrap_or_default();
+    if cookie_header.trim().is_empty() {
+      return (false, false, "no_cookie");
+    }
     let (qt, qp, qd) = match crate::protocol_muse::fetch_account_status(&cookie_header).await {
-      crate::protocol_client::ProtocolOutcome::Ok(st) => (st.quota_text, st.quota_percent, st.quota_detail),
-      _ => return (false, false),
+      crate::protocol_client::ProtocolOutcome::Ok(st) => {
+        (st.quota_text, st.quota_percent, st.quota_detail)
+      }
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
+        return (false, false, "not_authenticated");
+      }
+      _ => return (false, false, "fetch_failed"),
     };
     let valid = crate::quota_sync::quota_incoming_valid(&crate::quota_sync::QuotaIncoming {
       text: qt.clone(),
       percent: qp,
       detail: qd.clone(),
     });
-    if !valid { return (false, false); }
+    if !valid {
+      return (false, false, "invalid_data");
+    }
     let changed = {
       let mut locked = self.inner.lock().await;
       Self::apply_quota_only_locked(&mut locked, &key, qt, qp, qd, persist_and_emit)
@@ -2328,7 +2444,7 @@ impl SessionManager {
       let snap = self.get_snapshot().await;
       self.emit_snapshot(app, &snap);
     }
-    (true, changed)
+    (true, changed, "ok")
   }
 
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {

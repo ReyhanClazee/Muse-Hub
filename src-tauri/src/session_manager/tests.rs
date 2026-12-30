@@ -1450,10 +1450,35 @@
         destructive: true,
       },
     ];
+    // allow_once diprioritaskan di atas allow_always.
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::muse(), &perm_req).as_deref(),
-      Some("allow_always")
+      Some("allow_once")
     );
+
+    // Denylist Indonesia: hapus/bayar/kata sandi/transfer manual.
+    for summary in [
+      "Hapus file ini secara permanen?",
+      "Konfirmasi pembayaran sekarang",
+      "Masukkan kata sandi akun",
+      "Transfer dana ke rekening tujuan",
+    ] {
+      let req = make_req(summary, None, false);
+      assert_eq!(
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &req),
+        None,
+        "expected Indonesian dangerous approval blocked: {summary}"
+      );
+    }
+
+    // Whitelist decision dari options.
+    let req = make_req("Allow fetch", None, false);
+    assert!(approval_decision_allowed(&req, "allow_once"));
+    assert!(!approval_decision_allowed(&req, "allow_always"));
+    let mut empty = make_req("Allow fetch", None, false);
+    empty.options.clear();
+    assert!(approval_decision_allowed(&empty, "allow"));
+    assert!(!approval_decision_allowed(&empty, "allow_always"));
   }
 
   #[test]

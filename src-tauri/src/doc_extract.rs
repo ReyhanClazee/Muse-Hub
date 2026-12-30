@@ -89,18 +89,30 @@ pub fn is_document_attachment(att: &DirectUploadAttachment) -> bool {
   )
 }
 
-/// local_path hanya staging aplikasi sendiri (media_cache /
-/// dropped_attachments), canonicalize menolak symlink keluar.
-pub fn staging_local_path(raw: &str) -> Option<std::path::PathBuf> {
+/// local_path hanya staging aplikasi sendiri di bawah app data dir
+/// (media_cache / dropped_attachments), sama seperti
+/// resolve_own_staging_path; folder bernama sama di tempat lain
+/// ditolak. Tanpa app_data_dir, local_path tidak dipercaya.
+pub fn staging_local_path(
+  app_data_dir: Option<&std::path::Path>,
+  raw: &str,
+) -> Option<std::path::PathBuf> {
+  let app_data_dir = app_data_dir?;
   let canonical = std::fs::canonicalize(raw.trim()).ok()?;
-  let parent_name = canonical.parent()?.file_name()?.to_str()?;
-  if !matches!(parent_name, "media_cache" | "dropped_attachments") {
+  if !canonical.is_file() {
     return None;
   }
-  canonical.is_file().then_some(canonical)
+  for dir in ["media_cache", "dropped_attachments"] {
+    if let Ok(base) = std::fs::canonicalize(app_data_dir.join(dir)) {
+      if canonical.starts_with(&base) {
+        return Some(canonical);
+      }
+    }
+  }
+  None
 }
 
-fn load_attachment_bytes(att: &DirectUploadAttachment) -> Option<Vec<u8>> {
+fn load_attachment_bytes(app_data_dir: Option<&std::path::Path>, att: &DirectUploadAttachment) -> Option<Vec<u8>> {
   let b64 = att.data_base64.trim();
   if !b64.is_empty() {
     // Tolak sebelum decode: estimasi byte dari panjang base64.
@@ -113,7 +125,7 @@ fn load_attachment_bytes(att: &DirectUploadAttachment) -> Option<Vec<u8>> {
     }
   }
   if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-    if let Some(path) = staging_local_path(lp) {
+    if let Some(path) = staging_local_path(app_data_dir, lp) {
       if let Ok(meta) = std::fs::metadata(&path) {
         if meta.is_file() && meta.len() as usize <= MAX_READ_BYTES {
           if let Ok(bytes) = std::fs::read(&path) {
@@ -352,13 +364,13 @@ fn extract_docx_text(bytes: &[u8]) -> Option<String> {
   }
 }
 
-fn extract_doc_legacy_text(bytes: &[u8], _att: &DirectUploadAttachment) -> Option<String> {
+fn extract_doc_legacy_text(app_data_dir: Option<&std::path::Path>, bytes: &[u8], _att: &DirectUploadAttachment) -> Option<String> {
   #[cfg(target_os = "macos")]
   {
     if let Some(lp) = _att
       .local_path
       .as_deref()
-      .and_then(staging_local_path)
+      .and_then(|lp| staging_local_path(app_data_dir, lp))
     {
       if let Ok(out) = std::process::Command::new("/usr/bin/textutil")
         .args(["-convert", "txt", "-stdout"])
@@ -795,7 +807,7 @@ pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
   None
 }
 
-pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
+pub fn extract_attachment_text(app_data_dir: Option<&std::path::Path>, att: &DirectUploadAttachment) -> Option<String> {
   if let Some(pre) = att
     .extracted_text
     .as_deref()
@@ -804,7 +816,7 @@ pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
   {
     return Some(clip_with_notice(pre, MAX_CHARS_PER_DOC));
   }
-  let bytes = load_attachment_bytes(att)?;
+  let bytes = load_attachment_bytes(app_data_dir, att)?;
   let sniffed = sniff_mime_from_bytes(&bytes);
   if matches!(
     sniffed,
@@ -824,7 +836,7 @@ pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
   {
     extract_docx_text(&bytes)
   } else if ext == "doc" || mime == "application/msword" {
-    extract_doc_legacy_text(&bytes, att)
+    extract_doc_legacy_text(app_data_dir, &bytes, att)
   } else if matches!(ext.as_str(), "xlsx" | "xls" | "xlsb" | "ods")
     || mime.contains("spreadsheetml")
     || mime == "application/vnd.ms-excel"
@@ -849,7 +861,7 @@ pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
   Some(clip_with_notice(&raw, MAX_CHARS_PER_DOC))
 }
 
-pub fn format_extracted_documents_block(attachments: &[DirectUploadAttachment]) -> Option<String> {
+pub fn format_extracted_documents_block(app_data_dir: Option<&std::path::Path>, attachments: &[DirectUploadAttachment]) -> Option<String> {
   let mut sections: Vec<String> = Vec::new();
   let mut remaining = MAX_CHARS_TOTAL;
   for att in attachments {
@@ -865,7 +877,7 @@ pub fn format_extracted_documents_block(attachments: &[DirectUploadAttachment]) 
     if !is_doc {
       continue;
     }
-    if let Some(text) = extract_attachment_text(att) {
+    if let Some(text) = extract_attachment_text(app_data_dir, att) {
       let clipped = clip_with_notice(&text, remaining.min(MAX_CHARS_PER_DOC));
       remaining = remaining.saturating_sub(clipped.chars().count());
       sections.push(format!("[附件文档内容: {}]\n{}", att.name, clipped));
@@ -936,7 +948,7 @@ mod tests {
       local_path: None,
       extracted_text: None,
     };
-    let extracted = extract_attachment_text(&att).expect("extract docx");
+    let extracted = extract_attachment_text(None, &att).expect("extract docx");
     assert!(extracted.contains("第一段正文"));
     assert!(extracted.contains("| 字段A | 数值B |"));
     assert!(extracted.contains("| 项目1 | 100 |"));
@@ -993,7 +1005,7 @@ mod tests {
       local_path: None,
       extracted_text: None,
     };
-    let extracted = extract_attachment_text(&att).expect("extract xlsx");
+    let extracted = extract_attachment_text(None, &att).expect("extract xlsx");
     assert!(extracted.contains("### Sheet: 销售表"));
     assert!(extracted.contains("| 产品 | 销量 |"));
   }
@@ -1032,7 +1044,7 @@ mod tests {
       local_path: None,
       extracted_text: Some(long_txt),
     };
-    let res = extract_attachment_text(&att).expect("prefer extracted_text");
+    let res = extract_attachment_text(None, &att).expect("prefer extracted_text");
     assert!(res.contains("内容过长已截断"));
   }
 
@@ -1057,6 +1069,6 @@ mod tests {
       local_path: None,
       extracted_text: None,
     };
-    assert_eq!(extract_attachment_text(&att).as_deref(), Some("# 报告\n真实内容"));
+    assert_eq!(extract_attachment_text(None, &att).as_deref(), Some("# 报告\n真实内容"));
   }
 }

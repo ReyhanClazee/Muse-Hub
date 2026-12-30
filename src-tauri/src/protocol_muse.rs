@@ -43,6 +43,18 @@ fn watcher_poll_delay_secs(poll_idx: u32) -> u64 {
 }
 fn stream_settle_ms(short_text: bool) -> u64 { if short_text { 800 } else { 1200 } }
 
+/// Settle sesudah message_done/message.assistant. Idle/stream berakhir
+/// + tanpa pending work (dicek pemanggil) = teks final utuh, jadi
+/// cukup settle pendek 800/1200 (sebelumnya 2500). Belum idle: bubble
+/// berikutnya mungkin menyusul, tetap 4500 agar tidak parsial.
+fn message_done_settle_ms(idle_or_ended: bool, short_text: bool) -> u64 {
+  if idle_or_ended {
+    stream_settle_ms(short_text)
+  } else {
+    4500
+  }
+}
+
 fn side_chat_cache() -> &'static Mutex<HashMap<String, String>> {
   MUSE_SIDE_CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -231,12 +243,16 @@ fn muse_creds_cache_key(cookie_header: &str) -> String {
 pub fn resolve_noise_ws_url(gateway_url: &str) -> url::Url {
   let trimmed = gateway_url.trim();
   if !trimmed.is_empty() {
-    let normalized = if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+    // Gateway publik selalu wss: ws:// dan http:// dinaikkan,
+    // token gateway tidak pernah lewat plaintext.
+    let normalized = if let Some(rest) = trimmed.strip_prefix("ws://") {
+      format!("wss://{rest}")
+    } else if trimmed.starts_with("wss://") {
       trimmed.to_string()
     } else if let Some(rest) = trimmed.strip_prefix("https://") {
       format!("wss://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
-      format!("ws://{rest}")
+      format!("wss://{rest}")
     } else if trimmed.contains('.') {
       format!("wss://{trimmed}")
     } else {
@@ -709,15 +725,36 @@ pub async fn fetch_account_status(
     .and_then(|g| g.clone())
     .unwrap_or_else(|| DEFAULT_MUSE_SUB_ACTION_ID.to_string());
 
-  let mut parsed = post_muse_sub_action(&client, cookie_header, &action_id).await;
+  // Deadline internal per fase agar timeout per akun di pemanggil
+  // tidak menelan discovery di tengah jalan: post 8s, discovery 8s,
+  // retry post sekali 8s. Id hasil discovery dipersist (cache proses)
+  // segera sebelum retry, dipakai akun berikutnya.
+  let mut parsed = tokio::time::timeout(
+    Duration::from_secs(8),
+    post_muse_sub_action(&client, cookie_header, &action_id),
+  )
+  .await
+  .ok()
+  .flatten();
   if parsed.is_none() {
-    if let Some(fresh_id) = discover_muse_sub_action_id(&client, cookie_header).await {
-      if fresh_id != action_id {
-        if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
-          *g = Some(fresh_id.clone());
-        }
-        parsed = post_muse_sub_action(&client, cookie_header, &fresh_id).await;
+    let discovered = tokio::time::timeout(
+      Duration::from_secs(8),
+      discover_muse_sub_action_id(&client, cookie_header),
+    )
+    .await
+    .ok()
+    .flatten();
+    if let Some(fresh_id) = discovered {
+      if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(fresh_id.clone());
       }
+      parsed = tokio::time::timeout(
+        Duration::from_secs(8),
+        post_muse_sub_action(&client, cookie_header, &fresh_id),
+      )
+      .await
+      .ok()
+      .flatten();
     }
   }
 
@@ -2079,47 +2116,32 @@ async fn decide_muse_approval_reliable(
       let Some(fresh) = pending.into_iter().find(|p| p.approval_id == clean_aid) else {
         return MuseDecideOutcome::AlreadyResolved(409);
       };
-      res = conn
-        .decide_approval(
-          clean_aid,
-          raw_decision,
-          fresh.message_revision,
-          fresh.allow_always_scope.as_deref().or(allow_always_scope),
-          timeout,
-        )
-        .await;
-      if let Ok((st2, _)) = &res {
-        if matches!(*st2, 400 | 409 | 422) {
-          res = conn
-            .decide_approval(clean_aid, raw_decision, None, allow_always_scope, timeout)
-            .await;
-        }
+      // Retry 409 hanya dengan revision segar; tanpa revision jangan
+      // mengulang decide yang sama (risiko keputusan ganda/buta).
+      if fresh.message_revision.is_some() {
+        res = conn
+          .decide_approval(
+            clean_aid,
+            raw_decision,
+            fresh.message_revision,
+            fresh.allow_always_scope.as_deref().or(allow_always_scope),
+            timeout,
+          )
+          .await;
       }
     }
   }
 
   if let Ok((st, _)) = &res {
-    if matches!(*st, 400 | 422) && !is_muse_negative_decision(raw_decision) {
-      let norm = raw_decision.trim().to_ascii_lowercase();
-      if norm != "allow_once" {
-        res = conn
-          .decide_approval_wire(clean_aid, "allow_once", expected_message_revision, None, timeout)
-          .await;
-        if let Ok((st2, _)) = &res {
-          if matches!(*st2, 400 | 409 | 422) {
-            res = conn
-              .decide_approval_wire(clean_aid, "allow_once", None, None, timeout)
-              .await;
-          }
-        }
-      }
-      if let Ok((st3, _)) = &res {
-        if matches!(*st3, 400 | 422) {
-          res = conn
-            .decide_approval_wire(clean_aid, "allow", None, None, timeout)
-            .await;
-        }
-      }
+    // Fallback downgrade hanya allow_always -> allow_once, sekali,
+    // revision dipertahankan. Decision lain tidak diubah diam-diam.
+    let norm = raw_decision.trim().to_ascii_lowercase();
+    if matches!(*st, 400 | 422)
+      && matches!(norm.as_str(), "allow_always" | "allow_always_scoped")
+    {
+      res = conn
+        .decide_approval_wire(clean_aid, "allow_once", expected_message_revision, None, timeout)
+        .await;
     }
   }
 
@@ -2364,12 +2386,12 @@ fn extract_embedded_muse_approval(
 fn map_muse_decision_option(raw: &str) -> DirectApprovalOption {
   let clean = raw.trim().to_ascii_lowercase();
   let (label, wire_decision, destructive) = match clean.as_str() {
-    "allow" => ("允许", "allow".to_string(), false),
-    "allow_once" => ("允许一次", "allow_once".to_string(), false),
-    "allow_session" => ("本次任务允许", "allow_session".to_string(), false),
-    "allow_always" | "allow_always_scoped" => ("始终允许", "allow_always".to_string(), false),
-    "deny" => ("拒绝", "deny".to_string(), true),
-    "deny_always" => ("始终拒绝", "deny_always".to_string(), true),
+    "allow" => ("Izinkan", "allow".to_string(), false),
+    "allow_once" => ("Izinkan sekali", "allow_once".to_string(), false),
+    "allow_session" => ("Izinkan untuk tugas ini", "allow_session".to_string(), false),
+    "allow_always" | "allow_always_scoped" => ("Selalu izinkan", "allow_always".to_string(), false),
+    "deny" => ("Tolak", "deny".to_string(), true),
+    "deny_always" => ("Selalu tolak", "deny_always".to_string(), true),
     _ => (raw.trim(), clean.clone(), clean.contains("deny")),
   };
   DirectApprovalOption {
@@ -3068,7 +3090,7 @@ async fn upload_muse_attachments_with_progress(
         String::new()
       };
       let _ = tx.send(format!(
-        "正在上传参考素材 ({}/{total})：{}{size_hint}…",
+        "Mengunggah lampiran referensi ({}/{total}): {}{size_hint}…",
         idx + 1,
         att.name
       ));
@@ -7121,11 +7143,10 @@ async fn process_muse_event_line(
         if muse_turn_still_working(payload, state) {
           state.settle_deadline = None;
         } else {
-          let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
-          } else {
-            4500
-          };
+          let wait_ms = message_done_settle_ms(
+            is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended,
+            state.media.is_empty() && state.reply_text.trim().chars().count() <= 100,
+          );
           state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
         }
       } else {
@@ -7215,11 +7236,10 @@ async fn process_muse_event_line(
         if muse_turn_still_working(payload, state) {
           state.settle_deadline = None;
         } else {
-          let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
-          } else {
-            4500
-          };
+          let wait_ms = message_done_settle_ms(
+            is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended,
+            state.media.is_empty() && state.reply_text.trim().chars().count() <= 100,
+          );
           state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
         }
       } else {
@@ -7408,10 +7428,16 @@ async fn drain_muse_queued_sub_lines(
       if state.saw_message_done
         && state.active_subagent_count == 0
         && !is_muse_waiting_activity(&state.last_activity_code)
-        && state.settle_deadline.is_none()
         && muse_can_arm_settle(state)
       {
-        state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+        let candidate = tokio::time::Instant::now()
+          + Duration::from_millis(stream_settle_ms(
+            state.media.is_empty() && state.reply_text.trim().chars().count() <= 100,
+          ));
+        state.settle_deadline = Some(match state.settle_deadline {
+          Some(existing) => existing.min(candidate),
+          None => candidate,
+        });
       }
     }
     None
@@ -7875,7 +7901,7 @@ async fn stream_muse_reply_core_ext(
           }
           return (
             ProtocolOutcome::Ok(ProtocolReply {
-              text: "已拒绝 Muse 审批请求，任务已停止继续执行。".to_string(),
+              text: "Permintaan persetujuan Muse ditolak; tugas berhenti.".to_string(),
               media: Vec::new(),
               thread_url: None,
               complete: true,
@@ -8093,13 +8119,19 @@ async fn stream_muse_reply_core_ext(
           if state.saw_message_done
             && state.active_subagent_count == 0
             && !is_muse_waiting_activity(&state.last_activity_code)
-            && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
+            // Stream berakhir: perpendek settle yang sudah terpasang
+            // (mis. 4500 dari message_done) ke settle pendek.
             let settle_ms = stream_settle_ms(
               state.media.is_empty() && state.reply_text.trim().chars().count() <= 100,
             );
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_ms));
+            let candidate =
+              tokio::time::Instant::now() + Duration::from_millis(settle_ms);
+            state.settle_deadline = Some(match state.settle_deadline {
+              Some(existing) => existing.min(candidate),
+              None => candidate,
+            });
           }
         }
         conn.push_stream_bytes(stream_id, &body, end_body);
@@ -8144,13 +8176,19 @@ async fn stream_muse_reply_core_ext(
           if state.saw_message_done
             && state.active_subagent_count == 0
             && !is_muse_waiting_activity(&state.last_activity_code)
-            && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
+            // Stream berakhir: perpendek settle yang sudah terpasang
+            // (mis. 4500 dari message_done) ke settle pendek.
             let settle_ms = stream_settle_ms(
               state.media.is_empty() && state.reply_text.trim().chars().count() <= 100,
             );
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_ms));
+            let candidate =
+              tokio::time::Instant::now() + Duration::from_millis(settle_ms);
+            state.settle_deadline = Some(match state.settle_deadline {
+              Some(existing) => existing.min(candidate),
+              None => candidate,
+            });
           }
         }
         conn.push_stream_bytes(stream_id, &data, end_body);
@@ -8176,13 +8214,19 @@ async fn stream_muse_reply_core_ext(
           if state.saw_message_done
             && state.active_subagent_count == 0
             && !is_muse_waiting_activity(&state.last_activity_code)
-            && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
+            // Stream berakhir: perpendek settle yang sudah terpasang
+            // (mis. 4500 dari message_done) ke settle pendek.
             let settle_ms = stream_settle_ms(
               state.media.is_empty() && state.reply_text.trim().chars().count() <= 100,
             );
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_ms));
+            let candidate =
+              tokio::time::Instant::now() + Duration::from_millis(settle_ms);
+            state.settle_deadline = Some(match state.settle_deadline {
+              Some(existing) => existing.min(candidate),
+              None => candidate,
+            });
           }
         }
       }
@@ -8321,7 +8365,7 @@ async fn stream_muse_reply_core_ext(
   } else if state.post_deny_resume {
     (
       ProtocolOutcome::Ok(ProtocolReply {
-        text: "已拒绝 Muse 审批请求，任务已停止继续执行。".to_string(),
+        text: "Permintaan persetujuan Muse ditolak; tugas berhenti.".to_string(),
         media: Vec::new(),
         thread_url: None,
         complete: true,
@@ -11613,6 +11657,10 @@ mod tests {
     // Settle tidak lagi menahan balasan pendek 5 detik.
     assert_eq!(stream_settle_ms(true), 800);
     assert_eq!(stream_settle_ms(false), 1200);
+    // message_done idle/berakhir tidak ditahan 2500 lagi.
+    assert_eq!(message_done_settle_ms(true, true), 800);
+    assert_eq!(message_done_settle_ms(true, false), 1200);
+    assert_eq!(message_done_settle_ms(false, true), 4500);
   }
 
   #[test]
@@ -11671,6 +11719,14 @@ mod tests {
     assert_eq!(resolve_noise_ws_url("vm-123.internal").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("10.0.0.5:8080").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("").as_str(), DEFAULT_MUSE_NOISE_WS);
+    assert_eq!(
+      resolve_noise_ws_url("ws://us-east.metaaivm.com/v1/noise").as_str(),
+      "wss://us-east.metaaivm.com/v1/noise"
+    );
+    assert_eq!(
+      resolve_noise_ws_url("http://us-east.metaaivm.com").as_str(),
+      "wss://us-east.metaaivm.com/v1/noise"
+    );
   }
 
   #[test]

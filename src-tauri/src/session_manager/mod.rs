@@ -4,7 +4,6 @@ use crate::platform::{self, current_platform_name};
 use crate::providers::{all_provider_infos, classify_top_level_url, is_verified_callback_origin, resolve_provider, NavigationDecision, ProviderId, ProviderInfo, ProviderSpec};
 use crate::storage::GroupChatMessage;
 use crate::storage::GroupThreadBinding;
-#[cfg(desktop)]
 use crate::storage::DirectApprovalOption;
 use crate::storage::{base_account_key, detect_conflicts, load_or_migrate_store, normalize_idle_reclaim_mins, normalize_max_warm_desktop_views, normalize_reply_sound_preset, normalize_ui_zoom_percent, normalize_uuid, now_ms, AccountKey, AccountRecord, AccountStorage, AccountsStoreFile, AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings, AuthState, ConflictItem, DirectApprovalRequest, DirectChatRecord, DirectChatTopic, GroupAttachment, GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupRelayTemplate, GroupRelayTemplateStep, GroupReplyStatus, GroupReplyTask, GroupSharedSkill, GroupTaskCard, GroupTaskCardStatus, GroupTaskKind, GroupWorkflowMode, MAX_GROUP_RELAY_HOPS, MessageWrites, NoteRecord, PromptTemplate, QuotaDetail, SubscriptionNode, TaskDeliverable};
 #[cfg_attr(not(desktop), allow(unused_imports))]
@@ -371,6 +370,10 @@ impl InnerState {
     self.storage.save(&mut self.store, MessageWrites::All)
   }
 
+  pub(crate) fn persist_replace_all(&mut self) -> Result<(), String> {
+    self.storage.save(&mut self.store, MessageWrites::ReplaceAll)
+  }
+
   pub(crate) fn persist_metadata(&mut self) -> Result<(), String> {
     self.storage.save(&mut self.store, MessageWrites::Unchanged)
   }
@@ -642,8 +645,46 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "account_delete",
     "rm -rf",
     "format_disk",
+    // Indonesia: hapus/bayar/kata sandi/transfer/dll tidak pernah
+    // auto-approve, walau opsi allow_once tersedia.
+    "hapus akun",
+    "hapus file",
+    "hapus berkas",
+    "hapus data",
+    "hapus permanen",
+    "hapus secara permanen",
+    "menghapus akun",
+    "menghapus data",
+    "bayar sekarang",
+    "konfirmasi pembayaran",
+    "pembayaran",
+    "kata sandi",
+    "ubah kata sandi",
+    "ganti kata sandi",
+    "reset kata sandi",
+    "masukkan kata sandi",
+    "transfer uang",
+    "transfer dana",
+    "kirim uang",
+    "keluar akun",
+    "keluar dari akun",
+    "nonaktifkan akun",
+    "tutup akun",
+    "kartu kredit",
+    "rekening bank",
+    "berlangganan berbayar",
+    "konfirmasi langganan",
+    "beli sekarang",
+    "konfirmasi pembelian",
   ];
-  ascii_terms
+  if ascii_terms
+    .iter()
+    .any(|t| contains_ascii_word_phrase(&lower, t))
+  {
+    return true;
+  }
+  // Kata tunggal Indonesia yang selalu butuh keputusan manual.
+  ["hapus", "bayar", "transfer", "sandi"]
     .iter()
     .any(|t| contains_ascii_word_phrase(&lower, t))
 }
@@ -666,12 +707,98 @@ pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
     || clean.contains("不批准")
 }
 
+/// Whitelist decision dari options approval tersimpan. Options
+/// kosong = default UI allow/deny (+allow_once internal).
+pub(super) fn approval_decision_allowed(
+  approval: &DirectApprovalRequest,
+  decision: &str,
+) -> bool {
+  let clean = decision.trim();
+  if approval.options.is_empty() {
+    return matches!(clean, "allow" | "deny" | "allow_once");
+  }
+  approval.options.iter().any(|o| o.decision.trim() == clean)
+}
+
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
 ) -> Option<String> {
   if is_dangerous_protocol_approval(approval) {
     return None;
+  }
+  let is_negative_text = |raw: &str| {
+    let low = raw.to_ascii_lowercase();
+    low.contains("deny")
+      || low.contains("reject")
+      || low.contains("block")
+      || low.contains("decline")
+      || low.contains("cancel")
+      || low.contains("never")
+      || raw.contains("拒绝")
+      || raw.contains("不允许")
+      || raw.contains("不批准")
+      || raw.contains("禁止")
+      || raw.contains("取消")
+  };
+  let is_always = |o: &DirectApprovalOption| {
+    let dec = o.decision.trim().to_ascii_lowercase();
+    let lbl = o.label.to_ascii_lowercase();
+    dec.contains("always")
+      || dec.contains("forever")
+      || dec.contains("permanent")
+      || lbl.contains("always")
+      || lbl.contains("forever")
+      || lbl.contains("permanent")
+      || o.label.contains("永久")
+      || o.label.contains("始终")
+      || o.label.contains("总是")
+      || lbl.contains("selalu")
+  };
+  // Sekali/sesi dulu: allow_always tidak pernah diprioritaskan,
+  // hanya pilihan terakhir bila tidak ada opsi sekali pakai.
+  for target in [
+    "allow_once",
+    "approve_once",
+    "allow_this_time",
+    "allow_session",
+    "approve_session",
+    "allow_conversation",
+    "approve",
+    "allow",
+    "grant",
+    "accept",
+    "confirm",
+  ] {
+    if let Some(opt) = approval
+      .options
+      .iter()
+      .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
+    {
+      return Some(opt.decision.clone());
+    }
+  }
+  if let Some(opt) = approval.options.iter().find(|o| {
+    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) || is_always(o) {
+      return false;
+    }
+    let dec_low = o.decision.trim().to_ascii_lowercase();
+    let lbl_low = o.label.trim().to_ascii_lowercase();
+    dec_low.starts_with("allow")
+      || dec_low.starts_with("approve")
+      || matches!(dec_low.as_str(), "yes" | "ok" | "continue" | "confirm" | "accept")
+      || o.label.contains("允许")
+      || o.label.contains("同意")
+      || o.label.contains("确认")
+      || o.label.contains("继续")
+      || o.label.contains("批准")
+      || lbl_low == "yes"
+      || lbl_low == "ok"
+      || lbl_low == "continue"
+      || lbl_low.contains("izinkan")
+      || lbl_low.contains("setujui")
+  }) {
+    return Some(opt.decision.clone());
   }
   for target in [
     "allow_always",
@@ -691,73 +818,11 @@ fn pick_protocol_auto_approve_decision(
       return Some(opt.decision.clone());
     }
   }
-  let is_negative_text = |raw: &str| {
-    let low = raw.to_ascii_lowercase();
-    low.contains("deny")
-      || low.contains("reject")
-      || low.contains("block")
-      || low.contains("decline")
-      || low.contains("cancel")
-      || low.contains("never")
-      || raw.contains("拒绝")
-      || raw.contains("不允许")
-      || raw.contains("不批准")
-      || raw.contains("禁止")
-      || raw.contains("取消")
-  };
-  if let Some(opt) = approval.options.iter().find(|o| {
-    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
-      return false;
-    }
-    let lbl = o.label.to_ascii_lowercase();
-    o.label.contains("永久")
-      || o.label.contains("始终")
-      || o.label.contains("总是")
-      || lbl.contains("always")
-      || lbl.contains("forever")
-      || lbl.contains("permanent")
-  }) {
-    return Some(opt.decision.clone());
-  }
-  for target in [
-    "allow_session",
-    "approve_session",
-    "allow_conversation",
-    "allow_once",
-    "approve",
-    "allow",
-    "approve_once",
-    "allow_this_time",
-    "grant",
-    "accept",
-    "confirm",
-  ] {
-    if let Some(opt) = approval
-      .options
-      .iter()
-      .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
-    {
-      return Some(opt.decision.clone());
-    }
-  }
-  if let Some(opt) = approval.options.iter().find(|o| {
-    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
-      return false;
-    }
-    let dec_low = o.decision.trim().to_ascii_lowercase();
-    let lbl_low = o.label.trim().to_ascii_lowercase();
-    dec_low.starts_with("allow")
-      || dec_low.starts_with("approve")
-      || matches!(dec_low.as_str(), "yes" | "ok" | "continue" | "confirm" | "accept")
-      || o.label.contains("允许")
-      || o.label.contains("同意")
-      || o.label.contains("确认")
-      || o.label.contains("继续")
-      || o.label.contains("批准")
-      || lbl_low == "yes"
-      || lbl_low == "ok"
-      || lbl_low == "continue"
-  }) {
+  if let Some(opt) = approval
+    .options
+    .iter()
+    .find(|o| !o.destructive && !is_negative_text(&o.label) && !is_negative_text(&o.decision) && is_always(o))
+  {
     return Some(opt.decision.clone());
   }
   if approval.options.is_empty() && provider_id.is_muse() {
@@ -809,6 +874,16 @@ struct RemoteToolExecResult {
 /// Cermin flag terkunci untuk fungsi emit asosiatif tanpa &self.
 static APP_LOCKED_FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
 
+/// State throttle stream per (key,id): (emit terakhir ms, pending
+/// trailing, flush terjadwal).
+fn stream_emit_state(
+) -> &'static std::sync::Mutex<HashMap<(String, String), (u64, Option<String>, bool)>> {
+  static STATE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(String, String), (u64, Option<String>, bool)>>,
+  > = std::sync::OnceLock::new();
+  STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 fn app_is_locked() -> bool {
   APP_LOCKED_FLAG
     .get()
@@ -858,6 +933,7 @@ pub struct SessionManager {
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
   pub(crate) app_lock: crate::secure::AppLock,
+  app_handle: std::sync::Mutex<Option<AppHandle>>,
   data_key: crate::secure::DataKey,
   pub(crate) inner: Mutex<InnerState>,
 }
@@ -1051,31 +1127,34 @@ impl SessionManager {
     static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
       std::sync::atomic::AtomicU64::new(1);
 
+    // Terkunci: snapshot yang keluar backend disaring (akun/chat/
+    // catatan kosong) walau invoke mulai sebelum auto-lock.
+    let app_locked = app_is_locked();
     ManagerSnapshot {
       state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
       platform: current_platform_name(),
       providers,
-      accounts: locked.store.accounts.clone(),
+      accounts: if app_locked { Vec::new() } else { locked.store.accounts.clone() },
       selected_provider_id: locked.selected_provider_id.clone(),
-      active_account,
-      switching_account,
-      warm_accounts,
-      last_committed: locked.store.last_committed.clone(),
-      pending_cleanup: locked.store.pending_cleanup.clone(),
-      conflicts: locked.conflicts.clone(),
-      notice: locked.notice.clone(),
+      active_account: if app_locked { None } else { active_account },
+      switching_account: if app_locked { None } else { switching_account },
+      warm_accounts: if app_locked { Vec::new() } else { warm_accounts },
+      last_committed: if app_locked { None } else { locked.store.last_committed.clone() },
+      pending_cleanup: if app_locked { Vec::new() } else { locked.store.pending_cleanup.clone() },
+      conflicts: if app_locked { Vec::new() } else { locked.conflicts.clone() },
+      notice: if app_locked { None } else { locked.notice.clone() },
       modal_active: locked.modal_active,
       settings: locked.store.settings.clone(),
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
-      group_chats: locked.store.group_chats.clone(),
-      history_starts: locked.storage.history_starts(),
-      active_group_id: locked.active_group_id.clone(),
-      direct_chats: locked.store.direct_chats.clone(),
-      account_errors,
+      group_chats: if app_locked { Vec::new() } else { locked.store.group_chats.clone() },
+      history_starts: if app_locked { HashMap::new() } else { locked.storage.history_starts() },
+      active_group_id: if app_locked { None } else { locked.active_group_id.clone() },
+      direct_chats: if app_locked { Vec::new() } else { locked.store.direct_chats.clone() },
+      account_errors: if app_locked { Vec::new() } else { account_errors },
       protocol_capture_enabled: locked.protocol_capture_enabled,
-      prompt_templates: locked.store.prompt_templates.clone(),
-      notes: locked.store.notes.clone(),
+      prompt_templates: if app_locked { Vec::new() } else { locked.store.prompt_templates.clone() },
+      notes: if app_locked { Vec::new() } else { locked.store.notes.clone() },
     }
   }
 
@@ -1151,6 +1230,7 @@ impl SessionManager {
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       app_lock,
+      app_handle: std::sync::Mutex::new(None),
       data_key,
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
@@ -1985,7 +2065,7 @@ impl SessionManager {
               .and_then(|v| v.as_str())
               .map(str::trim)
               .filter(|s| !s.is_empty())
-              .unwrap_or_else(|| mgr.notification_text("网页会话收到新回复", "New reply in the web session"))
+              .unwrap_or_else(|| mgr.notification_text("Balasan baru di sesi web", "New reply in the web session"))
               .to_string();
             mgr
               .notify_ai_reply(
@@ -2026,7 +2106,47 @@ impl SessionManager {
   fn maybe_auto_lock(&self) {
     let since = self.background_since_ms.load(Ordering::SeqCst);
     if since != 0 && now_ms().saturating_sub(since) >= AUTO_LOCK_BACKGROUND_MS {
+      let was_locked = self.app_lock.is_locked();
       self.app_lock.lock();
+      if !was_locked && self.app_lock.is_locked() {
+        self.spawn_sync_app_locked_to_plugin();
+      }
+    }
+  }
+
+  pub fn set_app_handle(&self, app: AppHandle) {
+    if let Ok(mut guard) = self.app_handle.lock() {
+      *guard = Some(app);
+    }
+  }
+
+  /// Cermin status kunci ke plugin mobile (setAppLocked): nilai
+  /// selalu dihitung dari state AppLock saat ini (pin_set && locked),
+  /// jadi panggilan yang terlambat tidak menimpa status lebih baru.
+  /// Desktop no-op; error plugin tidak menggagalkan lock/unlock Rust.
+  pub async fn sync_app_locked_to_plugin(&self, app: &AppHandle) {
+    #[cfg(mobile)]
+    {
+      let state = self.app_lock.state();
+      let _ = platform::mobile::set_app_locked(app, state.pin_set && state.locked).await;
+    }
+    #[cfg(not(mobile))]
+    {
+      let _ = app;
+    }
+  }
+
+  fn spawn_sync_app_locked_to_plugin(&self) {
+    #[cfg(mobile)]
+    {
+      let app = self.app_handle.lock().ok().and_then(|g| g.clone());
+      if let Some(app) = app {
+        let state = self.app_lock.state();
+        let locked = state.pin_set && state.locked;
+        tauri::async_runtime::spawn(async move {
+          let _ = platform::mobile::set_app_locked(&app, locked).await;
+        });
+      }
     }
   }
 
@@ -2038,8 +2158,9 @@ impl SessionManager {
     self.ui_english.load(Ordering::Relaxed)
   }
 
-  fn notification_text<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
-    if self.ui_english.load(Ordering::Relaxed) { english } else { chinese }
+  /// Teks notifikasi backend: default Indonesia, Inggris bila UI en.
+  fn notification_text<'a>(&self, indonesian: &'a str, english: &'a str) -> &'a str {
+    if self.ui_english.load(Ordering::Relaxed) { english } else { indonesian }
   }
 
   pub(crate) fn format_notification_preview(content: &str, has_media: bool, english: bool) -> String {
@@ -2305,7 +2426,7 @@ impl SessionManager {
           &provider_label,
           "logged_out",
           self.notification_text(
-            "登录态已失效，请在看板中重新登录或切换其他可用账号",
+            "Sesi login berakhir. Masuk lagi atau ganti ke akun lain yang tersedia.",
             "Your session has expired. Sign in again or switch to another account.",
           ),
         )
@@ -2324,7 +2445,7 @@ impl SessionManager {
           &provider_label,
           "quota_depleted",
           self.notification_text(
-            "当前账号额度已耗尽，建议在看板中一键切换到其他可用账号",
+            "Kuota akun ini habis. Ganti ke akun lain yang tersedia.",
             "This account has reached its usage limit. Switch to another account.",
           ),
         )
@@ -2338,12 +2459,12 @@ impl SessionManager {
       if exp <= now || exp.saturating_sub(now) <= 24 * 3600 * 1000 {
         let msg = if exp <= now {
           self.notification_text(
-            "Cookie 已过期，请及时刷新或重新登录",
+            "Cookie kedaluwarsa. Segarkan atau masuk lagi.",
             "Your cookies have expired. Refresh or sign in again.",
           )
         } else {
           self.notification_text(
-            "Cookie 将在 24 小时内过期，建议提前续签",
+            "Cookie kedaluwarsa dalam 24 jam. Perpanjang lebih awal.",
             "Your cookies expire within 24 hours.",
           )
         };
@@ -2371,18 +2492,18 @@ impl SessionManager {
   ) -> Result<(), String> {
     if !enable_popup && !enable_sound {
       return Err(self.notification_text(
-        "请至少开启「系统弹窗通知」或「提示音」中的一项",
+        "Aktifkan notifikasi popup sistem atau bunyi pemberitahuan.",
         "Enable system notifications or a notification sound.",
       ).to_string());
     }
-    let title = self.notification_text("Muse Hub 通知测试", "Muse Hub notification test");
-    let body = self.notification_text("AI 回复通知已启用", "AI reply notifications are enabled.");
+    let title = self.notification_text("Tes notifikasi Muse Hub", "Muse Hub notification test");
+    let body = self.notification_text("Notifikasi balasan AI aktif.", "AI reply notifications are enabled.");
     let permission_error = self.notification_text(
-      "通知权限未授予，请在系统设置中允许 Muse Hub 发送通知",
+      "Izin notifikasi belum diberikan. Izinkan Muse Hub mengirim notifikasi di pengaturan sistem.",
       "Notification permission was not granted. Allow Muse Hub notifications in system settings.",
     );
-    let send_error = self.notification_text("发送测试通知失败", "Failed to send test notification");
-    let task_error = self.notification_text("通知任务异常", "Notification task failed");
+    let send_error = self.notification_text("Gagal mengirim notifikasi tes", "Failed to send test notification");
+    let task_error = self.notification_text("Tugas notifikasi bermasalah", "Notification task failed");
     let payload = AiReplyNotificationPayload {
       kind: "test".to_string(),
       title: title.to_string(),
@@ -2509,31 +2630,74 @@ impl SessionManager {
       .is_ok()
   }
 
+  /// Throttle stream 60ms dengan trailing flush: konten terakhir yang
+  /// kena throttle tetap terkirim (satu task flush per key, pending
+  /// diganti yang terbaru). Status berubah/final membersihkan pending
+  /// lewat clear_stream_text_pending agar parsial lama tidak menimpa
+  /// patch final.
   fn emit_stream_text(app: &AppHandle, key: &str, id: &str, content: &str) -> bool {
     if app_is_locked() {
       return false;
     }
-    static LAST_STREAM_EMIT_MS: std::sync::OnceLock<
-      std::sync::Mutex<HashMap<(String, String), u64>>,
-    > = std::sync::OnceLock::new();
     const STREAM_EMIT_MIN_INTERVAL_MS: u64 = 60;
     if content.len() > 16 {
       let now = now_ms();
-      let map = LAST_STREAM_EMIT_MS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-      if let Ok(mut guard) = map.lock() {
-        let entry_key = (key.to_string(), id.to_string());
-        if let Some(prev) = guard.get(&entry_key) {
-          if now.saturating_sub(*prev) < STREAM_EMIT_MIN_INTERVAL_MS {
-            return true;
+      let entry_key = (key.to_string(), id.to_string());
+      let mut spawn_flush = false;
+      if let Ok(mut guard) = stream_emit_state().lock() {
+        let entry = guard.entry(entry_key.clone()).or_insert((0, None, false));
+        if now.saturating_sub(entry.0) < STREAM_EMIT_MIN_INTERVAL_MS && entry.0 != 0 {
+          entry.1 = Some(content.to_string());
+          if !entry.2 {
+            entry.2 = true;
+            spawn_flush = true;
           }
+          drop(guard);
+          if spawn_flush {
+            let app_flush = app.clone();
+            tauri::async_runtime::spawn(async move {
+              tokio::time::sleep(std::time::Duration::from_millis(
+                STREAM_EMIT_MIN_INTERVAL_MS,
+              ))
+              .await;
+              let pending = stream_emit_state().lock().ok().and_then(|mut guard| {
+                let entry = guard.get_mut(&entry_key)?;
+                entry.2 = false;
+                let pending = entry.1.take()?;
+                entry.0 = now_ms();
+                Some(pending)
+              });
+              if let Some(pending) = pending {
+                if !app_is_locked() {
+                  let _ = app_flush.emit_to(
+                    "manager",
+                    "manager-stream-text",
+                    (entry_key.0.as_str(), entry_key.1.as_str(), pending.as_str()),
+                  );
+                }
+              }
+            });
+          }
+          return true;
         }
-        guard.insert(entry_key, now);
+        entry.0 = now;
+        entry.1 = None;
         if guard.len() > 64 {
-          guard.retain(|_, ts| now.saturating_sub(*ts) < 60_000);
+          guard.retain(|_, (ts, pending, _)| {
+            pending.is_some() || now.saturating_sub(*ts) < 60_000
+          });
         }
       }
     }
     app.emit_to("manager", "manager-stream-text", (key, id, content)).is_ok()
+  }
+
+  pub(super) fn clear_stream_text_pending(key: &str, id: &str) {
+    if let Ok(mut guard) = stream_emit_state().lock() {
+      if let Some(entry) = guard.get_mut(&(key.to_string(), id.to_string())) {
+        entry.1 = None;
+      }
+    }
   }
 
   pub async fn get_snapshot(&self) -> ManagerSnapshot {

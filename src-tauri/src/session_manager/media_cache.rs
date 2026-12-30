@@ -1042,7 +1042,7 @@ impl SessionManager {
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(1_500).collect::<String>())
         .or_else(|| Self::extract_utf8_text_preview(&bytes, mime_opt, Some(&att.name), &att.name))
-        .or_else(|| crate::doc_extract::extract_attachment_text(att))
+        .or_else(|| crate::doc_extract::extract_attachment_text(Some(app_data_dir), att))
         .map(|s| s.chars().take(1_500).collect::<String>());
       let resolved_mime = mime_opt
         .map(ToString::to_string)
@@ -1331,50 +1331,9 @@ impl SessionManager {
             }
           }
         }
-        if grp.cross_member_context && out.is_empty() {
-          let member_pairs: Vec<(AccountKey, String)> = grp
-            .members
-            .iter()
-            .filter_map(|mk| {
-              let alias = Self::resolve_member_alias_locked(&locked, mk)?;
-              Some((mk.clone(), alias))
-            })
-            .collect();
-          let user_text_lower = user_msg_opt
-            .map(|m| Self::strip_routing_mentions(&m.content, &member_pairs).to_lowercase())
-            .unwrap_or_default();
-          let target_base = msg_opt
-            .and_then(|m| m.sender.as_ref())
-            .map(base_account_key);
-          let cutoff = grp
-            .messages
-            .iter()
-            .position(|m| m.id == msg_id)
-            .unwrap_or(grp.messages.len());
-          let mut seen_members: HashSet<AccountKey> = HashSet::new();
-          for mk in &grp.members {
-            let bmk = base_account_key(mk);
-            if target_base.as_ref() == Some(&bmk) || !seen_members.insert(bmk) {
-              continue;
-            }
-            let Some(alias) = Self::resolve_member_alias_locked(&locked, mk) else {
-              continue;
-            };
-            let alias_clean = alias.trim().to_lowercase();
-            if alias_clean.chars().count() < 2 || !user_text_lower.contains(&alias_clean) {
-              continue;
-            }
-            if let Some(latest) = grp.messages[..cutoff].iter().rev().find(|m| {
-              m.role == "assistant"
-                && m.id != msg_id
-                && m.status == GroupReplyStatus::Done
-                && m.sender.as_ref().is_some_and(|s| s == mk)
-                && m.media.iter().any(Self::is_attachable_media)
-            }) {
-              Self::collect_message_chain_media(grp, &latest.id, &mut out, &mut seen);
-            }
-          }
-        }
+        // S5: media anggota lain hanya eksplisit (rantai user/reply/
+        // review di atas). Alias yang disebut di teks tidak lagi
+        // melampirkan media anggota lain secara otomatis.
       } else {
         match task_kind {
           Some(GroupTaskKind::CommanderWorker) => {
@@ -1515,7 +1474,7 @@ impl SessionManager {
             if effective_hop == 1
               && msg_opt
                 .and_then(|m| m.stage_label.as_deref())
-                .is_some_and(|lbl| lbl.starts_with("指挥派单 · R1"))
+                .is_some_and(|lbl| lbl.starts_with("Tugas dari komandan · R1") || lbl.starts_with("指挥派单 · R1"))
             {
               Self::collect_message_chain_media(grp, user_msg_id, &mut out, &mut seen);
             }
@@ -1582,7 +1541,10 @@ impl SessionManager {
         local_path: Some(path.to_string_lossy().into_owned()),
         extracted_text: None,
       };
-      crate::doc_extract::extract_attachment_text(&tmp_att)
+      crate::doc_extract::extract_attachment_text(
+        path.parent().and_then(|p| p.parent()),
+        &tmp_att,
+      )
     });
     Ok(CachedMediaPayload {
       filename: safe_name,
@@ -2113,6 +2075,108 @@ impl SessionManager {
   }
 
 
+  /// Kandidat nama file media dari pesan yang akan dihapus
+  /// (termasuk cold history lewat include_history pada clone).
+  pub(super) fn media_candidates_locked(
+    locked: &InnerState,
+    group_ids: &[String],
+    direct_uuids: &[String],
+  ) -> Vec<String> {
+    let mut groups: Vec<GroupChatRecord> = locked
+      .store
+      .group_chats
+      .iter()
+      .filter(|g| group_ids.contains(&g.id))
+      .cloned()
+      .collect();
+    let mut chats: Vec<DirectChatRecord> = locked
+      .store
+      .direct_chats
+      .iter()
+      .filter(|c| direct_uuids.contains(&c.account_uuid))
+      .cloned()
+      .collect();
+    if locked.storage.include_history(&mut groups, &mut chats).is_err() {
+      return Vec::new();
+    }
+    let mut names = Vec::new();
+    let mut collect = |messages: &[GroupChatMessage]| {
+      for message in messages {
+        for media in &message.media {
+          if let Some(name) = media.local_path.as_deref().map(str::trim) {
+            if !name.is_empty() && Self::validate_media_cache_filename(name).is_ok() {
+              names.push(name.to_string());
+            }
+          }
+        }
+      }
+    };
+    for group in &groups {
+      collect(&group.messages);
+    }
+    for chat in &chats {
+      collect(&chat.messages);
+      for topic in &chat.archived_topics {
+        collect(&topic.messages);
+      }
+    }
+    names.sort();
+    names.dedup();
+    names
+  }
+
+  /// Hapus file media_cache kandidat yang tidak lagi dirujuk store
+  /// aktif maupun cold history owner yang tersisa.
+  pub(super) async fn cleanup_unreferenced_media(&self, candidates: Vec<String>) {
+    if candidates.is_empty() {
+      return;
+    }
+    let (app_data_dir, deletable) = {
+      let locked = self.inner.lock().await;
+      let mut referenced: HashSet<String> = HashSet::new();
+      let mut collect = |messages: &[GroupChatMessage]| {
+        for message in messages {
+          for media in &message.media {
+            if let Some(name) = media.local_path.as_deref().map(str::trim) {
+              referenced.insert(name.to_string());
+            }
+          }
+        }
+      };
+      for group in &locked.store.group_chats {
+        collect(&group.messages);
+      }
+      for chat in &locked.store.direct_chats {
+        collect(&chat.messages);
+        for topic in &chat.archived_topics {
+          collect(&topic.messages);
+        }
+      }
+      let candidate_set: HashSet<String> = candidates
+        .into_iter()
+        .filter(|name| !referenced.contains(name))
+        .collect();
+      let still_referenced = locked.storage.referenced_media_names(&candidate_set);
+      let deletable: Vec<String> = candidate_set
+        .into_iter()
+        .filter(|name| !still_referenced.contains(name))
+        .collect();
+      (locked.app_data_dir.clone(), deletable)
+    };
+    if deletable.is_empty() {
+      return;
+    }
+    let cache_dir = app_data_dir.join("media_cache");
+    let _ = tokio::task::spawn_blocking(move || {
+      for name in deletable {
+        if Self::validate_media_cache_filename(&name).is_ok() {
+          let _ = std::fs::remove_file(cache_dir.join(&name));
+        }
+      }
+    })
+    .await;
+  }
+
   pub(super) async fn update_group_message_media(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -2131,6 +2195,13 @@ impl SessionManager {
       let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
         return;
       };
+      // Guard terminal: media terlambat tidak menimpa pesan
+      // Error/NeedsAuth/stop; Done boleh finalisasi media.
+      if matches!(m.status, GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth)
+        || Self::is_group_stop_error(m.error.as_deref())
+      {
+        return;
+      }
       m.media = media;
       if let Err(error) = locked.persist_message(msg_id) {
         locked.notice = Some(error);

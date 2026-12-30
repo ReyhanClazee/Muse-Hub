@@ -73,12 +73,16 @@ async fn get_lock_state(
 }
 
 #[tauri::command]
-fn set_app_pin(
+async fn set_app_pin(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   pin: String,
   biometric_enabled: bool,
 ) -> Result<secure::LockState, String> {
-  mgr.app_lock.set_pin(&pin, biometric_enabled)
+  let state = mgr.app_lock.set_pin(&pin, biometric_enabled)?;
+  // set_pin hanya saat tidak terkunci: cermin ke plugin = false.
+  mgr.sync_app_locked_to_plugin(&app).await;
+  Ok(state)
 }
 
 /// Startup yang tertunda karena aplikasi terkunci saat boot dijalankan
@@ -92,12 +96,13 @@ fn spawn_startup_after_unlock(app: &AppHandle, mgr: &Arc<SessionManager>) {
 }
 
 #[tauri::command]
-fn unlock_with_pin(
+async fn unlock_with_pin(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   pin: String,
 ) -> Result<secure::LockState, String> {
   let state = mgr.app_lock.unlock_with_pin(&pin)?;
+  mgr.sync_app_locked_to_plugin(&app).await;
   spawn_startup_after_unlock(&app, &mgr);
   Ok(state)
 }
@@ -115,6 +120,7 @@ async fn unlock_with_biometric(
     match platform::mobile::authenticate_biometric(&app).await?.as_str() {
       "ok" => {
         let state = mgr.app_lock.unlock_with_biometric()?;
+        mgr.sync_app_locked_to_plugin(&app).await;
         spawn_startup_after_unlock(&app, &mgr);
         Ok(state)
       }
@@ -131,17 +137,23 @@ async fn unlock_with_biometric(
 }
 
 #[tauri::command]
-fn lock_app(mgr: State<'_, Arc<SessionManager>>) -> Result<secure::LockState, String> {
-  Ok(mgr.app_lock.lock())
+async fn lock_app(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+) -> Result<secure::LockState, String> {
+  let state = mgr.app_lock.lock();
+  mgr.sync_app_locked_to_plugin(&app).await;
+  Ok(state)
 }
 
 #[tauri::command]
-fn disable_app_lock(
+async fn disable_app_lock(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   pin: String,
 ) -> Result<secure::LockState, String> {
   let state = mgr.app_lock.disable_with_pin(&pin)?;
+  mgr.sync_app_locked_to_plugin(&app).await;
   spawn_startup_after_unlock(&app, &mgr);
   Ok(state)
 }
@@ -159,6 +171,7 @@ async fn disable_app_lock_biometric(
     match platform::mobile::authenticate_biometric(&app).await?.as_str() {
       "ok" => {
         let state = mgr.app_lock.disable_verified()?;
+        mgr.sync_app_locked_to_plugin(&app).await;
         spawn_startup_after_unlock(&app, &mgr);
         Ok(state)
       }
@@ -1136,7 +1149,11 @@ async fn set_modal_active(
 }
 
 #[tauri::command]
-async fn focus_manager_webview(webview: tauri::Webview) -> Result<(), String> {
+async fn focus_manager_webview(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<(), String> {
+  mgr.ensure_unlocked()?;
   if webview.label() != "manager" {
     return Err("仅账号管理页可以请求焦点".to_string());
   }
@@ -2195,6 +2212,8 @@ async fn window_control(
   webview: tauri::Webview,
   action: String,
 ) -> Result<(), String> {
+  // Drag/minimize/close jendela tetap boleh saat terkunci (kontrol
+  // jendela OS, bukan data); label manager tetap wajib.
   if webview.label() != "manager" {
     return Err("仅账号管理页可以控制主窗口".to_string());
   }
@@ -2348,6 +2367,7 @@ pub fn run() {
       let data_key = secure::load_or_create_key_file(&app_data_dir)
         .map_err(|_| tauri::Error::Setup(Box::<dyn std::error::Error>::from("MH-KEY-01").into()))?;
       let session_mgr = Arc::new(SessionManager::new(app_data_dir, data_key));
+      session_mgr.set_app_handle(app.handle().clone());
       app.manage(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
@@ -2780,6 +2800,9 @@ pub fn run() {
       let app_for_boot = app.handle().clone();
       let mgr_for_boot = Arc::clone(&session_mgr);
       tauri::async_runtime::spawn(async move {
+        // Boot: cermin setAppLocked sekali dengan nilai get_lock_state
+        // (pin_set && locked) sebelum startup/account activity apa pun.
+        mgr_for_boot.sync_app_locked_to_plugin(&app_for_boot).await;
         mgr_for_boot.run_startup_tasks(&app_for_boot).await;
       });
 

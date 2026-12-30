@@ -115,19 +115,25 @@ export function workingLabel(
 }
 
 // Progres ronde ini: balasan setelah pesan user terakhir. Total hanya
-// dari pesan yang benar-benar ada di snapshot, tidak dikarang.
-export function roundProgress(
-  msgs: readonly { role: string; status: string }[],
+// dari pesan yang benar-benar ada di snapshot, tidak dikarang. Bila
+// keyOf diberikan, satu pengirim dihitung sekali (placeholder +
+// final pengirim yang sama bukan dua peserta): status TERAKHIR
+// pengirim itu yang dihitung.
+export function roundProgress<M extends { role: string; status: string }>(
+  msgs: readonly M[], keyOf?: (m: M) => string,
 ): { working: number; done: number; failed: number; total: number } {
   let start = 0;
   msgs.forEach((m, i) => { if (m.role === "user") start = i + 1; });
   const round = msgs.slice(start).filter((m) => m.role !== "user");
+  const best = new Map<string, string>();
+  round.forEach((m, i) => best.set(keyOf ? keyOf(m) : String(i), m.status));
+  const statuses = [...best.values()];
   return {
-    working: round.filter((m) => WORKING_STATUSES.has(m.status)).length,
-    done: round.filter((m) => m.status === "done").length,
-    failed: round.filter(
-      (m) => m.status === "error" || m.status === "needs_auth").length,
-    total: round.length,
+    working: statuses.filter((s) => WORKING_STATUSES.has(s)).length,
+    done: statuses.filter((s) => s === "done").length,
+    failed: statuses.filter(
+      (s) => s === "error" || s === "needs_auth").length,
+    total: statuses.length,
   };
 }
 
@@ -319,35 +325,53 @@ const STATUS_RANK: Record<string, number> = {
 // Snapshot yang dibuat sebelum patch bisa tiba sesudah patch: pesan
 // hasil patch yang statusnya lebih maju / isinya lebih panjang tidak
 // boleh mundur oleh snapshot itu.
+export const TERMINAL_STATUSES = new Set(["done", "error", "needs_auth"]);
 export function mergePatchedMessages<M extends PatchMsg>(
   local: readonly M[], next: readonly M[], patchedIds: ReadonlySet<string>,
 ): M[] {
   if (!patchedIds.size) return next as M[];
-  return next.map((m) => {
+  const rank = (s?: string) => STATUS_RANK[s ?? ""] ?? 0;
+  const merged = next.map((m) => {
     if (!patchedIds.has(m.id)) return m;
     const mine = local.find((x) => x.id === m.id);
     if (!mine) return m;
-    const rank = (s?: string) => STATUS_RANK[s ?? ""] ?? 0;
     if (rank(mine.status) > rank(m.status)) return mine;
     if (rank(mine.status) === rank(m.status) &&
         (mine.content ?? "").length > (m.content ?? "").length)
       return { ...m, content: mine.content };
     return m;
   });
+  // Snapshot berikutnya belum memuat pesan hasil patch: yang terminal
+  // dipertahankan (kalau dibuang, UI macet "Menyiapkan…" selamanya);
+  // yang masih bekerja boleh hilang mengikuti snapshot.
+  const nextIds = new Set(next.map((m) => m.id));
+  for (const [i, mine] of local.entries()) {
+    if (!patchedIds.has(mine.id) || nextIds.has(mine.id) ||
+        !TERMINAL_STATUSES.has(mine.status ?? "")) continue;
+    // Sisipkan sebelum pesan snapshot pertama yang di lokal ada
+    // sesudahnya, agar urutan ronde tidak berubah.
+    const after = new Set(local.slice(i + 1).map((m) => m.id));
+    const at = merged.findIndex((m) => after.has(m.id));
+    if (at < 0) merged.push(mine); else merged.splice(at, 0, mine);
+  }
+  return merged;
 }
 
 // Placeholder bekerja hanya digantikan balasan final pengirim yang
 // sama DI RONDE YANG SAMA (sebelum pesan user berikutnya); balasan
 // ronde berikut tidak membersihkan centang/status ronde lama.
 export function isSuperseded<
-  M extends { role: string; status: string; content?: string },
+  M extends { role: string; status: string; content?: string;
+    media?: unknown[] | null },
 >(msgs: readonly M[], i: number, senderKey: (m: M) => string): boolean {
   const m = msgs[i];
   for (let j = i + 1; j < msgs.length; j++) {
     const n = msgs[j];
     if (n.role === "user") return false;
+    // Final bermedia tanpa teks juga menggantikan placeholder.
     if (senderKey(n) === senderKey(m) && !WORKING_STATUSES.has(n.status) &&
-        (n.content ?? "").trim() !== "") return true;
+        ((n.content ?? "").trim() !== "" || (n.media?.length ?? 0) > 0))
+      return true;
   }
   return false;
 }
@@ -439,3 +463,227 @@ export function quotaFreshness(
 // berurutan. Timeout frontend harus menampung itu, bukan 60 dtk tetap.
 export const quotaSyncTimeoutMs = (authenticated: number): number =>
   35_000 + Math.max(0, authenticated) * 21_000;
+
+/* ---------- label sistem & notice (anti-Han mentah) ---------- */
+
+export const hasCjk = (s?: string | null): boolean =>
+  /[\u3400-\u9fff\uf900-\ufaff]/.test(s ?? "");
+// Label sistem (tahap tugas, pemilik tugas, nama pengirim mentah):
+// yang mengandung Han diganti fallback Indonesia. Isi pesan dan nama
+// pilihan pengguna tidak melewati fungsi ini.
+export function cleanSystemLabel(
+  raw: string | null | undefined, fallback: string,
+): string {
+  const s = (raw ?? "").trim();
+  return !s || hasCjk(s) ? fallback : s;
+}
+// Snapshot.notice: tampilkan hanya teks pendek bersih. Yang berisi
+// Han, path berkas, atau error mentah diganti pemberitahuan generik
+// jujur — detail mentahnya tidak pernah ke UI.
+export function sanitizeNotice(raw?: string | null): string | null {
+  const s = (raw ?? "").trim().replace(/\s+/g, " ");
+  if (!s) return null;
+  if (hasCjk(s) || s.length > 240 ||
+      /(?:^|\s)(?:\/[\w.-]+){2,}|[A-Za-z]:\\|~\/|\.(?:rs|db|sqlite|toml)\b|panic|backtrace|stack trace/i
+        .test(s))
+    return "Ada pemberitahuan sistem yang tidak bisa ditampilkan. " +
+      "Bila ada yang tidak beres, tutup lalu buka lagi aplikasinya.";
+  return s;
+}
+// backgroundUrl masuk style url("…"): hanya data:image base64 murni
+// yang diterima; quote/paren/spasi = tolak (anti CSS injection).
+export function safeBackgroundUrl(u?: string | null): string {
+  const s = (u ?? "").trim();
+  return /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/
+    .test(s) ? s : "";
+}
+
+/* ---------- bukti kirim timeout & antrean ---------- */
+
+// Bukti pesan timeout diterima backend. Pribadi HANYA remoteId
+// "client:<subId>:…" — kesamaan isi bukan bukti (pesan sama bisa
+// memang dikirim dua kali). Grup: pesan ber-id clientMsgId.
+export function isUnknownProven(
+  kind: "direct" | "grup", subId: string,
+  msgs: readonly { id: string; role: string; remoteId?: string | null }[],
+): boolean {
+  if (kind === "grup") return msgs.some((m) => m.id === subId);
+  return msgs.some((m) => m.role === "user" &&
+    (m.remoteId ?? "").startsWith(`client:${subId}:`));
+}
+// Buang paling banyak SATU item antre ber-fingerprint sama (kirim
+// ulang yang terbukti diterima); sisanya bisa pesan yang memang
+// sengaja diantrekan dua kali.
+export function dropFirstFingerprint<T extends { fingerprint: string }>(
+  queue: readonly T[], fingerprint: string,
+): T[] {
+  const i = queue.findIndex((q) => q.fingerprint === fingerprint);
+  return i < 0 ? [...queue]
+    : [...queue.slice(0, i), ...queue.slice(i + 1)];
+}
+// Antrean persisten divalidasi sebelum auto-drain: akun/grup masih
+// ada & bisa kirim, mode grup belum berubah, target masih sah.
+// Null = boleh kirim; selain itu alasan untuk draft + pemberitahuan.
+export function queuedSendStaleReason(
+  item: { kind: "direct" | "grup"; mode: string; target: string },
+  ctx: { exists: boolean; canSend: boolean; mode?: string;
+    targetOk?: boolean },
+): string | null {
+  if (!ctx.exists) return "chat tujuan sudah tidak ada";
+  if (!ctx.canSend) return "akun tujuan belum login atau tidak tersedia";
+  if (item.kind === "grup" && item.mode && ctx.mode &&
+      item.mode !== ctx.mode) return "mode grup berubah sejak pesan diantrekan";
+  if (item.kind === "grup" && ctx.targetOk === false)
+    return "tujuan pesan sudah tidak tersedia";
+  return null;
+}
+// Batas gambar profil/latar sebelum decode penuh: berkas & dimensi
+// raksasa ditolak agar canvas tidak kehabisan memori.
+export function imageTooLarge(
+  sizeBytes: number, width = 0, height = 0,
+): boolean {
+  return sizeBytes > 20 * 1024 * 1024 || width > 12_000 ||
+    height > 12_000 || width * height > 50_000_000;
+}
+// Kuota perlu sinkron sesudah unlock: ada akun authenticated yang
+// kuotanya tidak diketahui atau basi (>1 jam / waktu tak diketahui).
+export function quotaNeedsSync(
+  accounts: readonly { authState: string; quotaPercent?: number | null;
+    quotaSyncedAtMs?: number | null }[],
+  nowMs: number,
+): boolean {
+  return accounts.some((a) => a.authState === "authenticated" &&
+    (a.quotaPercent == null || !a.quotaSyncedAtMs ||
+      nowMs - a.quotaSyncedAtMs > 3600_000));
+}
+
+/* ---------- kartu pilihan muse_options ---------- */
+
+// Format backend persis: blok [[muse_options]] berisi baris "- label"
+// lalu [[/muse_options]]. Blok di dalam pagar kode bukan tombol;
+// blok belum tertutup (streaming) markernya disembunyikan tanpa
+// tombol. Label dedupe, maks 10, urutan dipertahankan.
+export function parseMuseOptions(content: string): {
+  text: string; options: string[];
+} {
+  const lines = (content ?? "").replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = []; const options: string[] = [];
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) { inFence = !inFence; out.push(line); continue; }
+    if (inFence || line.trim() !== "[[muse_options]]") {
+      out.push(line); continue;
+    }
+    // Kumpulkan baris "- label" sampai penutup.
+    const labels: string[] = []; let j = i + 1; let closed = false;
+    for (; j < lines.length; j++) {
+      const t = lines[j].trim();
+      if (t === "[[/muse_options]]") { closed = true; break; }
+      if (t.startsWith("- ")) labels.push(t.slice(2).trim());
+      else if (t !== "") break;
+    }
+    if (closed) {
+      for (const label of labels)
+        if (label && !options.includes(label) && options.length < 10)
+          options.push(label);
+      i = j;
+    } else {
+      // Belum tertutup: buang marker + baris pilihan yang sudah
+      // tiba; baris lain sesudahnya tetap tampil sebagai teks.
+      i = j - 1;
+    }
+  }
+  return { text: out.join("\n"), options };
+}
+
+/* ---------- markdown aman (tanpa dependensi) ---------- */
+
+export const escapeHtml = (s: unknown): string =>
+  String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+       "'": "&#39;" }[c]!));
+
+// Inline pada teks yang SUDAH di-escape: kode dilindungi placeholder,
+// link hanya http/https, lalu bold/italic. HTML mentah tidak pernah
+// lolos karena escape terjadi sebelum semua ini.
+function mdInline(escaped: string): string {
+  const held: string[] = [];
+  const hold = (html: string): string => {
+    held.push(html); return `\u0000${held.length - 1}\u0000`;
+  };
+  let s = escaped.replace(/`([^`\n]+)`/g,
+    (_, code: string) => hold(`<code>${code}</code>`));
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (whole, text: string, url: string) =>
+      /&(?:quot|#39|lt|gt);/.test(url) ? whole
+        : hold(`<a href="${url}" rel="noopener noreferrer">` +
+            `${mdEmphasis(text)}</a>`));
+  s = mdEmphasis(s);
+  return s.replace(/\u0000(\d+)\u0000/g, (_, n: string) => held[Number(n)]);
+}
+function mdEmphasis(s: string): string {
+  return s
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
+    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
+    .replace(/(^|[^A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g, "$1<em>$2</em>");
+}
+// Subset markdown pesan assistant: heading, daftar, kutipan, garis,
+// pagar kode, paragraf. Tabel tampil sebagai teks biasa.
+export function renderMarkdown(text: string): string {
+  const lines = escapeHtml((text ?? "").replace(/\r\n/g, "\n")).split("\n");
+  const out: string[] = [];
+  let para: string[] = []; let list: string[] = []; let listTag = "";
+  let quote: string[] = [];
+  const flushPara = (): void => {
+    if (para.length) out.push(`<p>${para.map(mdInline).join("<br>")}</p>`);
+    para = [];
+  };
+  const flushList = (): void => {
+    if (list.length)
+      out.push(`<${listTag}>${list.map((li) =>
+        `<li>${mdInline(li)}</li>`).join("")}</${listTag}>`);
+    list = []; listTag = "";
+  };
+  const flushQuote = (): void => {
+    if (quote.length)
+      out.push(`<blockquote>${quote.map(mdInline).join("<br>")}</blockquote>`);
+    quote = [];
+  };
+  const flushAll = (): void => { flushPara(); flushList(); flushQuote(); };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      flushAll();
+      const code: string[] = [];
+      for (i += 1; i < lines.length && !/^\s*```/.test(lines[i]); i++)
+        code.push(lines[i]);
+      out.push(`<pre><code>${code.join("\n")}</code></pre>`);
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    const ul = line.match(/^\s*[-*+]\s+(.+)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    const quoted = line.match(/^\s*&gt;\s?(.*)$/);
+    if (!line.trim()) { flushAll(); continue; }
+    if (heading) {
+      flushAll();
+      const level = Math.min(4, heading[1].length + 2);
+      out.push(`<h${level}>${mdInline(heading[2].trim())}</h${level}>`);
+    } else if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flushAll(); out.push("<hr>");
+    } else if (quoted) {
+      flushPara(); flushList(); quote.push(quoted[1]);
+    } else if (ul || ol) {
+      flushPara(); flushQuote();
+      const tag = ul ? "ul" : "ol";
+      if (listTag && listTag !== tag) flushList();
+      listTag = tag; list.push((ul ?? ol)![1]);
+    } else {
+      flushList(); flushQuote(); para.push(line.trim());
+    }
+  }
+  flushAll();
+  return out.join("");
+}

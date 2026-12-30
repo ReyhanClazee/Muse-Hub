@@ -4,7 +4,7 @@ use super::*;
 /// terkirim ke server tidak bisa dibatalkan dari sini dan mungkin
 /// masih berjalan/memakai kuota. Sentinel ini juga penanda guard.
 pub(crate) const GROUP_STOPPED_ERROR: &str =
-  "Dihentikan di aplikasi; proses di server mungkin masih berjalan dan memakai kuota (已手动停止接力)";
+  "Dihentikan di aplikasi; proses di server mungkin masih berjalan dan memakai kuota";
 
 /// Batas total lampiran grup di backend (sebelum decode), sama UI.
 pub(crate) const MAX_GROUP_ATTACHMENT_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
@@ -16,7 +16,13 @@ pub(super) struct GroupDispatch {
 
 impl SessionManager {
   pub(crate) fn is_group_stop_error(error: Option<&str>) -> bool {
-    error.is_some_and(|e| e == GROUP_STOPPED_ERROR || e == "已手动停止接力")
+    // Sentinel lama (zh) tetap dikenali untuk pesan tersimpan.
+    error.is_some_and(|e| {
+      e == GROUP_STOPPED_ERROR
+        || e == "已手动停止接力"
+        || e == "已手动停止生成"
+        || e.starts_with("Dihentikan di aplikasi; proses di server")
+    })
   }
 
   /// Token batal per pesan grup (Stop/hapus/logout/clear).
@@ -83,6 +89,9 @@ impl SessionManager {
         return false;
       }
       let prev_status = m.status;
+      if status != GroupReplyStatus::Streaming {
+        Self::clear_stream_text_pending(&format!("group:{group_id}"), msg_id);
+      }
       let text_only = !persist && prev_status == GroupReplyStatus::Streaming && status == prev_status
         && !m.content.trim().is_empty() && content_opt.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error_opt.is_none() && pending_approval.is_none() && m.note_actions.is_empty();
@@ -131,11 +140,11 @@ impl SessionManager {
           .filter(|s| !s.trim().is_empty())
           .unwrap_or_else(|| {
             self.notification_text(
-              "需要授权或输入确认信息以继续",
+              "Perlu persetujuan atau informasi tambahan untuk melanjutkan.",
               "Approval or additional information is required.",
             ).to_string()
           });
-        let status = self.notification_text("（待确认）", " (approval required)");
+        let status = self.notification_text(" (perlu persetujuan)", " (approval required)");
         Some((format!("{group_name} · {}{status}", m.sender_name), body))
       } else if prev_status != GroupReplyStatus::Done
         && status == GroupReplyStatus::Done
@@ -1185,8 +1194,10 @@ impl SessionManager {
     group_id: String,
   ) -> Result<ManagerSnapshot, String> {
     self.cancel_group_turns_for_group(&group_id).await;
-    let (snap, next_title, is_group_view, removed_msgs) = {
+    let (snap, next_title, is_group_view, removed_msgs, media_candidates) = {
       let mut locked = self.inner.lock().await;
+      let media_candidates =
+        Self::media_candidates_locked(&locked, std::slice::from_ref(&group_id), &[]);
       let idx = locked
         .store
         .group_chats
@@ -1216,8 +1227,15 @@ impl SessionManager {
         .as_ref()
         .and_then(|gid| locked.store.group_chats.iter().find(|g| &g.id == gid))
         .map(|g| g.name.clone());
-      (Self::snapshot_from_locked(&locked), next_name, was_active, removed_msgs)
+      (
+        Self::snapshot_from_locked(&locked),
+        next_name,
+        was_active,
+        removed_msgs,
+        media_candidates,
+      )
     };
+    self.cleanup_unreferenced_media(media_candidates).await;
 
     if let Ok(mut map) = self.group_webview_interactions.lock() {
       for m in &removed_msgs {
@@ -1374,6 +1392,8 @@ impl SessionManager {
       .iter()
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let media_candidates =
+      Self::media_candidates_locked(&locked, std::slice::from_ref(&group_id), &[]);
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
     if let Err(err) = locked.persist_metadata() {
       locked.store.group_chats[idx].messages = prev;
@@ -1393,6 +1413,7 @@ impl SessionManager {
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     crate::group_transport::forget_group_turn_cancels(&group_id);
+    self.cleanup_unreferenced_media(media_candidates).await;
     Ok(snap)
   }
 
@@ -1419,6 +1440,8 @@ impl SessionManager {
     }) {
       return Err("有成员正在回复或等待审批，请等待完成后再开启新话题".to_string());
     }
+    let media_candidates =
+      Self::media_candidates_locked(&locked, std::slice::from_ref(&group_id), &[]);
     let prev_msgs = std::mem::take(&mut locked.store.group_chats[idx].messages);
     let prev_bindings = std::mem::take(&mut locked.store.group_chats[idx].thread_bindings);
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
@@ -1449,7 +1472,10 @@ impl SessionManager {
     locked
       .group_channel_last_account
       .retain(|(gid, _), _| gid != &group_id);
-    Ok(Self::snapshot_from_locked(&locked))
+    let snap = Self::snapshot_from_locked(&locked);
+    drop(locked);
+    self.cleanup_unreferenced_media(media_candidates).await;
+    Ok(snap)
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -2546,9 +2572,10 @@ impl SessionManager {
             Self::is_group_review_stage(message.stage_label.as_deref())
               && message.task.as_ref().is_some_and(|earlier_task| earlier_task.user_msg_id == task.user_msg_id)
           }).peekable();
-          if stage_label != Some("方案初稿") && !earlier_stages.peek().is_some_and(|draft| {
-            draft.stage_label.as_deref() == Some("方案初稿")
-          }) {
+          if !matches!(stage_label, Some("Draf awal" | "方案初稿"))
+            && !earlier_stages.peek().is_some_and(|draft| {
+              matches!(draft.stage_label.as_deref(), Some("Draf awal" | "方案初稿"))
+            }) {
             return Err("请先完成前序评审阶段".to_string());
           }
           let mut completed = Vec::new();
@@ -2594,7 +2621,7 @@ impl SessionManager {
           message.media.clear();
           message.note_actions.clear();
           message.reply_to_id = Some(msg_id.clone());
-          message.stage_label = Some(format!("重新汇总 · R{hop_depth}"));
+          message.stage_label = Some(format!("Ringkasan ulang · R{hop_depth}"));
           message.status = GroupReplyStatus::Queued;
           message.task = Some(Box::new(task.clone()));
           let summary_id = message.id.clone();
@@ -4272,16 +4299,16 @@ impl SessionManager {
         for (offset, (member_key, alias, auto_ch)) in target_accounts.into_iter().enumerate() {
           let stage_label = if workflow_mode == GroupWorkflowMode::Review && total_targets >= 2 {
             if offset == 0 {
-              Some("方案初稿".to_string())
+              Some("Draf awal".to_string())
             } else if offset + 1 == total_targets {
-              Some("综合定稿".to_string())
+              Some("Sintesis final".to_string())
             } else {
-              Some("交叉评审".to_string())
+              Some("Review silang".to_string())
             }
           } else if starts_commander {
-            Some("指挥拆解".to_string())
+            Some("Komandan membagi tugas".to_string())
           } else if let Some(ref tpl) = active_template {
-            Some(format!("模板·{} 1/{}", tpl.name, tpl.steps.len()))
+            Some(format!("Templat·{} 1/{}", tpl.name, tpl.steps.len()))
           } else {
             None
           };

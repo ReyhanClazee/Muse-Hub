@@ -149,6 +149,20 @@ pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), Strin
 }
 
 #[cfg(mobile)]
+pub async fn set_app_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "setAppLocked",
+      serde_json::json!({ "locked": locked }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+#[cfg(mobile)]
 pub async fn set_ui_theme(app: &AppHandle, dark: bool) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge

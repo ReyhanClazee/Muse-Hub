@@ -64,6 +64,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URL
 import java.net.URLDecoder
@@ -645,6 +646,114 @@ class AccountWebActivity : AppCompatActivity() {
             return false
         }
 
+        // Cookie sesi hanya untuk muse.ai dan subdomain persisnya,
+        // bukan seluruh allowedHosts (CDN/SSO tidak menerima cookie).
+        private fun isMuseCookieHost(host: String?): Boolean {
+            val h = host?.trim()?.lowercase()?.trimEnd('.') ?: return false
+            return h == "muse.ai" || h.endsWith(".muse.ai")
+        }
+
+        private fun isPrivateIpv4(addr: Long): Boolean {
+            val a = (addr shr 24) and 0xff
+            val b = (addr shr 16) and 0xff
+            return a == 0L || a == 10L || a == 127L ||
+                (a == 100L && b in 64L..127L) ||
+                (a == 169L && b == 254L) ||
+                (a == 172L && b in 16L..31L) ||
+                (a == 192L && (b == 0L || b == 88L || b == 168L)) ||
+                (a == 198L && (b == 18L || b == 19L || b == 51L)) ||
+                (a == 203L && b == 0L) ||
+                a >= 224L
+        }
+
+        // Bentuk numerik inet_aton (desimal/oktal/heksadesimal, 1-4
+        // bagian): "2130706433", "127.1", "0x7f.1" semua loopback.
+        // Mengembalikan null bila bukan numerik; -1 bila numerik rusak.
+        private fun parseNumericIpv4(host: String): Long? {
+            val labels = host.split('.')
+            if (labels.size > 4) return null
+            val numeric = labels.all { label ->
+                (label.startsWith("0x") || label.startsWith("0X")) &&
+                    label.length > 2 &&
+                    label.substring(2).all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } ||
+                    label.isNotEmpty() && label.all { it in '0'..'9' }
+            }
+            if (!numeric) return null
+            val values = ArrayList<Long>(labels.size)
+            for (label in labels) {
+                val v = when {
+                    label.startsWith("0x") || label.startsWith("0X") ->
+                        label.substring(2).toLongOrNull(16)
+                    label.length > 1 && label.startsWith("0") -> label.toLongOrNull(8)
+                    else -> label.toLongOrNull(10)
+                } ?: return -1L
+                values.add(v)
+            }
+            for (i in 0 until values.size - 1) {
+                if (values[i] > 255L) return -1L
+            }
+            val lastMax = (1L shl (8 * (5 - values.size))) - 1L
+            if (values.last() > lastMax) return -1L
+            var addr = values.last()
+            for (i in 0 until values.size - 1) {
+                addr = addr or (values[i] shl (24 - 8 * i))
+            }
+            return addr
+        }
+
+        // Hanya literal IP dan nama lokal yang bisa diputuskan tanpa DNS.
+        // Nama publik yang me-resolve ke IP privat (DNS rebinding) tidak
+        // tertangkap di sini: HttpURLConnection me-resolve sendiri dan
+        // tidak ada API pinning; itu sisa risiko yang diketahui.
+        private fun isPrivateOrLocalHost(rawHost: String?): Boolean {
+            val h = rawHost?.trim()?.lowercase()?.trimEnd('.')
+                ?.removeSurrounding("[", "]") ?: return true
+            if (h.isEmpty()) return true
+            if (h == "localhost" || h.endsWith(".localhost") ||
+                h.endsWith(".local") || h.endsWith(".internal") ||
+                h.endsWith(".home.arpa")
+            ) {
+                return true
+            }
+            if (h.contains(':')) {
+                if (!h.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }) {
+                    return true
+                }
+                val addr = runCatching { InetAddress.getByName(h) }.getOrNull() ?: return true
+                val bytes = addr.address
+                if (bytes.size == 4) {
+                    var v4 = 0L
+                    for (byte in bytes) v4 = (v4 shl 8) or (byte.toLong() and 0xff)
+                    return isPrivateIpv4(v4)
+                }
+                // ::ffff:a.b.c.d (IPv4-mapped) dinilai sebagai IPv4-nya.
+                val mapped = bytes.size == 16 &&
+                    (0 until 10).all { bytes[it].toInt() == 0 } &&
+                    bytes[10].toInt() == -1 && bytes[11].toInt() == -1
+                if (mapped) {
+                    var v4 = 0L
+                    for (i in 12 until 16) v4 = (v4 shl 8) or (bytes[i].toLong() and 0xff)
+                    return isPrivateIpv4(v4)
+                }
+                val first = bytes[0].toInt() and 0xff
+                return addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+                    addr.isMulticastAddress || addr.isAnyLocalAddress ||
+                    (first and 0xfe) == 0xfc
+            }
+            val numeric = parseNumericIpv4(h)
+            if (numeric != null) {
+                return numeric < 0L || isPrivateIpv4(numeric)
+            }
+            return false
+        }
+
+        private fun isPublicHttpsDownloadUrl(rawUrl: String): Boolean {
+            val uri = runCatching { Uri.parse(rawUrl.trim()) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            val host = uri.host ?: return false
+            return !isPrivateOrLocalHost(host)
+        }
+
         private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + BLOB_DOWNLOAD_INIT_SCRIPT + """
             (() => {
               try {
@@ -935,7 +1044,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        // Keputusan produk: screenshot diizinkan (tanpa FLAG_SECURE).
         AccountSessionLanguage.init(this)
         runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
@@ -976,7 +1085,38 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
 
+        if (isAppLocked()) {
+            // Sesi akun tidak boleh tampil saat aplikasi terkunci
+            // (mis. dibuka lagi dari recents); MainActivity menampilkan
+            // layar PIN. Lihat kontrak setAppLocked di plugin.
+            closingFromManager = true
+            AccountSessionCoordinator.emitActivityClosed(
+                resolvedSpec.switchSeq,
+                resolvedSpec.viewInstanceId,
+            )
+            finish()
+            return
+        }
+
         bindSessionSpec(resolvedSpec)
+    }
+
+    private fun isAppLocked(): Boolean =
+        applicationContext
+            .getSharedPreferences("musehub_ui_prefs", Context.MODE_PRIVATE)
+            .getBoolean("app_locked", false)
+
+    /** Tutup activity akun bila cermin status kunci menyatakan terkunci. */
+    fun finishIfAppLocked(): Boolean {
+        if (!isAppLocked() || isFinishing || isDestroyed) return false
+        val spec = currentSpec
+        closingFromManager = true
+        releaseSessionViews(keepPage = false)
+        if (spec != null) {
+            AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
+        }
+        finish()
+        return true
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -986,6 +1126,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (finishIfAppLocked()) return
         val spec = currentSpec
         mainWebView?.onResume()
         popupWebView?.onResume()
@@ -2249,8 +2390,32 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(wv, BLOB_DOWNLOAD_INIT_SCRIPT, setOf("*"))
+                // Hook download hanya di origin yang diizinkan, bukan "*":
+                // halaman eksternal tidak perlu (dan tidak boleh) memasang
+                // penangkap klik unduhan. Objek bridge-nya sendiri tetap
+                // terekspos ke semua frame — addJavascriptInterface tidak
+                // punya API pembatas origin/frame; mitigasinya
+                // directCallAllowed() + token blob, lihat di bawah.
+                val originRules = if (spec.allowedHosts.any { it.trim() == "*" }) {
+                    setOf("*")
+                } else {
+                    val rules = LinkedHashSet<String>()
+                    for (h in spec.allowedHosts) {
+                        val clean = h.trim().trimStart('.').lowercase()
+                        if (clean.isEmpty() || clean.contains('/') ||
+                            clean.contains(' ') || clean.contains(':')
+                        ) {
+                            continue
+                        }
+                        rules.add("https://$clean")
+                        rules.add("https://*.$clean")
+                    }
+                    rules
+                }
+                if (originRules.isNotEmpty()) {
+                    runCatching {
+                        WebViewCompat.addDocumentStartJavaScript(wv, BLOB_DOWNLOAD_INIT_SCRIPT, originRules)
+                    }
                 }
             }
             spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
@@ -2473,7 +2638,9 @@ class AccountWebActivity : AppCompatActivity() {
             url.startsWith("data:", ignoreCase = true) -> {
                 startDataDownload(gen, url, contentDisposition, mimeType)
             }
-            url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true) -> {
+            // Hanya HTTPS: cleartext memang mati di network security
+            // config, jadi unduhan http ditolak di sini dengan jelas.
+            url.startsWith("https://", ignoreCase = true) -> {
                 val guessed = parseContentDispositionFilename(contentDisposition)
                     ?: runCatching { URLUtil.guessFileName(url, contentDisposition, mimeType) }.getOrNull()
                 val initialName = sanitizeDownloadFilename(guessed, mimeType)
@@ -2543,8 +2710,11 @@ class AccountWebActivity : AppCompatActivity() {
                 for (hop in 0 until 10) {
                     if (sessionGen != activeSessionGeneration.get()) return@execute
                     val scheme = currentUrl.protocol.lowercase()
-                    if (scheme != "https" && (probeAttachment || scheme != "http")) {
-                        throw IllegalArgumentException(AccountSessionLanguage.text("Protokol URL unduhan tidak didukung", "Protokol URL unduhan tidak didukung"))
+                    // Setiap hop (termasuk redirect) wajib HTTPS publik:
+                    // bridge/halaman tidak boleh mengarahkan unduhan ke
+                    // layanan privat/loopback/link-local di jaringan lokal.
+                    if (scheme != "https" || isPrivateOrLocalHost(currentUrl.host)) {
+                        throw IllegalArgumentException(AccountSessionLanguage.text("URL unduhan ditolak: hanya HTTPS publik yang diizinkan", "URL unduhan ditolak: hanya HTTPS publik yang diizinkan"))
                     }
                     val rawConn = currentUrl.openConnection()
                     val connection = (rawConn as HttpURLConnection).apply {
@@ -2553,15 +2723,17 @@ class AccountWebActivity : AppCompatActivity() {
                         requestMethod = "GET"
                         instanceFollowRedirects = false
                         if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)
-                        if (!probeAttachment && isSameSiteOrAllowedHost(initialParsed.host, currentUrl.host, spec.allowedHosts)) {
+                        if (!probeAttachment && isMuseCookieHost(currentUrl.host)) {
+                            // Cookie sesi hanya ke muse.ai/subdomain
+                            // persisnya, termasuk sesudah redirect.
                             profileCookieManager?.getCookie(currentUrl.toString())
                                 ?.takeIf { it.isNotEmpty() }
                                 ?.let { setRequestProperty("Cookie", it) }
-                            if (!refererUrl.isNullOrBlank() &&
-                                isSameSiteOrAllowedHost(initialParsed.host, Uri.parse(refererUrl).host, spec.allowedHosts)
-                            ) {
-                                setRequestProperty("Referer", refererUrl)
-                            }
+                        }
+                        if (!probeAttachment && !refererUrl.isNullOrBlank() &&
+                            isSameSiteOrAllowedHost(initialParsed.host, Uri.parse(refererUrl).host, spec.allowedHosts)
+                        ) {
+                            setRequestProperty("Referer", refererUrl)
                         }
                     }
                     conn = connection
@@ -2604,6 +2776,13 @@ class AccountWebActivity : AppCompatActivity() {
                 val finalName = sanitizeDownloadFilename(rawName, serverMime)
                 val finalMime = resolveMimeType(finalName, serverMime)
                 confirmedDownload = true
+                // Cap sama seperti blob (64 MB): Content-Length dicek di
+                // muka, streaming dicek copyStreamWithCheck (server bisa
+                // berbohong/tidak mengirim header).
+                val declaredLength = response.getHeaderField("Content-Length")?.trim()?.toLongOrNull()
+                if (declaredLength != null && declaredLength > MAX_BLOB_DOWNLOAD_BYTES) {
+                    throw IllegalStateException(AccountSessionLanguage.text("Berkas melebihi batas 64 MB", "Berkas melebihi batas 64 MB"))
+                }
                 if (probeAttachment) {
                     runCatching { response.readTimeout = 60_000 }
                     uiHandler.post {
@@ -2650,6 +2829,21 @@ class AccountWebActivity : AppCompatActivity() {
         val meta = dataUrl.substring(5, commaIdx)
         val payload = dataUrl.substring(commaIdx + 1)
         val isBase64 = meta.split(';').any { it.trim().equals("base64", ignoreCase = true) }
+        // Tolak sebelum decode penuh (cap sama seperti blob, 64 MB):
+        // base64 mengembang ~4/3 dari hasil decode; payload non-base64
+        // yang sudah melewati cap tidak didecode sama sekali.
+        val maxPayloadLength = if (isBase64) {
+            (MAX_BLOB_DOWNLOAD_BYTES / 3L + 1L) * 4L
+        } else {
+            MAX_BLOB_DOWNLOAD_BYTES
+        }
+        if (payload.length.toLong() > maxPayloadLength) {
+            showDownloadStatus(
+                AccountSessionLanguage.text("Berkas melebihi batas 64 MB", "Berkas melebihi batas 64 MB"),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
+            return
+        }
         val dataMime = meta.substringBefore(';').trim().ifEmpty { declaredMime ?: "application/octet-stream" }
         val fileName = sanitizeDownloadFilename(parseContentDispositionFilename(contentDisposition), dataMime)
         showDownloadStatus(
@@ -2662,6 +2856,9 @@ class AccountWebActivity : AppCompatActivity() {
                     Base64.decode(payload, Base64.DEFAULT)
                 } else {
                     URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+                }
+                if (bytes.size.toLong() > MAX_BLOB_DOWNLOAD_BYTES) {
+                    throw IllegalStateException(AccountSessionLanguage.text("Berkas melebihi batas 64 MB", "Berkas melebihi batas 64 MB"))
                 }
                 val finalMime = resolveMimeType(fileName, dataMime)
                 val saved = AndroidDownloads.save(applicationContext, fileName, finalMime) { out ->
@@ -2746,8 +2943,16 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private inner class AndroidBlobDownloadBridge {
-        // Bridge terekspos ke semua frame: panggilan langsung hanya sah
-        // dari halaman origin terpercaya sesaat setelah gestur pengguna.
+        // Bridge terekspos ke semua frame (addJavascriptInterface tidak
+        // memberi tahu frame/origin pemanggil, dan tidak ada API untuk
+        // membatasinya ke main frame): panggilan langsung hanya sah saat
+        // halaman teratas origin terpercaya sesaat setelah gestur
+        // pengguna. Sisa risiko: subframe asing di halaman terpercaya
+        // dalam jendela sentuh itu bisa memicu unduhan HTTPS publik
+        // (tanpa cookie, cap 64 MB) atau blob; append/finish/fail tetap
+        // butuh token sesi yang tidak diketahui subframe lain.
+        // Pengganti yang benar adalah WebMessageListener per-origin,
+        // tetapi itu mengubah protokol JS sinkron bridge ini.
         private fun directCallAllowed(): Boolean {
             val spec = currentSpec ?: return false
             val view = if (popupOverlayRoot.visibility == View.VISIBLE && popupWebView != null) {
@@ -2769,6 +2974,19 @@ class AccountWebActivity : AppCompatActivity() {
             if (cleanedUrl.isEmpty()) return
             uiHandler.post {
                 if (!directCallAllowed()) return@post
+                // Bridge hanya boleh meminta data: (dicap di
+                // startDataDownload) atau HTTPS publik; http dan host
+                // privat/loopback/link-local ditolak di sini dan lagi
+                // per-hop redirect di startHttpDownload.
+                if (!cleanedUrl.startsWith("data:", ignoreCase = true) &&
+                    !isPublicHttpsDownloadUrl(cleanedUrl)
+                ) {
+                    showDownloadStatus(
+                        AccountSessionLanguage.text("Tautan unduhan ditolak: hanya HTTPS publik yang diizinkan", "Tautan unduhan ditolak: hanya HTTPS publik yang diizinkan"),
+                        canOpen = false, showDir = false, isError = true, autoHide = true,
+                    )
+                    return@post
+                }
                 val spec = currentSpec ?: return@post
                 val view = if (popupOverlayRoot.visibility == View.VISIBLE && popupWebView != null) {
                     popupWebView
@@ -2993,12 +3211,17 @@ class AccountWebActivity : AppCompatActivity() {
 
     private fun copyStreamWithCheck(input: InputStream, output: OutputStream, sessionGen: Long) {
         val buf = ByteArray(16 * 1024)
+        var total = 0L
         while (true) {
             if (Thread.currentThread().isInterrupted || sessionGen != activeSessionGeneration.get()) {
                 throw InterruptedException(AccountSessionLanguage.text("Sesi diganti", "Sesi diganti"))
             }
             val n = input.read(buf)
             if (n <= 0) break
+            total += n
+            if (total > MAX_BLOB_DOWNLOAD_BYTES) {
+                throw IllegalStateException(AccountSessionLanguage.text("Berkas melebihi batas 64 MB", "Berkas melebihi batas 64 MB"))
+            }
             output.write(buf, 0, n)
         }
         output.flush()

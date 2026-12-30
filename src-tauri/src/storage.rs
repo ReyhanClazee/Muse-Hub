@@ -305,11 +305,12 @@ impl crate::quota_sync::QuotaDetailLike for QuotaDetail {
     let real_text = |t: &str| {
       !t.trim().is_empty() && !crate::quota_sync::is_quota_placeholder(t)
     };
-    // Subtext (mis. tanggal reset) sendirian bukan data kuota
-    // tampilable dan tidak boleh menyatakan sinkron sukses.
+    // Subtext reset dari server adalah detail nyata; gerbang valid
+    // tidak menolaknya. Label fallback saja tetap bukan data.
     self.plan_used_percent.is_some_and(|p| p <= 100)
       || self.extra_used_percent.is_some_and(|p| p <= 100)
       || real_text(&self.plan_value)
+      || self.plan_subtext.as_deref().is_some_and(real_text)
       || self.extra_value.as_deref().is_some_and(real_text)
   }
 }
