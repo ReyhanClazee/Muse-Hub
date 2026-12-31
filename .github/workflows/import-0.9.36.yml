@@ -55,7 +55,7 @@ jobs:
         if: inputs.mode == 'fix'
         run: |
           set -eux
-          git cherry-pick 3239789
+          git cherry-pick -X theirs 3239789
           git push origin HEAD:main
       - name: Fix Windows build (0.9.34 patch)
         if: inputs.mode == 'fix34'
