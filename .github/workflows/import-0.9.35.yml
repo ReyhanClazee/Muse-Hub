@@ -1,0 +1,154 @@
+name: Import Muse Hub 0.9.35
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Mode
+        required: true
+        type: choice
+        options:
+          - import
+          - fix
+          - release
+          - cleanup
+      run_id:
+        description: Windows workflow run ID (release mode)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Import ZIP contents to main
+        if: inputs.mode == 'import'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin import-0.9.35 main
+          git show origin/import-0.9.35:muse-hub-0.9.35-revisi-kode-bersih.zip > /tmp/source.zip
+          ls -l /tmp/source.zip
+          sha256sum /tmp/source.zip
+          rm -rf /tmp/extract /tmp/preserve
+          mkdir -p /tmp/extract /tmp/preserve/.github
+          cp -a docs /tmp/preserve/docs
+          cp -a .github/workflows /tmp/preserve/.github/workflows
+          unzip -q /tmp/source.zip -d /tmp/extract
+          echo '--- ZIP top level ---'
+          find /tmp/extract -mindepth 1 -maxdepth 2 | sort | head -n 200
+          SRC=/tmp/extract
+          FILE_COUNT=$(find /tmp/extract -mindepth 1 -maxdepth 1 -type f | wc -l)
+          DIR_COUNT=$(find /tmp/extract -mindepth 1 -maxdepth 1 -type d | wc -l)
+          if [ "$FILE_COUNT" -eq 0 ] && [ "$DIR_COUNT" -eq 1 ]; then
+            SRC=$(find /tmp/extract -mindepth 1 -maxdepth 1 -type d)
+          fi
+          echo "SRC=$SRC"
+          ls -la "$SRC"
+          test -f "$SRC/package.json"
+          grep -n '0.9.35' "$SRC/package.json"
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          rsync -a --exclude='.git/' --exclude='docs/' --exclude='.github/workflows/' --exclude='muse-hub-0.9.35-revisi-kode-bersih.zip' "$SRC"/ ./
+          cp -a /tmp/preserve/docs ./docs
+          mkdir -p .github
+          rm -rf .github/workflows
+          cp -a /tmp/preserve/.github/workflows .github/workflows
+          rm -f .github/workflows/import-0.9.35.yml
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path('README.md')
+          lines = p.read_text(encoding='utf-8').splitlines(True)
+          out = []
+          for line in lines:
+              if 'badge' in line.lower() or 'shields.io' in line.lower() or 'version-' in line.lower():
+                  line = re.sub(r'0\.9\.\d+', '0.9.35', line)
+              out.append(line)
+          p.write_text(''.join(out), encoding='utf-8')
+          PY
+          grep -n '0.9.35' README.md | head -n 20
+          test ! -e muse-hub-0.9.35-revisi-kode-bersih.zip
+          test -d docs
+          test -f .github/workflows/muse-hub-build-windows.yml
+          test ! -e .github/workflows/import-0.9.35.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m 'Muse Hub 0.9.35'
+          git push origin HEAD:main
+          echo "IMPORT_COMMIT=$(git rev-parse HEAD)"
+
+      - name: Apply 0.9.34 compile fix
+        if: inputs.mode == 'fix'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          echo "Before: $(git rev-parse HEAD) $(git log -1 --oneline)"
+          git cherry-pick 3239789 || { git status; git diff; exit 1; }
+          git commit --amend -m 'Fix Windows compile errors for 0.9.35'
+          git show --stat HEAD
+          git push origin HEAD:main
+          echo "FIX_COMMIT=$(git rev-parse HEAD)"
+
+      - name: Create pre-release
+        if: inputs.mode == 'release'
+        shell: bash
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          test -n "$RUN_ID"
+          if gh release view v0.9.35 >/dev/null 2>&1; then echo 'Release v0.9.35 already exists'; exit 1; fi
+          rm -rf /tmp/artifact && mkdir -p /tmp/artifact
+          gh run download "$RUN_ID" -n muse-hub-windows-installer -D /tmp/artifact
+          find /tmp/artifact -type f -exec ls -l {} \;
+          INSTALLER=$(find /tmp/artifact -type f -name '*.exe' | head -n 1)
+          test -n "$INSTALLER"
+          echo "INSTALLER=$INSTALLER"
+          ls -l "$INSTALLER"
+          sha256sum "$INSTALLER"
+          case "$(basename "$INSTALLER")" in *0.9.35*) ;; *) echo 'Installer name does not contain 0.9.35'; exit 1;; esac
+          git archive --format=zip --prefix=Muse-Hub-0.9.35/ -o /tmp/muse-hub-0.9.35-source.zip HEAD
+          ls -l /tmp/muse-hub-0.9.35-source.zip
+          sha256sum /tmp/muse-hub-0.9.35-source.zip
+          cat > /tmp/notes.md <<'EOF'
+          ## Muse Hub 0.9.35 (Pre-release)
+
+          Pre-release untuk pengujian. Installer Windows dan source code terlampir.
+
+          ### Catatan jujur
+          - Installer **belum code-signed**, jadi Windows SmartScreen dapat menampilkan peringatan.
+          - Fitur akun cadangan (backup account) **belum terbukti di runtime**; belum terverifikasi berjalan end-to-end pada build ini.
+          - Karena itu rilis ini ditandai sebagai pre-release, bukan rilis stabil.
+          EOF
+          gh release create v0.9.35 "$INSTALLER" /tmp/muse-hub-0.9.35-source.zip --target "$(git rev-parse HEAD)" --title 'Muse Hub 0.9.35 (Pre-release)' --notes-file /tmp/notes.md --prerelease
+          gh release view v0.9.35
+
+      - name: Cleanup import branch and workflow
+        if: inputs.mode == 'cleanup'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ -e .github/workflows/import-0.9.35.yml ]; then
+            git rm -f .github/workflows/import-0.9.35.yml
+            git commit -m 'Remove import workflow for 0.9.35'
+            git push origin HEAD:main
+          fi
+          git push origin --delete import-0.9.35 || true
