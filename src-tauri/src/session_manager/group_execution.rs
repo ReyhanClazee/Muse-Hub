@@ -941,7 +941,7 @@ impl SessionManager {
 
     let total_b64: usize = ready_uploads.iter().map(|u| u.data_base64.len()).sum();
     if ready_uploads.len() > 1 && total_b64 <= 36_000_000 {
-      let batch_js = build_group_attach_binary_files_js(adapter, &ready_uploads);
+      let batch_js = build_group_attach_binary_files_js(&ready_uploads);
       let dispatched = Self::eval_json_callback(wv, &batch_js)
         .await
         .and_then(|v| v.get("dispatched").and_then(|b| b.as_bool()))
@@ -951,7 +951,7 @@ impl SessionManager {
           .last()
           .map(|u| u.name.as_str())
           .unwrap_or("");
-        let check_js = build_group_check_attached_js(adapter, last_name);
+        let check_js = build_group_check_attached_js(&super::webview_scripts::SiteAdapterConfig::default(), last_name);
         let mut ready = false;
         for _ in 0..12 {
           tokio::time::sleep(std::time::Duration::from_millis(450)).await;
@@ -970,14 +970,14 @@ impl SessionManager {
 
     let mut any_ok = false;
     for att in &ready_uploads {
-      let attach_js = build_group_attach_binary_file_js(adapter, att);
+      let attach_js = build_group_attach_binary_file_js(att);
       let dispatched = Self::eval_json_callback(wv, &attach_js)
         .await
         .and_then(|v| v.get("dispatched").and_then(|b| b.as_bool()))
         .unwrap_or(false);
       if dispatched {
         any_ok = true;
-        let check_js = build_group_check_attached_js(adapter, &att.name);
+        let check_js = build_group_check_attached_js(&super::webview_scripts::SiteAdapterConfig::default(), &att.name);
         for _ in 0..8 {
           tokio::time::sleep(std::time::Duration::from_millis(450)).await;
           if Self::eval_json_callback(wv, &check_js)
@@ -998,7 +998,7 @@ impl SessionManager {
     wv: &tauri::Webview,
     attachment: &GroupAttachment,
   ) -> bool {
-    let attach_js = build_group_attach_file_js(adapter, attachment);
+    let attach_js = build_group_attach_file_js(&super::webview_scripts::SiteAdapterConfig::default(), attachment);
     let dispatched = Self::eval_json_callback(wv, &attach_js)
       .await
       .and_then(|v| v.get("dispatched").and_then(|b| b.as_bool()))
@@ -1006,7 +1006,7 @@ impl SessionManager {
     if !dispatched {
       return false;
     }
-    let check_js = build_group_check_attached_js(adapter, &attachment.filename);
+    let check_js = build_group_check_attached_js(&super::webview_scripts::SiteAdapterConfig::default(), &attachment.filename);
     for _ in 0..6 {
       tokio::time::sleep(std::time::Duration::from_millis(400)).await;
       if Self::eval_json_callback(wv, &check_js)
@@ -1093,7 +1093,7 @@ impl SessionManager {
         return None;
       };
 
-      let (adapter, pre_send_norm) = {
+      let (pre_send_norm,) = {
         let locked = self.inner.lock().await;
         let app_data_dir = locked.app_data_dir.clone();
         let url_opt = wv.url().ok();
@@ -1129,9 +1129,9 @@ impl SessionManager {
             extracted_text: None,
           });
           combined.extend(turn_uploads.iter().cloned());
-          Self::try_attach_binary_files_in_webview(&wv, &adapter, &combined).await
+          Self::try_attach_binary_files_in_webview(&wv, &combined).await
         } else {
-          Self::try_attach_file_in_webview(&wv, &adapter, att).await
+          Self::try_attach_file_in_webview(&wv, att).await
         };
         if !attached_ok {
           if let Some(fb_stage) = fallback_stage_instruction {
@@ -1154,15 +1154,15 @@ impl SessionManager {
             }
           }
           if !had_combined && !turn_uploads.is_empty() {
-            let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &turn_uploads).await;
+            let _ = Self::try_attach_binary_files_in_webview(&wv, &turn_uploads).await;
           }
         }
       } else if !turn_uploads.is_empty() {
-        let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &turn_uploads).await;
+        let _ = Self::try_attach_binary_files_in_webview(&wv, &turn_uploads).await;
       }
 
       if let Err(error) = self.store_group_submission(
-        group_id, msg_id, None, true, Some(&effective_prompt_text),
+        group_id, msg_id, true, Some(&effective_prompt_text),
       ).await {
         self.update_group_message_state(
           app, group_id, msg_id, GroupReplyStatus::Error, None, Some(Some(error)), true,
@@ -1172,7 +1172,7 @@ impl SessionManager {
       if Self::group_turn_cancelled(group_id, msg_id) {
         return None;
       }
-      let send_js = build_group_send_js(&adapter, msg_id, &effective_prompt_text);
+      let send_js = build_group_send_js(&super::webview_scripts::SiteAdapterConfig::default(), msg_id, &effective_prompt_text);
       let mut send_res_opt = None;
       for attempt in 0..24 {
         let Some(send_res) = Self::eval_json_callback(&wv, &send_js).await else {
@@ -1203,7 +1203,7 @@ impl SessionManager {
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
         if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
-          let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+          let _ = self.store_group_submission(group_id, msg_id, false, None).await;
         }
         let err_msg = send_res
           .get("error")
@@ -1253,7 +1253,7 @@ impl SessionManager {
         return None;
       }
 
-      let poll_js = build_group_poll_js(&adapter, msg_id);
+      let poll_js = build_group_poll_js(&super::webview_scripts::SiteAdapterConfig::default(), msg_id);
       let mut last_pushed_text = String::new();
       let mut last_pushed_is_transient = false;
       let mut poll_eval_misses = 0usize;
@@ -1428,7 +1428,6 @@ impl SessionManager {
                 member_key,
                 pre_send_norm.as_deref(),
                 &wv,
-                &adapter,
               )
               .await;
             return Some(final_text);
