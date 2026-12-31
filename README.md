@@ -17,10 +17,7 @@ terenkripsi di perangkat.
 
 </div>
 
-> **Status saat ini:** pengembangan aktif, belum rilis publik. APK yang ada
-> adalah build debug untuk pengujian. Beberapa alur (isolasi dua akun,
-> grup tiga mode, lampiran, notifikasi, backup–pulihkan) masih menunggu
-> bukti uji di perangkat sungguhan sebelum dinyatakan beres.
+> **Status saat ini:** pengembangan aktif. Versi 0.9.30 menghadirkan desktop Windows Tahap 2 sebagai Pre-release, sementara Android tetap tersedia melalui rilis v0.9.28. Installer Windows belum code-signed dan belum diuji install di perangkat pengembang, jadi gunakan akun cadangan terlebih dahulu dan jangan langsung memakai akun utama.
 
 ## Unduh
 
