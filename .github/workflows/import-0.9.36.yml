@@ -1,0 +1,119 @@
+name: Import Muse Hub 0.9.36
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Mode
+        required: true
+        type: choice
+        options: [import, fix, fix34, release, cleanup]
+      run_id:
+        description: Windows build run ID for release
+        required: false
+        type: string
+permissions:
+  contents: write
+  actions: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Import 0.9.36 zip
+        if: inputs.mode == 'import'
+        run: |
+          set -eux
+          echo "3717a5f0d13a2ece739d7dd06b3853f711f7a915a60792645abda09dae32283e  muse-hub-0.9.36-revisi-kode-bersih.zip" | sha256sum -c -
+          mkdir -p /tmp/preserve /tmp/import
+          cp -a docs /tmp/preserve/docs
+          cp -a .github/workflows /tmp/preserve/workflows
+          python3 -c "import zipfile; z=zipfile.ZipFile('muse-hub-0.9.36-revisi-kode-bersih.zip'); print('entries', len(z.namelist())); z.extractall('/tmp/import')"
+          ROOT=/tmp/import
+          if [ "$(find /tmp/import -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] && [ -d "$(find /tmp/import -mindepth 1 -maxdepth 1)" ]; then ROOT="$(find /tmp/import -mindepth 1 -maxdepth 1)"; fi
+          echo "Import root: $ROOT"
+          ls -la "$ROOT"
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a "$ROOT"/. ./
+          rm -rf docs .github/workflows muse-hub-0.9.36-revisi-kode-bersih.zip
+          cp -a /tmp/preserve/docs docs
+          mkdir -p .github
+          cp -a /tmp/preserve/workflows .github/workflows
+          if [ -f README.md ] && ! grep -q "0.9.36" README.md; then sed -i 's/0\.9\.35/0.9.36/g' README.md; fi
+          grep -n "0.9.36" README.md | head -20 || true
+          git add -A
+          git status --short | head -100
+          git commit -m "Update Muse Hub to 0.9.36"
+          git push origin HEAD:main
+      - name: Fix Windows build (0.9.35 patch)
+        if: inputs.mode == 'fix'
+        run: |
+          set -eux
+          git cherry-pick 3239789
+          git push origin HEAD:main
+      - name: Fix Windows build (0.9.34 patch)
+        if: inputs.mode == 'fix34'
+        run: |
+          set -eux
+          git cherry-pick a102c65
+          git push origin HEAD:main
+      - name: Publish release v0.9.36
+        if: inputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          test -n "${{ inputs.run_id }}"
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('README.md')
+          if p.exists():
+              lines = p.read_text(encoding='utf-8', errors='ignore').splitlines(True)
+              out = []
+              for line in lines:
+                  if 'releases/' in line or 'img.shields.io/badge/version' in line:
+                      line = line.replace('0.9.35', '0.9.36')
+                  out.append(line)
+              p.write_text(''.join(out), encoding='utf-8')
+          PY
+          if ! git diff --quiet README.md; then git add README.md; git commit -m "Update README for 0.9.36"; fi
+          rm .github/workflows/import-0.9.36.yml
+          git add -A
+          git commit -m "Remove import workflow for 0.9.36"
+          git push origin HEAD:main
+          git archive --format=zip --prefix=Muse-Hub-0.9.36/ -o /tmp/Muse-Hub-0.9.36-source.zip HEAD
+          mkdir -p /tmp/artifact
+          gh run download "${{ inputs.run_id }}" -n muse-hub-windows-installer -D /tmp/artifact
+          ls -la /tmp/artifact /tmp/Muse-Hub-0.9.36-source.zip
+          SETUP=$(find /tmp/artifact -maxdepth 1 -type f -name '*0.9.36*setup.exe' | head -1)
+          test -n "$SETUP"
+          sha256sum "$SETUP" /tmp/Muse-Hub-0.9.36-source.zip
+          stat -c '%n %s bytes' "$SETUP" /tmp/Muse-Hub-0.9.36-source.zip
+          cat > /tmp/notes.md <<'EOF'
+          ## Muse Hub 0.9.36 (Pre-release)
+
+          Perbaikan dan perubahan:
+          - Login window diperbaiki.
+          - UI akun kecil dengan tema Glassmorphism + Liquid Glass tetap dipertahankan.
+          - Ikon refresh berputar saat refresh.
+
+          Catatan jujur:
+          - Installer belum code-signed, jadi peringatan SmartScreen Windows bisa muncul.
+          - Runtime Windows dan login akun cadangan belum terbukti di rilis ini. Pakai akun cadangan dulu untuk pengujian, jangan akun utama.
+          EOF
+          gh release create v0.9.36 "$SETUP" /tmp/Muse-Hub-0.9.36-source.zip --target main --title "Muse Hub 0.9.36 (Pre-release)" --notes-file /tmp/notes.md --prerelease
+          gh release view v0.9.36
+      - name: Cleanup import workflow
+        if: inputs.mode == 'cleanup'
+        run: |
+          set -eux
+          rm .github/workflows/import-0.9.36.yml
+          git add -A
+          git commit -m "Remove import workflow for 0.9.36"
+          git push origin HEAD:main
