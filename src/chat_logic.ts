@@ -687,3 +687,34 @@ export function renderMarkdown(text: string): string {
   flushAll();
   return out.join("");
 }
+
+/* ---------- Tahap 2 desktop: Beranda, Skill, Aktivitas ---------- */
+// Rata-rata sisa hanya akun login berdata persen; logout tidak dihitung.
+// Muse hanya memberi persen, jadi tidak ada total token karangan.
+export function berandaSummary(
+  accounts: readonly { authState: string; quotaPercent?: number | null }[],
+): { avg: number | null; counted: number; loggedIn: number; needLogin: number } {
+  const logged = accounts.filter((a) => a.authState === "authenticated");
+  const { avg, counted } = quotaSummary(logged.map((a) => a.quotaPercent));
+  return { avg, counted, loggedIn: logged.length,
+    needLogin: accounts.length - logged.length };
+}
+// Link repo skill: hanya https://github.com/<owner>/<repo> yang sah.
+export function parseGithubRepo(raw: string):
+  { owner: string; repo: string; url: string } | null {
+  const m = raw.trim().match(
+    /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/);
+  if (!m) return null;
+  return { owner: m[1], repo: m[2], url: `https://github.com/${m[1]}/${m[2]}` };
+}
+export const skillInstallMessage = (repoUrl: string): string =>
+  `${repoUrl} pasang skill ini`;
+export const skillRemoveMessage = (repo: string, skill: string): string =>
+  `${repo} ${skill} skill ini mohon di hapus`;
+// Kelas Aktivitas dari status nyata pesan/kartu tugas.
+export function activityClass(status: string):
+  "aktif" | "persetujuan" | "selesai" {
+  if (status === "waiting_approval" || status === "blocked") return "persetujuan";
+  if (status === "done" || status === "completed") return "selesai";
+  return "aktif";
+}

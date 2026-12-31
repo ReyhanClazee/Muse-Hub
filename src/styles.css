@@ -394,3 +394,106 @@ h1,.sub{overflow-wrap:anywhere}
 .muse-options{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 4px 2px;max-width:84%}
 .muse-options.group{margin-left:43px}
 .muse-options .btn.sm{min-height:44px;text-align:left;white-space:normal}
+
+/* ---------- Desktop Tahap 1: kerangka acuan desain final ----------
+   Token dari HTML pasangan PDF: gradasi pastel, panel kaca radius 20,
+   aksen #2563eb, hijau kuota #16b364, bubble saya #bfdbfe.
+   Di bawah 900px shell tembus pandang (display:contents) dan chrome
+   desktop disembunyikan: tampilan Android/mobile tidak berubah. */
+.desk-top,.desk-rail,.desk-side{display:none}
+.desk-shell,.desk-body,.desk-main{display:contents}
+@media (min-width:900px){
+  :root{--bg:#e8ecfb;--card:#ffffffc7;--card2:#eceef3;--text:#161a2b;
+    --muted:#545b70;--primary:#2563eb;--primary-soft:#e4ebfd;
+    --border:#d9dcea;--ok:#16a35a;--navy:#1d4fc7;
+    --chat-bg:transparent;--bubble-in:#eceef3;--bubble-out:#bfdbfe;
+    --shadow:0 10px 34px rgba(58,71,150,.14)}
+  html[data-theme="dark"]{--bg:#0e1020;--card:#1a1d2b;--card2:#2b2f42;
+    --text:#eef0fa;--muted:#b2b8cf;--primary:#5b8cff;--primary-soft:#2a3358;
+    --border:#363b52;--navy:#2158d6;--bubble-in:#2b2f42;--bubble-out:#1e3a8a;
+    --shadow:0 10px 34px rgba(0,0,0,.35)}
+  body{background:
+    radial-gradient(circle at 10% 20%,rgba(127,168,255,.55),transparent 38%),
+    radial-gradient(circle at 85% 8%,rgba(207,155,255,.5),transparent 36%),
+    radial-gradient(circle at 65% 100%,rgba(255,159,196,.5),transparent 45%),
+    linear-gradient(120deg,#dde3fb,#f3edfb 55%,#f7e8f1)}
+  html[data-theme="dark"] body{background:
+    radial-gradient(circle at 10% 20%,rgba(43,74,168,.6),transparent 40%),
+    radial-gradient(circle at 85% 90%,rgba(107,47,138,.55),transparent 45%),#0e1020}
+  .desk-shell{display:flex;flex-direction:column;gap:12px;height:100dvh;
+    padding:14px;box-sizing:border-box}
+  .desk-top{display:flex;align-items:center;gap:8px;padding:8px 16px;
+    background:var(--card);border:1px solid var(--border);border-radius:20px;
+    box-shadow:var(--shadow);backdrop-filter:blur(22px) saturate(180%)}
+  .desk-brand{color:var(--primary);font-size:20px;font-weight:800;margin-right:10px}
+  .desk-chip{display:inline-flex;align-items:center;gap:7px;min-height:44px;
+    padding:0 14px;border:1px solid var(--border);border-radius:14px;
+    background:var(--card);font-weight:600}
+  .desk-chip.on{background:var(--primary-soft)}
+  .desk-chip:disabled{opacity:.55}
+  .desk-body{display:flex;gap:12px;flex:1;min-height:0}
+  .desk-rail{display:flex;flex-direction:column;align-items:center;gap:8px;
+    width:66px;flex:none;padding:10px 8px;background:var(--card);
+    border:1px solid var(--border);border-radius:20px;box-shadow:var(--shadow);
+    backdrop-filter:blur(22px) saturate(180%)}
+  .desk-rail button{width:48px;height:48px;border-radius:14px;display:grid;
+    place-items:center;color:var(--text)}
+  .desk-rail button.on{background:var(--primary-soft)}
+  .desk-rail button:disabled{opacity:.4}
+  .desk-rail .grow{flex:1}
+  .desk-side{display:flex;flex-direction:column;gap:12px;width:300px;flex:none;
+    padding:16px;background:var(--card);border:1px solid var(--border);
+    border-radius:20px;box-shadow:var(--shadow);min-height:0;
+    backdrop-filter:blur(22px) saturate(180%)}
+  .desk-accts{display:grid;gap:10px;overflow-y:auto;min-height:0}
+  .desk-acct{display:flex;align-items:center;gap:11px;text-align:left;width:100%;
+    padding:12px;border:1px solid var(--border);border-radius:16px;background:var(--card)}
+  .desk-acct.on{border-color:var(--primary);background:var(--primary-soft)}
+  .desk-acct .name{font-weight:700;display:block}
+  .desk-acct .muted{display:block}
+  .desk-bar{display:block;height:5px;border-radius:9px;background:var(--border);
+    margin:7px 0 5px;overflow:hidden}
+  .desk-bar i{display:block;height:100%;background:#16b364;border-radius:9px}
+  .desk-empty{border:1px dashed var(--border);border-radius:16px;padding:16px;
+    display:grid;gap:10px;justify-items:start}
+  .desk-quota{margin-top:auto;border:1px solid var(--border);border-radius:16px;
+    padding:14px;background:var(--card)}
+  .desk-main{display:block;flex:1;min-width:0;min-height:0;overflow-y:auto;
+    background:var(--card);border:1px solid var(--border);border-radius:20px;
+    box-shadow:var(--shadow);backdrop-filter:blur(22px) saturate(180%)}
+  .desk-main .page{max-width:980px;padding:26px 30px 40px}
+  .desk-main .bottom-nav{display:none}
+  .desk-main .chat-page{max-width:none;height:100%}
+  .desk-main .chat-scroll{padding:14px 22px}
+  .desk-main .msg-row,.desk-main .msg-err{max-width:68%}
+  .desk-main .bubble{border-radius:16px;padding:9px 14px;box-shadow:none}
+  .desk-main .bubble.tail::after{display:none}
+  .desk-main .composer{padding:12px 18px 16px}
+  .desk-main .hero-card{background:linear-gradient(135deg,#2f6ae6,#1d4fc7)}
+  .overlay{align-items:center}
+  .sheet{border-radius:24px;width:min(560px,92vw);margin:0 16px}
+  .sheet .grab{display:none}
+}
+@media (min-width:900px) and (max-width:1150px){
+  .desk-side{width:248px}
+  .desk-top .desk-chip .badge{display:none}
+}
+
+/* Desktop Tahap 2 */
+.quota-ring{--pct:0;width:104px;height:104px;border-radius:50%;flex:none;
+  display:grid;place-content:center;text-align:center;color:#fff;
+  background:conic-gradient(#16b364 calc(var(--pct)*1%),rgba(255,255,255,.25) 0);
+  box-shadow:inset 0 0 0 10px rgba(255,255,255,.14)}
+.quota-ring b{font-size:24px;line-height:1}
+.quota-ring span{font-size:11px;opacity:.85}
+.broadcast-grid{display:grid;gap:12px;margin-top:12px}
+.chat-layout{display:contents}.chat-col{display:contents}.chat-side{display:none}
+@media (min-width:900px){
+  .broadcast-grid{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+  .chat-layout{display:flex;height:100%;min-height:0}
+  .chat-col{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
+  .chat-side{display:flex;flex-direction:column;align-items:center;gap:10px;
+    width:264px;flex:none;padding:20px 16px;border-left:1px solid var(--border);
+    overflow-y:auto;text-align:center}
+  .chat-side .btn{width:100%}
+}

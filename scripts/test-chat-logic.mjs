@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   accountLabel, errorCode, errorText, quotaSyncMessage, greeting,
   clampPercent, quotaSummary, tickState, workingLabel, roundProgress,
@@ -10,7 +11,8 @@ import {
   TERMINAL_STATUSES, hasCjk, cleanSystemLabel, sanitizeNotice,
   safeBackgroundUrl, isUnknownProven, dropFirstFingerprint,
   queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
-  parseMuseOptions, renderMarkdown, escapeHtml,
+  parseMuseOptions, renderMarkdown, escapeHtml, berandaSummary,
+  parseGithubRepo, skillInstallMessage, skillRemoveMessage, activityClass,
 } from "../src/chat_logic.ts";
 
 // Nama mention/pengirim utuh, bukan fragmen "p".
@@ -379,5 +381,47 @@ assert.equal(quotaNeedsSync(
   [{ authState: "authenticated", quotaPercent: 80, quotaSyncedAtMs: now - 2 * 3600_000 }], now), true);
 assert.equal(quotaNeedsSync(
   [{ authState: "authenticated", quotaPercent: 80, quotaSyncedAtMs: now - 60_000 }], now), false);
+
+
+// Kerangka desktop Tahap 1: shell ada, fitur parkir nonaktif jujur,
+// sapaan generik, mobile tidak kena chrome desktop.
+const mainSrc = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+const cssSrc = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+assert.match(mainSrc, /desktopShellHtml\(html\)/);
+assert.match(mainSrc, /<h1>Halo<\/h1>/);
+assert.doesNotMatch(mainSrc, /Halo, Rehan|Halo, Reyhan/);
+for (const label of ["Akun Terhubung", "Proxy", "Catatan"])
+  assert.ok(mainSrc.includes(label + ' <span class="badge">Segera</span>'), label);
+assert.match(mainSrc, /rail\("broadcast"/);
+assert.match(mainSrc, /rail\("skill"/);
+assert.match(mainSrc, /Proxy belum aktif/);
+assert.doesNotMatch(mainSrc, /cek IP.*selesai|skor IP/i);
+
+// Tahap 2: rumus Beranda hanya akun login, skill persis, aktivitas.
+assert.deepEqual(berandaSummary([
+  { authState: "authenticated", quotaPercent: 80 },
+  { authState: "authenticated", quotaPercent: 40 },
+  { authState: "logged_out", quotaPercent: 100 },
+  { authState: "unknown", quotaPercent: null },
+]), { avg: 60, counted: 2, loggedIn: 2, needLogin: 2 });
+assert.equal(berandaSummary([{ authState: "logged_out", quotaPercent: 50 }]).avg, null);
+assert.deepEqual(parseGithubRepo("https://github.com/DietrichGebert/ponytail"),
+  { owner: "DietrichGebert", repo: "ponytail",
+    url: "https://github.com/DietrichGebert/ponytail" });
+assert.equal(parseGithubRepo("https://evil.example/a/b"), null);
+assert.equal(parseGithubRepo("github.com/a/b"), null);
+assert.equal(skillInstallMessage("https://github.com/a/b"),
+  "https://github.com/a/b pasang skill ini");
+assert.equal(skillRemoveMessage("ponytail", "ponytail"),
+  "ponytail ponytail skill ini mohon di hapus");
+assert.equal(activityClass("waiting_approval"), "persetujuan");
+assert.equal(activityClass("done"), "selesai");
+assert.equal(activityClass("streaming"), "aktif");
+assert.match(mainSrc, /Total token: belum diketahui/);
+assert.match(mainSrc, /Diminta hapus/);
+assert.match(mainSrc, /computerUse: false/);
+assert.match(cssSrc, /@media \(min-width:900px\)/);
+assert.match(cssSrc, /\.desk-top,\.desk-rail,\.desk-side\{display:none\}/);
+assert.match(cssSrc, /#2563eb/);
 
 console.log("test-chat-logic: semua lolos");
