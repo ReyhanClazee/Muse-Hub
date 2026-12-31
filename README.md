@@ -22,6 +22,10 @@ terenkripsi di perangkat.
 > grup tiga mode, lampiran, notifikasi, backup–pulihkan) masih menunggu
 > bukti uji di perangkat sungguhan sebelum dinyatakan beres.
 
+## Unduh Windows - Muse Hub 0.9.36 (Pre-release)
+
+Installer Windows x64 tersedia di [Release v0.9.36](https://github.com/ReyhanClazee/Muse-Hub/releases/tag/v0.9.36). Installer belum code-signed, jadi peringatan SmartScreen bisa muncul. Runtime Windows dan login akun cadangan belum terbukti; pakai akun cadangan dulu, jangan akun utama.
+
 ## Fitur
 
 - **Banyak akun Muse, bebas ditambah** — nama, peran, avatar, dan warna
