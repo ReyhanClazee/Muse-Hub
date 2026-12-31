@@ -2230,6 +2230,12 @@ async fn window_control(
       "minimize" => {
         win.minimize().map_err(|e| format!("最小化失败: {e}"))?;
       }
+      "maximize" => {
+        win.maximize().map_err(|e| format!("最大化失败: {e}"))?;
+      }
+      "unmaximize" => {
+        win.unmaximize().map_err(|e| format!("还原窗口失败: {e}"))?;
+      }
       "toggle_maximize" => {
         let max = win.is_maximized().unwrap_or(false);
         if max {
@@ -2262,7 +2268,7 @@ fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
   }
   #[cfg(windows)]
   {
-    return std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    return std::env::var_os("APPDATA")
   }
   #[cfg(all(not(target_os = "macos"), not(windows)))]
   {
@@ -2445,8 +2451,14 @@ pub fn run() {
         let main_window_builder = main_window_builder
           .title_bar_style(tauri::TitleBarStyle::Overlay)
           .hidden_title(true);
+        // Custom titlebar frontend: tanpa dekorasi OS di Windows+Linux
+        // (macOS tetap overlay traffic-lights di atas). Resize tepi
+        // lewat start-resize-dragging frontend; shadow Windows memberi
+        // border/resize hit-test pada jendela undecorated.
+        #[cfg(any(windows, target_os = "linux"))]
+        let main_window_builder = main_window_builder.decorations(false).resizable(true);
         #[cfg(windows)]
-        let main_window_builder = main_window_builder.decorations(false);
+        let main_window_builder = main_window_builder.shadow(true);
         let main_window = main_window_builder.build()?;
         if let Some(monitor) = main_window
           .current_monitor()

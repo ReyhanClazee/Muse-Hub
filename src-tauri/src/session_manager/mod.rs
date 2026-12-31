@@ -1084,7 +1084,6 @@ pub(crate) async fn auto_resolve_protocol_approvals(
 }
 
 impl SessionManager {
-  #[cfg(desktop)] pub fn register_desktop_stop_shortcut(_app: &tauri::AppHandle) {}
   pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -3497,7 +3496,7 @@ impl SessionManager {
     if let Some(wv) = app.get_webview(&entry.webview_label) {
       #[cfg(windows)]
       platform::resume_windows_webview(&wv);
-      let sync_js = format!("window.__musehubAutoApprove = {};",
+      let sync_js = format!(
         if auto_approve { "true" } else { "false" }
       );
       let _ = wv.eval(&sync_js);

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
 import { ico, type IconName } from "./icons";
 import {
@@ -14,7 +15,7 @@ import {
   safeBackgroundUrl, isUnknownProven, dropFirstFingerprint,
   queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
   parseMuseOptions, renderMarkdown, berandaSummary, parseGithubRepo,
-  skillInstallMessage, skillRemoveMessage, activityClass,
+  activityClass,
   computerKindLabel, computerDetailError, computerStatusLabel,
   bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
   expiryLabel, extensionConnLabel, pairingCodeError,
@@ -24,8 +25,10 @@ import {
   filterAccounts, filterNotes, noteError, NOTE_MAX_BODY, NOTE_MAX_TITLE,
   filterPalette, paletteNextIndex, backupAutoLabel,
 } from "./chat_logic";
+import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
+  skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.34";
+const APP_VERSION = "0.9.35";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -125,6 +128,10 @@ let catatanError = ""; let catatanLoading = false;
 let catatanCari = "";
 let catatanForm: { id: string | null; pin: boolean } | null = null;
 let paletOpen = false; let paletQuery = ""; let paletIndex = 0;
+// 0.9.35: panel akun buka-tutup (diingat), status maximize jendela,
+// indikator tombol Muat ulang.
+let sideTutup = localStorage.getItem("mh-panel-akun-tutup") === "1";
+let winMax = false; let reloading = false;
 let paletReturn: { act: string; arg: string; keep: string } | null = null;
 let pinEntry = ""; let lockMsg = ""; let lockShake = false; let lockCountdown = 0; let countdownTimer = 0;
 const drafts = new Map<string, string>();            // teks input per kunci layar
@@ -156,6 +163,8 @@ let broadcastSelected = new Set<string>();
 let broadcastRun: { at: number; uuids: string[]; prompt: string;
   base: Record<string, string> } | null = null;
 let skillAccount = ""; let skillCari = "";
+let skillTab: "katalog" | "terpasang" = "katalog";
+let skillKategori = "Semua";
 interface SkillRecord { uuid: string; repo: string; repoUrl: string;
   skill: string; status: string; at: number }
 const skillRecords = (): SkillRecord[] =>
@@ -644,8 +653,7 @@ const page = (inner: string, tab?: Tab): string =>
 /* ---------- kerangka desktop (acuan desain final, >=900px) ----------
    Shell yang sama membungkus semua layar; di lebar mobile chrome
    desktop disembunyikan CSS sehingga Android tidak berubah.
-   Fitur belum jadi diparkir nonaktif berlabel Segera, tidak pura-pura
-   berfungsi. Proxy ikut diparkir di belakang. */
+   Tombol tanpa fungsi nyata tidak ditampilkan. */
 function desktopActiveKey(): string {
   switch (screen.name) {
     case "akun": case "tambahAkun": case "editProfil":
@@ -694,11 +702,11 @@ function desktopSidebarHtml(): string {
         <span class="desk-m">${total ? `${pct}% · ${n} pesan` : "belum ada pesan"}</span></div>
         <div class="desk-bar"><i style="width:${pct}%"></i></div></div>`;
     };
-    return `<aside class="desk-side" aria-label="Statistik pemakaian">
+    return `<aside class="desk-side ${sideTutup ? "tutup" : ""}" aria-label="Statistik pemakaian">
       <h3>Statistik pemakaian</h3>
       <p class="desk-m">Muse hanya memberi persentase kuota, bukan jumlah token.</p>
-      <div class="desk-k"><h2>—</h2><p class="desk-m">token hari ini · belum diketahui</p></div>
-      <div class="desk-k"><h2>—</h2><p class="desk-m">token minggu ini · belum diketahui</p></div>
+      <div class="desk-k desk-r"><span class="grow"><b>—</b> <span class="desk-m">token hari ini</span></span>
+        <span><b>—</b> <span class="desk-m">minggu ini</span></span></div>
       <div class="desk-k desk-col"><h3>Kuota per akun</h3>
         ${list.length ? list.map(quotaBarRow).join("")
           : `<p class="desk-m">Belum ada akun.</p>`}</div>
@@ -714,11 +722,10 @@ function desktopSidebarHtml(): string {
     const curGrupId = screen.name === "chatGrup" ? screen.id : "";
     const q = grupCari.trim().toLowerCase();
     const gs = groups().filter((g) => !q || g.name.toLowerCase().includes(q));
-    return `<aside class="desk-side" aria-label="Daftar grup">
+    return `<aside class="desk-side ${sideTutup ? "tutup" : ""}" aria-label="Daftar grup">
       <div class="desk-r desk-nowrap">
         <input class="desk-search" type="search" placeholder="Cari grup" data-keep="grup-cari"
           value="${esc(grupCari)}" aria-label="Cari grup" />
-        <button class="desk-btn" data-act="noop" title="Filter grup — segera">Filter</button>
         <button class="desk-btn desk-plus" data-act="nav" data-arg="buatGrup" aria-label="Tambah">+</button>
       </div>
       <div class="desk-accts">${gs.length ? gs.map((g) => {
@@ -748,7 +755,7 @@ function desktopSidebarHtml(): string {
       (a.accountEmail ?? "").toLowerCase().includes(q)));
   const nextFilter = akunFilter === "semua" ? "terhubung"
     : akunFilter === "terhubung" ? "belum" : "semua";
-  return `<aside class="desk-side" aria-label="Akun dan kuota">
+  return `<aside class="desk-side ${sideTutup ? "tutup" : ""}" aria-label="Akun dan kuota">
     <div class="desk-r desk-nowrap">
       <input class="desk-search" type="search" placeholder="Cari akun" data-keep="akun-cari"
         value="${esc(akunCari)}" aria-label="Cari akun" />
@@ -816,26 +823,31 @@ function desktopShellHtml(inner: string): string {
   const rail = (target: string, icon: string, label: string): string =>
     `<button data-act="nav" data-arg="${target}" class="${active === label.toLowerCase() ? "on" : ""}"
       aria-label="${label}" title="${label}"
-      aria-current="${active === label.toLowerCase() ? "page" : "false"}">${refIco(icon)}</button>`;
+      aria-current="${active === label.toLowerCase() ? "page" : "false"}">${refIco(icon, 19)}<span class="rail-lbl">${label}</span></button>`;
   const themeBtn = (mode: ThemeMode, icon: string, label: string): string =>
     `<button data-act="pilih-tema" data-arg="${mode}" class="desk-btn desk-theme ${tema === mode ? "on" : ""}"
       aria-label="${label}" title="${label}" aria-pressed="${tema === mode}">${refIco(icon, 18)}</button>`;
   const head = deskHeadHtml();
+  const winIco = (d: string): string =>
+    `<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><path d="${d}"/></svg>`;
   return `<div class="desk-shell">
-    <header class="desk-top">
-      <h2 class="desk-brand">Muse Hub</h2>
+    <header class="desk-top" data-tauri-drag-region>
+      <h2 class="desk-brand" data-tauri-drag-region>Muse Hub</h2>
       <button class="desk-btn ${screen.name === "akunTerhubung" ? "on" : ""}"
         data-act="nav" data-arg="akunTerhubung"
         aria-current="${screen.name === "akunTerhubung" ? "page" : "false"}">Akun Terhubung</button>
-      <button class="desk-btn" disabled aria-disabled="true" title="Proxy — segera">Proxy</button>
       <button class="desk-btn ${screen.name === "catatan" ? "on" : ""}"
         data-act="nav" data-arg="catatan"
         aria-current="${screen.name === "catatan" ? "page" : "false"}">Catatan</button>
-      <span class="grow"></span>
+      <span class="grow" data-tauri-drag-region></span>
       <button class="desk-btn" data-act="buka-palet" aria-haspopup="dialog"
         aria-expanded="${paletOpen}" title="Palet perintah (Ctrl K)">Perintah&nbsp; Ctrl K</button>
       ${themeBtn("terang", "sun", "Tema terang")}${themeBtn("gelap", "moon", "Tema gelap")}${themeBtn("sistem", "monitor", "Ikuti sistem")}
-      <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="tambahAkun">Masuk</button>
+      <span class="win-ctl" role="group" aria-label="Kontrol jendela">
+        <button class="win-btn" data-act="win-min" aria-label="Minimize" title="Minimize">${winIco("M1 6h10")}</button>
+        <button class="win-btn" data-act="win-max" aria-label="${winMax ? "Restore" : "Maximize"}" title="${winMax ? "Restore" : "Maximize"}">${winIco(winMax ? "M3.5 3.5h7v7h-7zM1.5 8.5v-7h7" : "M1.5 1.5h9v9h-9z")}</button>
+        <button class="win-btn win-close" data-act="win-close" aria-label="Tutup" title="Tutup">${winIco("M1.5 1.5l9 9M10.5 1.5l-9 9")}</button>
+      </span>
     </header>
     <div class="desk-body">
       <nav class="desk-rail" aria-label="Menu utama">
@@ -852,12 +864,14 @@ function desktopShellHtml(inner: string): string {
       ${desktopSidebarHtml()}
       <div class="desk-main">
         <div class="desk-head">
+          <button class="desk-btn side-toggle" data-act="toggle-side"
+            aria-expanded="${!sideTutup}" aria-label="${sideTutup ? "Buka panel daftar akun" : "Tutup panel daftar akun"}"
+            title="${sideTutup ? "Buka panel daftar akun" : "Tutup panel daftar akun"}">${sideTutup ? "»" : "«"}</button>
           <h3>${esc(head.title)}</h3>
           ${head.sub ? `<span class="desk-m">${esc(head.sub)}</span>` : ""}
           <span class="grow"></span>
-          <button class="desk-btn" data-act="muat-ulang">Muat ulang</button>
-          <button class="desk-btn desk-dots" disabled aria-disabled="true"
-            aria-label="Menu lain" title="Menu lain — segera">···</button>
+          <button class="desk-btn ${reloading ? "spin-ico" : ""}" data-act="muat-ulang"
+            ${reloading ? "disabled" : ""} aria-label="Muat ulang">${ico("refresh")} Muat ulang</button>
         </div>
         <div class="desk-scroll">${inner}</div>
       </div>
@@ -909,11 +923,11 @@ function berandaHtml(): string {
     n: dayCounts[i],
   }));
   const maxDay = Math.max(1, ...days.map((d) => d.n));
-  const info = (icon: string, label: string, value: string, sub: string): string =>
-    `<div class="desk-k desk-r desk-nowrap info-card">
+  const info = (icon: string, label: string, value: string, sub: string, act = "", arg = ""): string =>
+    `<${act ? `button data-act="${act}" data-arg="${esc(arg)}"` : "div"} class="desk-k desk-r desk-nowrap info-card">
       <span class="desk-av desk-av-sm" aria-hidden="true">${refIco(icon, 18)}</span>
       <div class="grow"><p class="desk-m">${label}</p>
-      <b class="info-val">${esc(value)}</b><p class="desk-m">${esc(sub)}</p></div></div>`;
+      <b class="info-val">${esc(value)}</b><p class="desk-m">${esc(sub)}</p></div></${act ? "button" : "div"}>`;
   const aktif = list.slice(0, 6).map((a) => {
     const st = statusOf(a);
     return `<button class="list-item" data-act="detail-akun" data-arg="${esc(a.uuid)}">
@@ -928,7 +942,7 @@ function berandaHtml(): string {
   return page(`
     <div class="desk-r beranda-head">
       <h1>Halo</h1>
-      <button class="icon-btn mob-only" data-act="sync-kuota" aria-label="Sinkronkan kuota" ${syncing ? "disabled" : ""}>${ico("refresh")}</button>
+      <button class="icon-btn mob-only ${syncing ? "spin-ico" : ""}" data-act="sync-kuota" aria-label="Sinkronkan kuota" ${syncing ? "disabled" : ""}>${ico("refresh")}</button>
       <button class="desk-btn desk-btn-blue desk-only" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>
       <button class="desk-btn desk-only" data-act="nav" data-arg="buatGrup">Buat grup</button>
     </div>
@@ -962,16 +976,17 @@ function berandaHtml(): string {
               `${Math.round(days.reduce((n, d) => n + d.n, 0) / 7)} pesan`, "7 hari terakhir")}
             ${info("chat", "Akun perlu login",
               needLogin ? needLogin.alias : "Tidak ada",
-              needLogin ? "Kuotanya belum diketahui" : `${bs.loggedIn} akun terhubung`)}
+              needLogin ? "Ketuk untuk login lagi" : `${bs.loggedIn} akun terhubung`,
+              needLogin ? "detail-akun" : "", needLogin?.uuid ?? "")}
             ${info("cek", "Menunggu persetujuan", `${approvals} tugas`,
               approvals ? "Periksa di Aktivitas" : "Tidak ada yang menunggu")}
           </div>
         </div>
       </div>
-      <h3 style="margin-top:18px">Pesan terkirim 7 hari terakhir</h3>
+      <h3 style="margin-top:10px">Pesan terkirim 7 hari terakhir</h3>
       <div class="week-chart" role="img" aria-label="Pesan terkirim per hari: ${days.map((d) => `${d.label} ${d.n}`).join(", ")}">
         ${days.map((d) => `<div class="week-col">
-          <div class="week-bar" style="height:${Math.max(6, Math.round((d.n / maxDay) * 184))}px"></div>
+          <div class="week-bar" style="height:${Math.max(6, Math.round((d.n / maxDay) * 78))}px"></div>
           <span class="desk-m">${esc(d.label)}<br />${d.n} pesan</span></div>`).join("")}
       </div>
     </section>
@@ -1022,11 +1037,7 @@ function akunHtml(): string {
   return page(`
     <div class="desk-chat-layout desk-only">
       <div class="desk-chat-col">
-        <button class="desk-btn on">Chat utama</button>
-        <div class="desk-r"><b class="grow">Obrolan samping</b>
-          <button class="desk-btn desk-plus" disabled aria-disabled="true"
-            aria-label="Obrolan baru" title="Obrolan samping — segera">+</button></div>
-        <p class="desk-m">Belum ada obrolan samping.</p>
+        <div class="desk-btn on" aria-current="page">Chat utama</div>
       </div>
       <div class="desk-chat-center">
         <div class="desk-chat-empty">
@@ -1036,31 +1047,16 @@ function akunHtml(): string {
             : "Tambahkan akun Muse pertamamu untuk mulai mengobrol."}</p>
           ${accounts().length ? "" : `<button class="desk-btn desk-btn-blue" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>`}
         </div>
-        <div class="desk-composer-off" aria-hidden="true">
-          <button class="desk-btn" disabled>${refIco("lampirkan", 18)} Lampirkan</button>
-          <input placeholder="Tulis pesan..." disabled aria-label="Tulis pesan" />
-          <button class="desk-btn desk-theme" disabled aria-label="Rekam suara">${refIco("mik", 18)}</button>
-          <button class="desk-btn desk-btn-blue" disabled>Kirim</button>
-        </div>
       </div>
       <div class="desk-profile">
         <span class="desk-av desk-av-lg" aria-hidden="true">${animalSvg("Kucing", 82)}</span>
         <h2>Belum ada akun</h2>
         <span class="desk-m">Tambahkan akun untuk melihat profilnya di sini.</span>
         <div class="desk-r desk-icon-row">
-          <button class="desk-btn on" aria-label="Aktivitas" title="Aktivitas">${refIco("aktivitas", 18)}</button>
           <button class="desk-btn" data-act="nav" data-arg="keamanan" aria-label="Keamanan" title="Keamanan">${refIco("keamanan", 18)}</button>
-          <button class="desk-btn" disabled aria-label="Identitas" title="Identitas — segera">${refIco("pengaturan", 18)}</button>
-          <button class="desk-btn" disabled aria-label="Pesan" title="Pesan — segera">${refIco("chat", 18)}</button>
         </div>
         <h3 class="desk-self-start">Hari ini</h3>
         <p class="desk-m desk-self-start">Belum ada aktivitas hari ini.</p>
-        <span class="grow"></span>
-        <div class="desk-r">
-          <button class="desk-btn" disabled>Edit</button>
-          <button class="desk-btn" disabled>Logout</button>
-          <button class="desk-btn" disabled>Hapus</button>
-        </div>
       </div>
     </div>
     <div class="mob-only">
@@ -1267,15 +1263,7 @@ function profilFormHtml(mode: "tambah" | "edit", a?: Account): string {
           aria-pressed="${formColor === c}"></button>`).join("")}</div></div>
     </div>
     <div class="form-col desk-col">
-    ${mode === "tambah" ? `<div class="field"><label>Proxy (opsional, kosongkan untuk jaringan biasa)</label>
-      <div class="desk-r desk-nowrap">
-        <input class="desk-search grow" type="text" placeholder="http:// atau socks5://ip:port"
-          aria-label="Proxy" disabled />
-        <button class="desk-btn" disabled aria-disabled="true"
-          title="Proxy belum aktif — tahap belakang">Tes dan cek IP</button></div>
-      <p class="hint">Proxy belum aktif — tahap belakang. Tombol Tes dan cek IP belum
-      tersedia, tidak ada cek koneksi palsu.</p></div>
-    <div class="desk-k desk-col proxy-card">
+    ${mode === "tambah" ? `<div class="desk-k desk-col proxy-card">
       <b class="row" style="gap:8px">${ico("lock")} Sesi terpisah</b>
       <p class="sub small">Setiap akun punya sesi login sendiri yang
       tersimpan terenkripsi di perangkat ini. Akun lain tidak bisa melihat sesinya.
@@ -1329,9 +1317,9 @@ function detailAkunHtml(uuid: string): string {
     </section>
     <div class="stack" style="margin-top:16px">
       <button class="btn block" data-act="chat-akun" data-arg="${esc(uuid)}">${ico("message")} Buka chat pribadi</button>
-      <button class="btn soft block" data-act="login-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>
+      <button class="btn ${a.authState === "authenticated" ? "soft" : ""} block" data-act="login-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>
         ${busyText(`akun:${uuid}`) ? esc(busyText(`akun:${uuid}`))
-          : a.authState === "authenticated" ? "Buka Muse" : "Login ulang"}</button>
+          : a.authState === "authenticated" ? "Buka Muse" : "Login lagi"}</button>
       <button class="btn ghost block" data-act="edit-akun" data-arg="${esc(uuid)}">${ico("pencil")} Edit profil</button>
       <button class="btn ghost block" data-act="logout-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>Keluar</button>
       <button class="btn danger block" data-act="hapus-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>Hapus akun</button>
@@ -1470,7 +1458,7 @@ function msgHtml(m: Msg, opts: MsgOpts, msgs: Msg[], idx: number): string {
     // bukan Coba lagi yang akan gagal dengan cara yang sama.
     const buttons = m.status === "needs_auth" && loginUuid
       ? `<button class="btn sm" data-act="login-akun" data-arg="${esc(loginUuid)}"
-           ${isBusy(`akun:${loginUuid}`) ? "disabled" : ""}>Login ulang</button>${retryBtn}`
+           ${isBusy(`akun:${loginUuid}`) ? "disabled" : ""}>Login lagi</button>${retryBtn}`
       : retryBtn;
     html += `<div class="msg-err"><div class="banner err" style="margin:0" role="alert">
       <span class="grow">${m.status === "needs_auth"
@@ -1698,19 +1686,19 @@ function chatPribadiHtml(uuid: string): string {
   const todayMsgs = msgs.filter((m) => (m.createdAtMs ?? 0) >= today0.getTime() && m.role !== "user").slice(-4);
   return `<main class="chat-page"><div class="chat-layout">
     <div class="desk-chat-col desk-only">
-      <button class="desk-btn on">Chat utama</button>
-      <div class="desk-r"><b class="grow">Obrolan samping</b>
-        <button class="desk-btn desk-plus" disabled aria-disabled="true"
-          aria-label="Obrolan baru" title="Obrolan samping — segera">+</button></div>
-      <p class="desk-m">Belum ada obrolan samping.</p>
+      <div class="desk-btn on" aria-current="page">Chat utama</div>
     </div>
     <div class="chat-col">
     <div class="chat-head">${backBtn(`detail:${uuid}`)}${avatarHtml(a, "sm")}
       <div class="grow"><b class="ellipsis" style="display:block">${esc(a.alias)}</b>
       <span class="muted small">${esc([a.role, st.label].filter(Boolean).join(" \u00b7 "))}</span></div>
-      <button class="chip sm" disabled aria-disabled="true" title="Obrolan samping — segera">Obrolan samping · Segera</button></div>
+</div>
     ${online ? "" : `<div style="padding:0 16px">${offlineBanner()}</div>`}
     ${noticeHtml() ? `<div style="padding:10px 12px 0">${noticeHtml()}</div>` : ""}
+    ${a.authState !== "authenticated" ? `<div style="padding:10px 12px 0">
+      <div class="banner warn" style="margin:0" role="alert"><span class="grow">Akun ini belum login. Login lagi untuk melanjutkan chat.</span>
+      <button class="btn sm" data-act="login-akun" data-arg="${esc(uuid)}"
+        ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>${busyText(`akun:${uuid}`) ? esc(busyText(`akun:${uuid}`)) : "Login lagi"}</button></div></div>` : ""}
     ${roundBarHtml(msgs, "stop-direct", stopMsg?.id ?? "", chatKey)}
     <div class="chat-scroll" id="chat-scroll">
       ${msgs.length ? msgsHtml(msgs, { group: false, retryAct: "retry-direct",
@@ -1723,10 +1711,8 @@ function chatPribadiHtml(uuid: string): string {
       <h2>${esc(a.alias)}</h2>
       <span class="desk-m"><span class="dot ${st.cls} desk-dot" aria-hidden="true"></span> ${esc([st.label, a.role].filter(Boolean).join(" · "))}</span>
       <div class="desk-r desk-icon-row">
-        <button class="desk-btn on" aria-label="Aktivitas" title="Aktivitas">${refIco("aktivitas", 18)}</button>
         <button class="desk-btn" data-act="nav" data-arg="keamanan" aria-label="Keamanan" title="Keamanan">${refIco("keamanan", 18)}</button>
         <button class="desk-btn" data-act="detail-akun" data-arg="${esc(uuid)}" aria-label="Identitas" title="Identitas">${refIco("pengaturan", 18)}</button>
-        <button class="desk-btn" aria-label="Pesan" title="Pesan">${refIco("chat", 18)}</button>
       </div>
       <h3 class="desk-self-start">Hari ini</h3>
       ${todayMsgs.length ? todayMsgs.map((m) => `<div class="desk-r desk-nowrap recent-row desk-self-stretch">
@@ -1843,7 +1829,6 @@ function grupHtml(): string {
         <h3>Anggota</h3>
         <p class="desk-m">${list.length ? "Pilih grup di daftar samping." : "Belum ada grup."}</p>
         <button class="desk-btn" data-act="nav" data-arg="buatGrup">+ Tambah anggota</button>
-        <button class="desk-btn" disabled>@Semua</button>
       </div>
       <div class="desk-chat-center">
         <div class="desk-chat-empty">
@@ -1851,17 +1836,10 @@ function grupHtml(): string {
           <p class="desk-m">Obrolan beberapa akun Muse sekaligus.</p>
           <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="buatGrup">+ Buat grup</button>
         </div>
-        <div class="desk-composer-off" aria-hidden="true">
-          <button class="desk-btn" disabled>${refIco("lampirkan", 18)} Lampirkan</button>
-          <input placeholder="Tulis pesan, pakai @" disabled aria-label="Tulis pesan, pakai @" />
-          <button class="desk-btn desk-theme" disabled aria-label="Rekam suara">${refIco("mik", 18)}</button>
-          <button class="desk-btn desk-btn-blue" disabled>Kirim</button>
-        </div>
       </div>
       <div class="desk-profile desk-mode-panel">
         <h3 class="desk-self-start">Mode grup</h3>
-        ${GRUP_MODES.map((m) => `<button class="desk-btn" disabled>${m.short}</button>`).join("")}
-        <button class="desk-btn desk-btn-blue" disabled>Stop</button>
+        ${GRUP_MODES.map((m) => `<p class="desk-m desk-self-start"><b>${m.label}</b> — ${m.desc}</p>`).join("")}
         <h3 class="desk-self-start">Hari ini</h3>
         <p class="desk-m desk-self-start">Belum ada ronde hari ini.</p>
       </div>
@@ -1893,8 +1871,6 @@ function buatGrupHtml(): string {
     <div class="dialog-card dialog-sm" role="dialog" aria-label="Buat grup">
     <div class="topbar mob-only">${backBtn("grup")}<span class="title">Buat grup</span></div>
     <h2 class="desk-only dialog-title">Buat grup</h2>
-    <div class="field"><label for="g-nama-kosong">Nama grup</label>
-      <input id="g-nama-kosong" type="text" placeholder="Contoh: Tim Konten" disabled /></div>
     <div class="field"><label>Anggota</label>
       <div class="member-tiles">
         <button class="member-tile" data-act="nav" data-arg="tambahAkun">
@@ -1902,9 +1878,6 @@ function buatGrupHtml(): string {
           <span class="desk-m">Tambah akun dulu</span></button>
       </div>
       <p class="hint">Grup butuh anggota. Tambahkan akun Muse dulu.</p></div>
-    <div class="field"><label>Mode</label>
-      <div class="desk-r">${GRUP_MODES.map((m) =>
-        `<button class="desk-btn" disabled>${m.short}</button>`).join("")}</div></div>
     <div class="dialog-actions">
       <button class="btn ghost" data-act="nav" data-arg="grup">Batal</button>
       <button class="btn" data-act="nav" data-arg="tambahAkun">Tambah akun</button>
@@ -2091,66 +2064,80 @@ function skillHtml(): string {
   const list = accounts().filter((a) => a.authState === "authenticated");
   const target = list.find((a) => a.uuid === skillAccount) ?? list[0];
   const q = skillCari.trim().toLowerCase();
-  // Indeks asli dipertahankan: aksi pasang/hapus pada hasil filter
-  // pencarian tidak boleh mengenai record lain.
+  const stars = (n: number): string => "★ " + n.toLocaleString("id-ID");
+  const katalog = SKILL_CATALOG.filter((k) =>
+    (skillKategori === "Semua" || k.kategori === skillKategori) &&
+    (!q || `${k.name} ${k.repo} ${k.kegunaan} ${k.kategori}`.toLowerCase().includes(q)));
+  // Indeks asli dipertahankan: hapus pada hasil filter tidak mengenai record lain.
   const records = skillRecords().map((r, i) => ({ r, i })).filter(({ r }) =>
     !q || r.repo.toLowerCase().includes(q) || r.skill.toLowerCase().includes(q));
-  return page(`
-    <h1 class="mob-only">Skill</h1>
-    <p class="sub mob-only">Pasang skill per repo GitHub lewat chat akun tujuan.
-    Skill dari GitHub dibuat orang lain — baca isi repo sebelum memasang.</p>
-    <div class="desk-col">
-      <input class="desk-search" type="search" placeholder="Cari repo atau skill"
-        data-keep="skill-cari" value="${esc(skillCari)}" aria-label="Cari repo atau skill" />
-      <div class="desk-r"><span>Pasang ke</span>
-        ${list.length ? list.map((a) =>
-          `<button class="desk-btn ${target?.uuid === a.uuid ? "on" : ""}" data-act="skill-akun"
-            data-arg="${esc(a.uuid)}" aria-pressed="${target?.uuid === a.uuid}">${esc(a.alias)}</button>`).join("")
-          : `<span class="desk-m">belum ada akun terhubung</span>
-             <button class="desk-btn" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>`}
-      </div>
-      <div class="skill-grid">
-        <section class="desk-k desk-col skill-form">
-          <h3>Pasang skill dari GitHub</h3>
-          <p class="desk-m">Skill dari GitHub dibuat orang lain — baca isi repo sebelum memasang.</p>
-          <input class="desk-search" type="text" data-keep="skill-repo" autocomplete="off"
-            placeholder="https://github.com/pemilik/repo" aria-label="Link repo GitHub"
-            value="${esc(drafts.get("skill-repo") ?? "")}" />
-          <input class="desk-search" type="text" data-keep="skill-nama" autocomplete="off"
-            placeholder="Nama skill, mis. ponytail" aria-label="Nama skill"
-            value="${esc(drafts.get("skill-nama") ?? "")}" />
-          <button class="desk-btn desk-btn-blue" data-act="pasang-skill"
-            ${isBusy("skill") || !list.length ? "disabled" : ""}>
-            ${isBusy("skill") ? esc(busyText("skill")) : "Pasang skill ini"}</button>
-          <p class="desk-m">Tombol ini membuka chat akun tujuan dan mengirim link repo +
-            “pasang skill ini”. Status di bawah adalah catatan lokal permintaan,
-            bukan bukti skill terpasang di server.</p>
-        </section>
-        ${records.slice(0, 5).map(({ r, i }) => `<section class="desk-k desk-col">
-          <h3 class="ellipsis">${esc(r.skill)}</h3>
-          <p class="desk-m ellipsis">${esc(r.repo)}<br />${esc(r.status)}</p>
-          <span class="grow"></span>
-          <button class="desk-btn desk-btn-blue" data-act="pasang-skill" data-arg="${i}"
-            ${isBusy("skill") || !list.length ? "disabled" : ""}>Pasang skill ini</button>
-        </section>`).join("")}
-      </div>
-      <h3>Status terpasang</h3>
+  const akunBtns = list.length ? list.map((a) =>
+      `<button class="desk-btn skcat-btn ${target?.uuid === a.uuid ? "on" : ""}" data-act="skill-akun"
+        data-arg="${esc(a.uuid)}" aria-pressed="${target?.uuid === a.uuid}">${esc(a.alias)}</button>`).join("")
+    : `<span class="desk-m">belum ada akun terhubung</span>
+       <button class="desk-btn skcat-btn" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>`;
+  const katalogHtml = `
+      <div class="skcat-chips">${["Semua", ...SKILL_CATEGORIES].map((k) =>
+        `<button class="desk-btn skcat-btn ${skillKategori === k ? "on" : ""}" data-act="skill-kategori"
+          data-arg="${esc(k)}" aria-pressed="${skillKategori === k}">${esc(k)}</button>`).join("")}</div>
+      <p class="desk-m skcat-note">${katalog.length} dari ${SKILL_CATALOG.length} skill terkenal ·
+        bintang GitHub per ${esc(SKILL_CATALOG_DATE)} · skill buatan orang lain, baca repo sebelum install.
+        Install mengirim ke akun tujuan: “[link repo] tolong install ini dan pakai sebagai skill saya”.</p>
+      <div class="skcat-grid">${katalog.map((k) => `
+        <section class="desk-k skcat-card">
+          <div class="skcat-head"><b class="ellipsis">${esc(k.name)}</b>
+            <span class="skcat-stars">${stars(k.stars)}</span></div>
+          <div class="desk-m ellipsis">${esc(k.repo)} · ${esc(k.kategori)}</div>
+          <p class="skcat-guna">${esc(k.kegunaan)}</p>
+          <button class="desk-btn desk-btn-blue skcat-btn" data-act="pasang-skill" data-arg="${esc(k.url)}"
+            ${isBusy("skill") || !list.length ? "disabled" : ""}>Install</button>
+        </section>`).join("") || `<p class="desk-m">Tidak ada skill cocok dengan pencarian/filter.</p>`}</div>
+      <div class="skcat-manual">
+        <input class="desk-search" type="text" data-keep="skill-repo" autocomplete="off"
+          placeholder="Link repo GitHub lain: https://github.com/pemilik/repo" aria-label="Link repo GitHub"
+          value="${esc(drafts.get("skill-repo") ?? "")}" />
+        <input class="desk-search" type="text" data-keep="skill-nama" autocomplete="off"
+          placeholder="Nama skill" aria-label="Nama skill"
+          value="${esc(drafts.get("skill-nama") ?? "")}" />
+        <button class="desk-btn skcat-btn" data-act="pasang-skill" data-arg=""
+          ${isBusy("skill") || !list.length ? "disabled" : ""}>Install manual</button>
+      </div>`;
+  const terpasangHtml = `
+      <h3 class="skcat-h">Status terpasang</h3>
+      <p class="desk-m skcat-note">Catatan lokal permintaan per akun — “Permintaan terkirim” /
+        “Diminta hapus” bukan bukti skill terpasang/terhapus di server.</p>
       ${records.length === 0
         ? `<div class="desk-k desk-r desk-nowrap">
             <span class="desk-av" aria-hidden="true">${animalSvg("Kucing")}</span>
             <div class="grow"><b>Belum ada catatan skill</b>
             <div class="desk-m">${q ? "Tidak ada yang cocok dengan pencarian."
-              : "Skill yang kamu minta pasang akan tercatat di sini."}</div></div></div>`
-        : records.map(({ r, i }) => {
-            const a = accountBy(r.uuid);
-            return `<div class="desk-k desk-r desk-nowrap">
-              ${a ? deskAvatarHtml(a) : `<span class="desk-av" aria-hidden="true">${animalSvg("Kucing")}</span>`}
-              <div class="grow"><b class="ellipsis desk-block">${esc(a?.alias ?? "akun terhapus")}</b>
-              <div class="desk-m ellipsis">${esc(r.repo)} · ${esc(r.skill)} · ${esc(r.status)} · ${esc(fmtDate(r.at))}</div></div>
-              ${r.status !== "Diminta hapus"
-                ? `<button class="desk-btn desk-danger" data-act="hapus-skill" data-arg="${i}">Hapus</button>` : ""}
-            </div>`;
-          }).join("")}
+              : "Skill yang kamu minta install akan tercatat di sini."}</div></div></div>`
+        : [...new Set(records.map(({ r }) => r.uuid))].map((uuid) => {
+            const a = accountBy(uuid);
+            return `<h4 class="skcat-h">${esc(a?.alias ?? "akun terhapus")}</h4>` +
+              records.filter(({ r }) => r.uuid === uuid).map(({ r, i }) => `
+              <div class="desk-k desk-r desk-nowrap skcat-row">
+                ${a ? deskAvatarHtml(a) : `<span class="desk-av" aria-hidden="true">${animalSvg("Kucing")}</span>`}
+                <div class="grow"><b class="ellipsis desk-block">${esc(r.skill)}</b>
+                <div class="desk-m ellipsis">${esc(r.repo)} · ${esc(r.status)} · ${esc(fmtDate(r.at))}</div></div>
+                ${r.status !== "Diminta hapus"
+                  ? `<button class="desk-btn desk-danger skcat-btn" data-act="hapus-skill" data-arg="${i}">Hapus</button>` : ""}
+              </div>`).join("");
+          }).join("")}`;
+  return page(`
+    <h1 class="mob-only">Skill</h1>
+    <p class="sub mob-only">Install skill terkenal ke akun tujuan lewat chat-nya.</p>
+    <div class="desk-col skcat">
+      <input class="desk-search" type="search" placeholder="Cari nama, repo, atau kegunaan skill"
+        data-keep="skill-cari" value="${esc(skillCari)}" aria-label="Cari skill" />
+      <div class="desk-r skcat-bar"><span>Pasang ke</span>${akunBtns}
+        <span class="grow"></span>
+        <button class="desk-btn skcat-btn ${skillTab === "katalog" ? "on" : ""}" data-act="skill-tab"
+          data-arg="katalog" aria-pressed="${skillTab === "katalog"}">Katalog</button>
+        <button class="desk-btn skcat-btn ${skillTab === "terpasang" ? "on" : ""}" data-act="skill-tab"
+          data-arg="terpasang" aria-pressed="${skillTab === "terpasang"}">Terpasang</button>
+      </div>
+      ${skillTab === "katalog" ? katalogHtml : terpasangHtml}
     </div>`, "tugas");
 }
 
@@ -2180,7 +2167,6 @@ function pengaturanHtml(): string {
     <div class="settings-grid">
       ${menuRow("user", "Nama pengguna", userName() || "Belum diatur — sapaan generik", "buka-nama", "", val("Ubah"))}
       ${menuRow("moon", "Tema", "Terang, gelap, atau sistem", "buka-tema", "", val(temaLabel))}
-      ${menuRow("globe", "Bahasa", "Bahasa aplikasi", "noop", "", val("Indonesia"))}
       <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("bell")}</span>
         <span class="grow"><span class="name" style="display:block">Notifikasi</span>
         <span class="muted small">Pesan dan persetujuan</span></span>
@@ -2200,7 +2186,6 @@ function pengaturanHtml(): string {
         <span class="muted small">Tindakan jalan tanpa bertanya</span></span>
         ${switchHtml(autoApprove, "toggle-auto-approve", "Setujui otomatis")}</div>
       ${menuRow("shield", "Privasi", "Data ada di perangkat ini", "nav", "keamanan", val("Lihat"))}
-      ${menuRow("globe", "Proxy", "Jaringan per akun · belum aktif", "noop", "", val("Kelola"))}
       ${menuRow("info", "Tentang", `Muse Hub · versi ${APP_VERSION}`, "nav", "tentang", val("Info"))}
       <div class="mob-only">${menuRow("users", "Akun Terhubung", "Status dan kuota semua akun", "nav", "akunTerhubung")}</div>
       <div class="mob-only">${menuRow("file", "Catatan", "Lokal terenkripsi, tanpa sinkronisasi", "nav", "catatan")}</div>
@@ -2589,11 +2574,11 @@ function keamananHtml(): string {
     </div>
     <div class="sec-grid desk-only">
       ${card("Data lokal", "Akun dan chat di perangkat ini",
-        `<button class="desk-btn" data-act="noop" title="Data lokal tersimpan terenkripsi di perangkat ini">Lihat</button>`)}
+        `<span class="desk-val">Terenkripsi</span>`)}
       ${card("Remote", "Akses dari jauh",
         switchHtml(remoteStatus?.enabled ?? false, "toggle-remote", "Remote", busy || !remoteStatus))}
       ${card("Izin aplikasi", "Hanya yang dibutuhkan",
-        `<button class="desk-btn" data-act="noop" title="Izin diatur di pengaturan perangkat">Kelola</button>`)}
+        `<span class="desk-val">Di perangkat</span>`)}
       ${card("Ekstensi browser", "Buatan sendiri, izin minimal",
         switchHtml(extStatus?.enabled ?? false, "toggle-ekstensi", "Ekstensi browser", busy || !extStatus))}
       ${card("Backup otomatis", backupStatus?.waitingPassword
@@ -2609,16 +2594,18 @@ function keamananHtml(): string {
       ${card("Telemetri", "Tidak ada pelacakan pemakaian",
         `<span class="desk-val">Tidak ada</span>`)}
     </div>
-    <section class="desk-k desk-col ketentuan" aria-label="Ketentuan privasi dan keamanan">
-      <h3>Ketentuan privasi dan keamanan (draf)</h3>
+    <section class="desk-k desk-col ketentuan" aria-label="Panduan keamanan dan privasi">
+      <h3>Panduan keamanan &amp; privasi</h3>
+      <p class="desk-m">Singkatnya: datamu tinggal di perangkat ini, fitur sensitif mati secara bawaan, dan kamu yang memegang kendali. Ini cara memakainya dengan aman:</p>
       <div class="ketentuan-grid">
-        <p>1. Akun, chat, dan pengaturan disimpan di perangkat ini.</p>
-        <p>2. Remote mati secara bawaan. Nyalakan hanya di jaringan yang kamu percaya.</p>
-        <p>3. File backup dienkripsi. Simpan kata sandinya baik-baik.</p>
-        <p>4. Pesan chat dan cek IP tetap lewat internet ke layanan terkait.</p>
-        <p>5. Skill dari GitHub dibuat orang lain. Baca isi repo sebelum memasang.</p>
-        <p>6. Ekstensi browser mati secara bawaan, izinnya seminimal mungkin.</p>
-        <p>7. Computer use mati secara bawaan; setiap aksi wajib persetujuanmu dan tercatat di audit log.</p>
+        <p><b>1. Data di perangkatmu.</b> Akun, riwayat chat, catatan, dan pengaturan disimpan terenkripsi di perangkat ini — tidak disalin ke server penulis dan tidak ada telemetri/pelacakan pemakaian. Pesan yang kamu kirim diteruskan ke Muse lewat internet, jadi isi chat tetap tunduk pada ketentuan layanan Muse.</p>
+        <p><b>2. Login hanya lewat jendela resmi.</b> Muse Hub tidak pernah meminta kata sandi Muse di dalam aplikasi. Login selalu membuka jendela Muse resmi untuk akun itu; kalau ada yang meminta kata sandi di tempat lain, jangan isi. Sesi tiap akun terpisah — akun satu tidak bisa melihat sesi akun lain.</p>
+        <p><b>3. Kunci aplikasinya.</b> Aktifkan PIN (dan sidik jari/wajah bila tersedia) di Pengaturan supaya orang yang memegang perangkatmu tidak bisa membuka Muse Hub. PIN yang lupa tidak bisa dipulihkan oleh kami — simpan baik-baik.</p>
+        <p><b>4. Backup = kunci cadanganmu.</b> File backup terenkripsi dengan kata sandi yang kamu buat. Simpan file dan kata sandinya di tempat berbeda yang aman; tanpa kata sandi, backup tidak bisa dibuka siapa pun, termasuk kami. Uji restore sesekali supaya yakin cadangannya sehat.</p>
+        <p><b>5. Fitur sensitif: nyalakan seperlunya saja.</b> Remote, ekstensi browser, dan computer use mati secara bawaan. Nyalakan hanya saat dipakai, hanya di jaringan yang kamu percaya, lalu matikan lagi. Computer use selalu meminta persetujuanmu per aksi dan tercatat di audit log — baca dulu sebelum menyetujui.</p>
+        <p><b>6. Skill dari GitHub itu kode orang lain.</b> Baca isi repo sebelum memasang, utamakan repo yang jelas pemiliknya, dan jangan pasang skill yang meminta data di luar kebutuhanmu. Kalau ragu, jangan pasang.</p>
+        <p><b>7. Izin &amp; screenshot.</b> Kamera, mikrofon, dan notifikasi hanya dipakai saat kamu menggunakannya; atur ulang kapan saja di pengaturan perangkat. Tangkapan layar diizinkan di aplikasi ini, jadi isi chat bisa ikut tertangkap — periksa sebelum membagikan gambar layar.</p>
+        <p><b>8. Kalau sesi berakhir.</b> Akun yang logout atau sesinya habis cukup login lagi dari tombol <b>Login lagi</b> di detail akun/chat — riwayatnya tetap ada. Kalau perangkat hilang, ganti kata sandi akun Muse-mu dan cabut sesi dari layanan Muse.</p>
       </div>
     </section>
     <h2 class="desk-only">Panel fitur sensitif</h2>
@@ -2635,8 +2622,12 @@ function tentangHtml(): string {
         tempat, dengan sesi dan riwayat terenkripsi di perangkat ini.</p>
     </div>
     <div class="menu-group" style="margin-top:14px">
-      ${menuRow("file", "Lisensi", "Apache-2.0", "noop", "", "<span></span>")}
-      ${menuRow("heart", "Atribusi", "Berdasarkan proyek open source multi-agent-account-manager (Apache-2.0)", "noop", "", "<span></span>")}
+      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("file")}</span>
+        <span class="grow"><span class="name" style="display:block">Lisensi</span>
+        <span class="muted small">Apache-2.0</span></span></div>
+      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("heart")}</span>
+        <span class="grow"><span class="name" style="display:block">Atribusi</span>
+        <span class="muted small">Berdasarkan proyek open source multi-agent-account-manager (Apache-2.0)</span></span></div>
     </div>`);
 }
 
@@ -3486,11 +3477,28 @@ document.addEventListener("input", (e) => {
 
 async function handle(act: string, arg: string, el: HTMLElement): Promise<void> {
   switch (act) {
-    case "noop": return;
-    case "muat-ulang":
-      await refresh().catch(() => toast("Muat ulang gagal. Periksa koneksi lalu coba lagi."));
-      if (screen.name === "keamanan") void loadSecStatus(true);
+    case "toggle-side":
+      sideTutup = !sideTutup;
+      localStorage.setItem("mh-panel-akun-tutup", sideTutup ? "1" : "0");
       render(); return;
+    case "win-min": case "win-max": case "win-close": {
+      try {
+        const w = getCurrentWindow();
+        if (act === "win-min") await w.minimize();
+        else if (act === "win-close") await w.close();
+        else { await w.toggleMaximize(); winMax = await w.isMaximized(); render(); }
+      } catch { toast("Kontrol jendela belum tersedia di perangkat ini."); }
+      return;
+    }
+    case "muat-ulang": {
+      if (reloading) return;
+      reloading = true; render();
+      try {
+        await refresh();
+        if (screen.name === "keamanan") void loadSecStatus(true);
+      } catch { toast("Muat ulang gagal. Periksa koneksi lalu coba lagi."); }
+      reloading = false; render(); return;
+    }
     case "salin-token": {
       const token = arg === "remote" ? remoteStatus?.token : extStatus?.token;
       if (!token) { toast("Token belum tersedia dari backend."); return; }
@@ -3532,28 +3540,28 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       render(); return;
     }
     case "skill-akun": skillAccount = arg; render(); return;
+    case "skill-tab": skillTab = arg === "terpasang" ? "terpasang" : "katalog"; render(); return;
+    case "skill-kategori": skillKategori = arg; render(); return;
     case "pasang-skill": {
-      // Tombol kartu record membawa indeksnya: pasang record itu,
-      // bukan isi form. Tanpa arg = dari form.
-      const rec = arg === "" ? undefined : skillRecords()[Number(arg)];
-      const parsed = parseGithubRepo(rec?.repoUrl ??
-        drafts.get("skill-repo") ?? "");
-      const skill = (rec?.skill ?? drafts.get("skill-nama") ?? "").trim();
+      // Arg = URL katalog; tanpa arg = form manual.
+      const kat = SKILL_CATALOG.find((k) => k.url === arg);
+      const parsed = parseGithubRepo(kat?.url ?? drafts.get("skill-repo") ?? "");
+      const skill = (kat?.name ?? drafts.get("skill-nama") ?? "").trim()
+        || parsed?.repo || "";
       const target = accounts().find((a) => a.uuid === skillAccount &&
         a.authState === "authenticated")
         ?? accounts().find((a) => a.authState === "authenticated");
       if (!parsed) { toast("Link repo harus https://github.com/pemilik/repo"); return; }
-      if (!skill) { toast("Nama skill wajib diisi."); return; }
       if (!target) { toast("Belum ada akun terhubung untuk tujuan skill."); return; }
-      const msg = skillInstallMessage(parsed.url);
       go({ name: "chatPribadi", uuid: target.uuid });
       const accepted = await sendChat("direct", target.uuid,
-        { text: msg, optionKey: `skill:${target.uuid}:${Date.now()}` });
+        { text: skillInstallMessage(parsed.url),
+          optionKey: `skill:${target.uuid}:${Date.now()}` });
       if (accepted) {
-        saveSkillRecords([{ uuid: target.uuid, repo: parsed.repo,
+        saveSkillRecords([{ uuid: target.uuid, repo: `${parsed.owner}/${parsed.repo}`,
           repoUrl: parsed.url, skill, status: "Permintaan terkirim",
           at: Date.now() }, ...skillRecords()]);
-        toast(`Permintaan pasang skill terkirim ke ${target.alias}.`);
+        toast(`Permintaan install skill terkirim ke ${target.alias}.`);
       } else toast("Permintaan skill gagal terkirim. Periksa chat akun tujuan.");
       render(); return;
     }
@@ -3568,7 +3576,7 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       }
       go({ name: "chatPribadi", uuid: rec.uuid });
       const accepted = await sendChat("direct", rec.uuid,
-        { text: skillRemoveMessage(rec.repo, rec.skill),
+        { text: skillRemoveMessage(rec.repoUrl || `https://github.com/${rec.repo}`),
           optionKey: `skill-hapus:${rec.uuid}:${Date.now()}` });
       if (accepted) {
         rec.status = "Diminta hapus"; saveSkillRecords(records);
@@ -4425,4 +4433,15 @@ void listen<{ kind?: string; accountUuid?: string | null;
   else pendingNotifTarget = e.payload;
 }).catch(() => undefined);
 applyTheme();
+void (async () => {
+  try {
+    const w = getCurrentWindow();
+    winMax = await w.isMaximized();
+    await w.onResized(async () => {
+      const m = await w.isMaximized().catch(() => winMax);
+      if (m !== winMax) { winMax = m; render(); }
+    });
+    render();
+  } catch { /* bukan jendela desktop: kontrol jendela tidak aktif */ }
+})();
 void boot();

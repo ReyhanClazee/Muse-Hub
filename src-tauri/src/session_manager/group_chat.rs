@@ -3158,14 +3158,14 @@ impl SessionManager {
     _pre_send_norm: Option<&str>,
     wv: &tauri::Webview,
   ) {
-    if super::webview_scripts::SiteAdapterConfig::default().thread_url_patterns.is_empty() {
+    if adapter.thread_url_patterns.is_empty() {
       return;
     }
     let Ok(cur_url) = wv.url() else {
       return;
     };
     let cur_str = cur_url.as_str().to_string();
-    let matches_pat = super::webview_scripts::SiteAdapterConfig::default()
+    let matches_pat = adapter
       .thread_url_patterns
       .iter()
       .any(|p| !p.is_empty() && cur_str.contains(p));

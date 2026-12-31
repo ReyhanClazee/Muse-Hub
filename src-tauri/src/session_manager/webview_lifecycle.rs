@@ -638,6 +638,20 @@ impl SessionManager {
       }
     }
 
+    // Akun yang logout-nya gagal membersihkan profile (file masih
+    // terkunci WebView2 saat itu) jangan macet selamanya di
+    // pending_cleanup: coba bersihkan lagi sebelum membuka, baru
+    // sesudah itu login ulang bisa jalan tanpa restart aplikasi.
+    let in_pending_cleanup = {
+      let locked = self.inner.lock().await;
+      locked.store.pending_cleanup.contains(&key)
+    };
+    if in_pending_cleanup && self.delete_profile_for_key(app, &key.uuid).await.is_ok() {
+      let mut locked = self.inner.lock().await;
+      locked.store.pending_cleanup.retain(|k| k != &key);
+      locked.persist_or_notify(MessageWrites::Unchanged);
+    }
+
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
     
 
@@ -1552,16 +1566,6 @@ impl SessionManager {
 
   #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
-#[cfg(desktop)]
-  pub(super) async fn attach_desktop_account_webview(self: &Arc<Self>, app: &AppHandle, key: &AccountKey, parsed_uuid: Uuid, profile_dir: &std::path::Path, webview_label: &str, view_instance_id: u64, alive_flag: &Arc<AtomicBool>, load_gen: &Arc<AtomicU64>) -> Result<(), String> {
-    let provider_spec = crate::providers::resolve_provider(&key.provider_id).ok_or_else(|| "unknown provider".to_string())?;
-    let timezone = { let locked = self.inner.lock().await; locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid).and_then(|a| a.timezone.clone()) };
-    let builder = self.build_desktop_account_webview(app, key.clone(), provider_spec, parsed_uuid, profile_dir, timezone.as_deref(), webview_label, view_instance_id, Arc::new(AtomicBool::new(false)), alive_flag.clone(), load_gen.clone());
-    let window = app.get_window("main").ok_or_else(|| "main window not found".to_string())?;
-    window.add_child(builder, tauri::LogicalPosition::new(0.0, 0.0), tauri::LogicalSize::new(800.0, 600.0)).map_err(|e| e.to_string())?;
-    Ok(())
-  }
-
   pub(super) fn build_desktop_account_webview(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1584,6 +1588,7 @@ impl SessionManager {
     let key_for_nav = key.clone();
     let wv_label_for_nav = webview_label.to_string();
 
+    let profile_dir_for_popup = profile_dir.to_path_buf();
     let alive_popup = Arc::clone(&alive_flag);
     let active_vid_popup = Arc::clone(&self.active_view_id);
     let visible_extra_popup = Arc::clone(&self.visible_extra_view_ids);
@@ -1656,7 +1661,7 @@ impl SessionManager {
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__musehubAutoApprove = {}; window.__musehubProtoEnabled = {};",
+      "window.__musehubAutoApprove = {}; window.__musehubProtoCapture = {};",
       if self.auto_approve.load(Ordering::SeqCst) {
         "true"
       } else {
@@ -1669,8 +1674,8 @@ impl SessionManager {
       }
     ))
     .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
+      "__MUSEHUB_AUTO_APPROVE_WATCHER__",
       WEBVIEW_AUTO_APPROVE_WATCHER_JS,
-      &format!("window.__musehubAutoApprove = {};", if self.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" }),
     ))
     .initialization_script(BACKGROUND_RAF_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
@@ -1793,7 +1798,8 @@ impl SessionManager {
       let popup_pending_dl = Arc::clone(&pending_for_popup_dl);
       let popup_tz_js = popup_timezone_js.clone();
 
-      let popup_auto_approve_js = format!("window.__musehubAutoApprove = {};",
+      let popup_auto_approve_js = format!(
+        "window.__musehubAutoApprove = {};",
         if mgr_for_popup.auto_approve.load(Ordering::SeqCst) {
           "true"
         } else {
@@ -1809,8 +1815,8 @@ impl SessionManager {
       .window_features(features)
       .initialization_script(&popup_auto_approve_js)
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
+        "__MUSEHUB_AUTO_APPROVE_WATCHER__",
         WEBVIEW_AUTO_APPROVE_WATCHER_JS,
-        &format!("window.__musehubAutoApprove = {};", if mgr_for_popup.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" }),
       ));
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
@@ -1821,6 +1827,18 @@ impl SessionManager {
       let popup_builder = popup_builder.user_agent(
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
       );
+      // Popup login/OAuth wajib satu profile dengan webview akun:
+      // tanpa data_directory ia jatuh ke folder default manager
+      // (cookie login nyasar + opsi WebView2 beda dari manager
+      // sehingga pembuatan popup ditolak ERROR_INVALID_STATE).
+      #[cfg(target_os = "macos")]
+      let popup_builder = if platform::macos_supports_persistent_data_stores() {
+        popup_builder.data_store_identifier(*parsed_uuid.as_bytes())
+      } else {
+        popup_builder.incognito(true)
+      };
+      #[cfg(not(target_os = "macos"))]
+      let popup_builder = popup_builder.data_directory(profile_dir_for_popup.clone());
       let popup_builder = popup_builder
       .title(&popup_title)
       .on_download(move |_wv, event| {
@@ -1845,7 +1863,6 @@ impl SessionManager {
         if let tauri::webview::PageLoadEvent::Finished = payload.event() {
           if let Some(win) = app_popup_load.get_webview_window(&popup_label_for_load) {
             let sync_js = format!(
-              "window.__musehubAutoApprove = {};",
               if mgr_popup_load.auto_approve.load(Ordering::SeqCst) {
                 "true"
               } else {
@@ -1932,7 +1949,11 @@ impl SessionManager {
           let app_slot = app_for_popup.clone();
           let key_slot = key_for_popup.clone();
           tauri::async_runtime::spawn(async move {
-            let _ = (mgr_slot, app_slot, key_slot);
+            // Daftarkan popup ke warm entry agar ikut ditutup saat
+            // logout/ganti akun; tanpa ini popup yatim memegang sesi.
+            mgr_slot
+              .register_desktop_popup(&app_slot, key_slot, view_instance_id, popup_label_for_slot)
+              .await;
           });
           tauri::webview::NewWindowResponse::Create {
             window: popup_window,
@@ -1953,12 +1974,12 @@ impl SessionManager {
       }
       match payload.event() {
         tauri::webview::PageLoadEvent::Started => {
-          if true {
+          if handle_page_load {
             load_gen_for_load.fetch_add(1, Ordering::SeqCst);
           }
         }
         tauri::webview::PageLoadEvent::Finished => {
-          let sync_auto_js = format!("window.__musehubAutoApprove = {};",
+          let sync_auto_js = format!(
             if mgr_for_load.auto_approve.load(Ordering::SeqCst) {
               "true"
             } else {
@@ -1966,7 +1987,7 @@ impl SessionManager {
             }
           );
           let _ = wv.eval(&sync_auto_js);
-          if false {
+          if !handle_page_load {
             return;
           }
           let expected_gen = load_gen_for_load.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2007,7 +2028,8 @@ impl SessionManager {
       builder = builder.data_directory(profile_dir.to_path_buf());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+
     builder
   }
 
@@ -2168,7 +2190,10 @@ impl SessionManager {
       let timezone = account.timezone.clone();
       let uuid = Uuid::parse_str(&key.uuid).map_err(|err| format!("非法 UUID: {err}"))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (String::new(), timezone, Uuid::parse_str(&key.uuid).unwrap_or_default(), profile_dir, String::new())
+      let entry_url_str = pending_url
+        .clone()
+        .unwrap_or_else(|| spec.info.entry_url.clone());
+      (pending_url, timezone, uuid, profile_dir, entry_url_str)
     };
 
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
@@ -2242,7 +2267,6 @@ impl SessionManager {
     #[cfg(not(windows))]
     let _ = is_cold_start;
 
-    #[cfg(windows)]
     std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
 
     let webview_label = format!("account-{view_instance_id}");
@@ -2718,7 +2742,6 @@ impl SessionManager {
     let parsed_uuid = Uuid::parse_str(&account.uuid).map_err(|e| format!("非法 UUID: {e}"))?;
     let profile_dir = app_data_dir.join("profiles").join(&account.uuid);
 
-    #[cfg(windows)]
     std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
 
     let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
@@ -3545,7 +3568,9 @@ impl SessionManager {
 
     let (position, size) = Self::initial_hidden_child_rect(&window);
     #[cfg(windows)]
-    let temp_wv = platform::create_windows_account_webview(&window, &profile_dir, position, size, || Ok(build())).await;
+    let temp_wv = platform::create_windows_account_webview(&window, &profile_dir, position, size, || {
+      Ok(build())
+    }).await;
     #[cfg(not(windows))]
     let temp_wv = window.add_child(build(), position, size);
     let Ok(temp_wv) = temp_wv else {

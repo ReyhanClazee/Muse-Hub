@@ -2592,3 +2592,31 @@
     assert!(SessionManager::load_deferred_windows_cookies(&profile_b).is_none());
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  // Regresi logout -> login lagi (desktop): profile lama harus
+  // benar-benar terhapus (cookie basi tidak hidup lagi), hapus
+  // kedua kali tetap Ok (idempoten, jalur self-heal pending_cleanup
+  // di switch_account), lalu folder profile bisa dibuat ulang
+  // untuk login berikutnya. Akun baru: folder belum ada pun Ok.
+  #[tokio::test]
+  async fn logout_hapus_profile_lalu_login_lagi_dan_akun_baru() {
+    let (temp_dir, _store_path) = test_store();
+    let uuid = "00000000-0000-4000-8000-0000000000c3";
+    let profile = temp_dir.join("profiles").join(uuid);
+    // Akun baru: belum ada profile, pembersihan tidak error.
+    platform::remove_dir_all_with_retry(&profile).await.unwrap();
+    // Sesi login pertama: cookie WebView2 di dalam profile.
+    let cookie_dir = profile.join("EBWebView").join("Default").join("Network");
+    std::fs::create_dir_all(&cookie_dir).unwrap();
+    std::fs::write(cookie_dir.join("Cookies"), b"basi").unwrap();
+    // Logout (clear_account_data -> delete profile).
+    platform::remove_dir_all_with_retry(&profile).await.unwrap();
+    assert!(!profile.exists());
+    // Self-heal pending_cleanup memanggil hapus lagi: tetap Ok.
+    platform::remove_dir_all_with_retry(&profile).await.unwrap();
+    // Login lagi: profile segar dibuat ulang tanpa cookie lama.
+    std::fs::create_dir_all(&profile).unwrap();
+    assert!(profile.is_dir());
+    assert!(!cookie_dir.join("Cookies").exists());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }

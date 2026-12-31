@@ -12,7 +12,7 @@ import {
   safeBackgroundUrl, isUnknownProven, dropFirstFingerprint,
   queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
   parseMuseOptions, renderMarkdown, escapeHtml, berandaSummary,
-  parseGithubRepo, skillInstallMessage, skillRemoveMessage, activityClass,
+  parseGithubRepo, activityClass,
   computerKindLabel, computerDetailError, computerStatusLabel,
   bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
   backupJadwalLabel, secTimeLabel, appendTranscript, speechErrorLabel,
@@ -22,6 +22,8 @@ import {
   secEpochMs, expiryLabel, extensionConnLabel, pairingCodeError,
   normalizePairingRequests, normalizeRemoteSessions, normalizePairingCode,
 } from "../src/chat_logic.ts";
+import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
+  skillInstallMessage, skillRemoveMessage } from "../src/skill_catalog.ts";
 
 // Nama mention/pengirim utuh, bukan fragmen "p".
 assert.equal(accountLabel("coding"), "coding");
@@ -398,24 +400,26 @@ const cssSrc = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8
 assert.match(mainSrc, /desktopShellHtml\(html\)/);
 assert.match(mainSrc, /<h1>Halo<\/h1>/);
 assert.doesNotMatch(mainSrc, /Halo, Rehan|Halo, Reyhan/);
-// Rombak visual persis acuan; Tahap 4: Kontak menjadi Akun Terhubung
-// aktif, Proxy tetap parkir, versi 0.9.34, token salin dari status backend.
-for (const label of ["Akun Terhubung", "Proxy", "Catatan", "Perintah", "Masuk",
+// 0.9.35: tombol parkir (Proxy/Masuk/Obrolan samping) dibuang,
+// kontrol jendela + panel lipat + rail berlabel + panduan keamanan.
+for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "Tema terang", "Tema gelap", "Ikuti sistem", "Muat ulang",
-  "Statistik pemakaian", "Minggu ini", "Chat utama", "Obrolan samping",
+  "Statistik pemakaian", "Minggu ini", "Chat utama",
   "Mode grup", "Kirim ke", "Pasang ke", "Status terpasang",
-  "Ketentuan privasi dan keamanan (draf)", "Riwayat cadangan",
-  "Tambah akun Muse", "Salin token"])
+  "Panduan keamanan &amp; privasi", "Riwayat cadangan",
+  "Tambah akun Muse", "Salin token", "Login lagi", "win-close",
+  "toggle-side", "mh-panel-akun-tutup", "rail-lbl",
+  "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.34"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.35"/);
 assert.match(mainSrc, /desktopActiveKey/);
-assert.match(cssSrc, /blur\(22px\) saturate\(180%\)/);
+assert.match(cssSrc, /blur\(14px\) saturate\(160%\)/);
 assert.match(cssSrc, /#2f6ae6/);
 assert.match(cssSrc, /#16b364/);
 assert.match(mainSrc, /rail\("broadcast"/);
 assert.match(mainSrc, /rail\("skill"/);
-assert.match(mainSrc, /Proxy belum aktif/);
+assert.doesNotMatch(mainSrc, /Proxy|Obrolan samping|data-act="noop"/);
 assert.doesNotMatch(mainSrc, /cek IP.*selesai|skor IP/i);
 
 // Tahap 2: rumus Beranda hanya akun login, skill persis, aktivitas.
@@ -432,9 +436,24 @@ assert.deepEqual(parseGithubRepo("https://github.com/DietrichGebert/ponytail"),
 assert.equal(parseGithubRepo("https://evil.example/a/b"), null);
 assert.equal(parseGithubRepo("github.com/a/b"), null);
 assert.equal(skillInstallMessage("https://github.com/a/b"),
-  "https://github.com/a/b pasang skill ini");
-assert.equal(skillRemoveMessage("ponytail", "ponytail"),
-  "ponytail ponytail skill ini mohon di hapus");
+  "https://github.com/a/b tolong install ini dan pakai sebagai skill saya");
+assert.equal(skillRemoveMessage("https://github.com/a/b"),
+  "tolong hapus skill kamu yang pernah kepasang https://github.com/a/b");
+assert.doesNotMatch(mainSrc, /pasang skill ini|skill ini mohon di hapus/);
+// Katalog skill: 79 entri unik, URL GitHub valid, urut bintang desc.
+assert.equal(SKILL_CATALOG.length, 79);
+assert.equal(new Set(SKILL_CATALOG.map((k) => k.url)).size, 79);
+assert.match(SKILL_CATALOG_DATE, /^\d{4}-\d{2}-\d{2}$/);
+for (const [i, k] of SKILL_CATALOG.entries()) {
+  assert.equal(k.url, `https://github.com/${k.repo}`, k.repo);
+  assert.ok(parseGithubRepo(k.url), k.url);
+  assert.ok(k.name && k.kegunaan && SKILL_CATEGORIES.includes(k.kategori), k.repo);
+  assert.ok(Number.isInteger(k.stars) && k.stars > 0, k.repo);
+  if (i) assert.ok(SKILL_CATALOG[i - 1].stars >= k.stars, "urut bintang desc");
+}
+for (const label of ["Katalog", "Terpasang", "Install", "skill-kategori",
+  "Permintaan terkirim", "Diminta hapus"])
+  assert.ok(mainSrc.includes(label), label);
 assert.equal(activityClass("waiting_approval"), "persetujuan");
 assert.equal(activityClass("done"), "selesai");
 assert.equal(activityClass("streaming"), "aktif");
@@ -510,8 +529,9 @@ assert.match(mainSrc, /const fresh = quotaFreshness\(logged\.map/);
 assert.match(mainSrc, /const resetLabel = logged\.map/);
 assert.doesNotMatch(mainSrc, /quotaFreshness\(list\.map/);
 assert.match(mainSrc, /skillRecords\(\)\.map\(\(r, i\) => \(\{ r, i \}\)\)\.filter/);
-assert.match(mainSrc, /data-act="pasang-skill" data-arg="\$\{i\}"/);
-assert.match(mainSrc, /const rec = arg === "" \? undefined : skillRecords\(\)\[Number\(arg\)\]/);
+assert.match(mainSrc, /data-act="pasang-skill" data-arg="\$\{esc\(k\.url\)\}"/);
+assert.match(mainSrc, /SKILL_CATALOG\.find\(\(k\) => k\.url === arg\)/);
+assert.match(mainSrc, /skillRemoveMessage\(rec\.repoUrl/);
 assert.match(mainSrc, /if \(fullHtml === lastHtml\) return;/);
 for (const mode of ["parallel", "review", "a2a_relay", "commander"])
   assert.ok(mainSrc.includes(`id: "${mode}"`), mode);
