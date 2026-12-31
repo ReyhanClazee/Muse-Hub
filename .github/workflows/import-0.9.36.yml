@@ -117,3 +117,20 @@ jobs:
           git add -A
           git commit -m "Remove import workflow for 0.9.36"
           git push origin HEAD:main
+      - name: Update README download section
+        if: inputs.mode == 'release'
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('README.md')
+          text = p.read_text(encoding='utf-8', errors='ignore')
+          if 'releases/tag/v0.9.36' not in text:
+              section = '## Unduh Windows - Muse Hub 0.9.36 (Pre-release)\n\nInstaller Windows x64 tersedia di [Release v0.9.36](https://github.com/ReyhanClazee/Muse-Hub/releases/tag/v0.9.36). Installer belum code-signed, jadi peringatan SmartScreen bisa muncul. Runtime Windows dan login akun cadangan belum terbukti; pakai akun cadangan dulu, jangan akun utama.\n\n'
+              marker = '## Fitur'
+              text = text.replace(marker, section + marker, 1) if marker in text else text + '\n' + section
+              p.write_text(text, encoding='utf-8')
+          PY
+          git add README.md
+          git commit -m "Update README for 0.9.36 download"
+          git push origin HEAD:main
