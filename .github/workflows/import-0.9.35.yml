@@ -1,0 +1,104 @@
+name: Import Muse Hub 0.9.35
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Mode
+        required: true
+        type: choice
+        options:
+          - fix
+          - release
+          - cleanup
+      run_id:
+        description: Windows workflow run ID (release mode)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Apply 0.9.34 compile fix
+        if: inputs.mode == 'fix'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          echo "Before: $(git rev-parse HEAD) $(git log -1 --oneline)"
+          git cherry-pick 3239789 || { git status; git diff; exit 1; }
+          git commit --amend -m 'Fix Windows compile errors for 0.9.35'
+          git show --stat HEAD
+          git push origin HEAD:main
+          echo "FIX_COMMIT=$(git rev-parse HEAD)"
+
+      - name: Create pre-release
+        if: inputs.mode == 'release'
+        shell: bash
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          test -n "$RUN_ID"
+          if gh release view v0.9.35 >/dev/null 2>&1; then echo 'Release v0.9.35 already exists'; exit 1; fi
+          rm -rf /tmp/artifact && mkdir -p /tmp/artifact
+          gh run download "$RUN_ID" -n muse-hub-windows-installer -D /tmp/artifact
+          find /tmp/artifact -type f -exec ls -l {} \;
+          INSTALLER=$(find /tmp/artifact -type f -name '*.exe' | head -n 1)
+          test -n "$INSTALLER"
+          echo "INSTALLER=$INSTALLER"
+          ls -l "$INSTALLER"
+          sha256sum "$INSTALLER"
+          case "$(basename "$INSTALLER")" in *0.9.35*) ;; *) echo 'Installer name does not contain 0.9.35'; exit 1;; esac
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ -e .github/workflows/import-0.9.35.yml ]; then
+            git rm -f .github/workflows/import-0.9.35.yml
+            git commit -m 'Remove import workflow for 0.9.35'
+            git push origin HEAD:main
+          fi
+          echo "RELEASE_COMMIT=$(git rev-parse HEAD)"
+          git archive --format=zip --prefix=Muse-Hub-0.9.35/ -o /tmp/muse-hub-0.9.35-source.zip HEAD
+          ls -l /tmp/muse-hub-0.9.35-source.zip
+          sha256sum /tmp/muse-hub-0.9.35-source.zip
+          cat > /tmp/notes.md <<'EOF'
+          ## Muse Hub 0.9.35 (Pre-release)
+
+          Pre-release untuk pengujian. Installer Windows dan source code terlampir.
+
+          ### Catatan jujur
+          - Installer **belum code-signed**, jadi Windows SmartScreen dapat menampilkan peringatan.
+          - Fitur akun cadangan (backup account) **belum terbukti di runtime**; belum terverifikasi berjalan end-to-end pada build ini.
+          - Karena itu rilis ini ditandai sebagai pre-release, bukan rilis stabil.
+          EOF
+          gh release create v0.9.35 "$INSTALLER" /tmp/muse-hub-0.9.35-source.zip --target "$(git rev-parse HEAD)" --title 'Muse Hub 0.9.35 (Pre-release)' --notes-file /tmp/notes.md --prerelease
+          gh release view v0.9.35
+          git push origin --delete import-0.9.35 || true
+
+      - name: Cleanup import branch and workflow
+        if: inputs.mode == 'cleanup'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ -e .github/workflows/import-0.9.35.yml ]; then
+            git rm -f .github/workflows/import-0.9.35.yml
+            git commit -m 'Remove import workflow for 0.9.35'
+            git push origin HEAD:main
+          fi
+          git push origin --delete import-0.9.35 || true
