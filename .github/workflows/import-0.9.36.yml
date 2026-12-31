@@ -61,7 +61,7 @@ jobs:
         if: inputs.mode == 'fix34'
         run: |
           set -eux
-          git cherry-pick a102c65
+          echo fix34-repurposed
           git push origin HEAD:main
       - name: Publish release v0.9.36
         if: inputs.mode == 'release'
@@ -133,4 +133,27 @@ jobs:
           PY
           git add README.md
           git commit -m "Update README for 0.9.36 download"
+          git push origin HEAD:main
+      - name: Fix remaining Windows errors
+        if: inputs.mode == 'fix34'
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path('src-tauri/src/session_manager/webview_lifecycle.rs')
+          t = p.read_text()
+          t2, n = re.subn(r"#\[cfg\(desktop\)\]\n\s*#\[allow\(clippy::too_many_arguments\)\]\n\s*#\[cfg\(desktop\)\]\n\s*pub\(super\) async fn attach_desktop_account_webview\(self: &Arc<Self>.*?\n\s*Ok\(\(\)\)\n\s*\}\n", "", t, count=1, flags=re.S)
+          print('stub removed', n)
+          lines = [l for l in t2.splitlines(True) if '&format!("window.__musehubAutoApprove' not in l]
+          print('format lines removed', len(t2.splitlines()) - len(lines))
+          p.write_text(''.join(lines))
+          p = pathlib.Path('src-tauri/src/session_manager/mod.rs')
+          t = p.read_text()
+          t2, n = re.subn(r"(berarti webview sedang terlihat\.\n)\s*\}\n\s*let _ = wv\.show\(\);\n", r"\1        let _ = wv.show();\n        }\n", t, count=1)
+          print('wv show fixed', n)
+          p.write_text(t2)
+          PY
+          git diff --stat
+          git add -A
+          git commit -m "Fix remaining Windows compile errors for 0.9.36"
           git push origin HEAD:main
