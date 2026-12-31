@@ -139,3 +139,12 @@ dilisensikan di bawah **Apache License 2.0**. Teks lisensi lengkap ada di
 [NOTICE](NOTICE). Nama, logo, dan sponsor penulis asli tidak dipakai.
 
 Muse Hub bukan produk resmi Meta dan tidak berafiliasi dengan Meta.
+
+## Versi 0.9.35 (Pre-release)
+
+Pre-release **v0.9.35** tersedia di halaman [Releases](https://github.com/ReyhanClazee/Muse-Hub/releases/tag/v0.9.35) dengan installer Windows `Muse.Hub_0.9.35_x64-setup.exe` dan source code.
+
+- Katalog skill dan fitur multi-akun (chat pribadi, grup multi-akun, sesi terpisah per akun) adalah fokus versi ini; rincian fitur ada di bagian **Fitur** di atas.
+- Installer Windows **belum code-signed**, jadi Windows SmartScreen dapat menampilkan peringatan.
+- Fitur akun cadangan (backup account) **belum terbukti di runtime**; belum terverifikasi berjalan end-to-end pada build ini.
+- Karena itu versi ini ditandai **pre-release**, bukan rilis stabil.
