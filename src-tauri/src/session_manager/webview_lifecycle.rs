@@ -512,7 +512,14 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey { provider_id, uuid };
-    self.switch_account_internal(app, key, false).await
+    let snap = self.switch_account_internal(app, key.clone(), false).await?;
+    // Status eksplisit: hanya active_account (committed+ditampilkan)
+    // yang boleh dianggap jendela terbuka; switching = masih memuat.
+    #[cfg(desktop)]
+    if snap.active_account.as_ref() == Some(&key) {
+      Self::focus_main_window(app);
+    }
+    Ok(snap)
   }
 
   #[cfg(desktop)]
@@ -627,12 +634,29 @@ impl SessionManager {
     is_cold_start: bool,
   ) -> Result<ManagerSnapshot, String> {
     {
-      let locked = self.inner.lock().await;
+      let mut locked = self.inner.lock().await;
       if locked.active_group_id.is_none() {
         if let Some(slot) = &locked.active_slot {
           if slot.committed && slot.account_key == key && !is_cold_start {
             #[cfg(desktop)]
-            return Ok(Self::snapshot_from_locked(&locked));
+            {
+              // 0.9.36: sudah committed bukan berarti terlihat (bisa
+              // tersembunyi modal/offscreen/minimize). Tampilkan lagi
+              // secara eksplisit, jangan return diam-diam.
+              locked.modal_active = false;
+              if let Some(label) = locked
+                .warm_pool
+                .get(&key)
+                .map(|e| e.webview_label.clone())
+              {
+                locked.invalidate_webview_layout_cache(&label);
+              }
+              Self::apply_desktop_layout_locked(app, &locked);
+              let snap = Self::snapshot_from_locked(&locked);
+              drop(locked);
+              Self::focus_main_window(app);
+              return Ok(snap);
+            }
           }
         }
       }
@@ -653,6 +677,8 @@ impl SessionManager {
     }
 
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    #[cfg(desktop)]
+    self.spawn_foreground_show_watchdog(app.clone(), key.clone(), next_seq);
     
 
     let needs_lw_probe = {
@@ -1566,16 +1592,6 @@ impl SessionManager {
 
   #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
-#[cfg(desktop)]
-  pub(super) async fn attach_desktop_account_webview(self: &Arc<Self>, app: &AppHandle, key: &AccountKey, parsed_uuid: Uuid, profile_dir: &std::path::Path, webview_label: &str, view_instance_id: u64, alive_flag: &Arc<AtomicBool>, load_gen: &Arc<AtomicU64>) -> Result<(), String> {
-    let provider_spec = crate::providers::resolve_provider(&key.provider_id).ok_or_else(|| "unknown provider".to_string())?;
-    let timezone = { let locked = self.inner.lock().await; locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid).and_then(|a| a.timezone.clone()) };
-    let builder = self.build_desktop_account_webview(app, key.clone(), provider_spec, parsed_uuid, profile_dir, timezone.as_deref(), webview_label, view_instance_id, Arc::new(AtomicBool::new(false)), alive_flag.clone(), load_gen.clone());
-    let window = app.get_window("main").ok_or_else(|| "main window not found".to_string())?;
-    window.add_child(builder, tauri::LogicalPosition::new(0.0, 0.0), tauri::LogicalSize::new(800.0, 600.0)).map_err(|e| e.to_string())?;
-    Ok(())
-  }
-
   pub(super) fn build_desktop_account_webview(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1683,9 +1699,9 @@ impl SessionManager {
         "false"
       }
     ))
-    .initialization_script((LOGIN_CAPTURE_INIT_JS.replace(
+    .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
       "__MUSEHUB_AUTO_APPROVE_WATCHER__",
-      WEBVIEW_AUTO_APPROVE_WATCHER_JS) + &format!("window.__musehubAutoApprove = {};", if self.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" })
+      WEBVIEW_AUTO_APPROVE_WATCHER_JS,
     ))
     .initialization_script(BACKGROUND_RAF_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
@@ -1700,6 +1716,9 @@ impl SessionManager {
     let popup_timezone_js = timezone_js;
 
     let muse_connector_nav_active = Arc::new(AtomicBool::new(false));
+    // Page-load akun foreground/prewarm selalu ditangani: inilah yang
+    // menandai paint_ready lalu menampilkan webview login/chat.
+    let handle_page_load = true;
     let mut builder = builder
     .on_navigation(move |url| {
       if !alive_nav.load(Ordering::SeqCst) {
@@ -1824,9 +1843,9 @@ impl SessionManager {
       .disable_drag_drop_handler()
       .window_features(features)
       .initialization_script(&popup_auto_approve_js)
-      .initialization_script((LOGIN_CAPTURE_INIT_JS.replace(
+      .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
         "__MUSEHUB_AUTO_APPROVE_WATCHER__",
-        WEBVIEW_AUTO_APPROVE_WATCHER_JS) + &format!("window.__musehubAutoApprove = {};", if mgr_for_popup.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" })
+        WEBVIEW_AUTO_APPROVE_WATCHER_JS,
       ));
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
@@ -1873,7 +1892,6 @@ impl SessionManager {
         if let tauri::webview::PageLoadEvent::Finished = payload.event() {
           if let Some(win) = app_popup_load.get_webview_window(&popup_label_for_load) {
             let sync_js = format!(
-              "window.__musehubAutoApprove = {};",
               if mgr_popup_load.auto_approve.load(Ordering::SeqCst) {
                 "true"
               } else {
@@ -1985,12 +2003,12 @@ impl SessionManager {
       }
       match payload.event() {
         tauri::webview::PageLoadEvent::Started => {
-          if true {
+          if handle_page_load {
             load_gen_for_load.fetch_add(1, Ordering::SeqCst);
           }
         }
         tauri::webview::PageLoadEvent::Finished => {
-          let sync_auto_js = format!("window.__musehubAutoApprove = {};",
+          let sync_auto_js = format!(
             if mgr_for_load.auto_approve.load(Ordering::SeqCst) {
               "true"
             } else {
@@ -1998,7 +2016,7 @@ impl SessionManager {
             }
           );
           let _ = wv.eval(&sync_auto_js);
-          if false {
+          if !handle_page_load {
             return;
           }
           let expected_gen = load_gen_for_load.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2039,8 +2057,154 @@ impl SessionManager {
       builder = builder.data_directory(profile_dir.to_path_buf());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+
     builder
+  }
+
+
+  // 0.9.36: implementasi yang sebelumnya hilang — attach dipanggil
+  // open_desktop_session/prewarm tetapi tidak pernah didefinisikan,
+  // dan build_desktop_account_webview tidak pernah dipanggil, jadi
+  // webview akun/login desktop tidak pernah benar-benar dibuat.
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn attach_desktop_account_webview(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+    parsed_uuid: Uuid,
+    profile_dir: &std::path::Path,
+    webview_label: &str,
+    view_instance_id: u64,
+    alive_flag: &Arc<AtomicBool>,
+    load_gen: &Arc<AtomicU64>,
+  ) -> Result<(), String> {
+    let (spec, timezone) = {
+      let locked = self.inner.lock().await;
+      let spec = resolve_provider(&key.provider_id)
+        .ok_or_else(|| "Konfigurasi layanan Muse tidak ditemukan.".to_string())?;
+      let timezone = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .and_then(|a| a.timezone.clone());
+      (spec, timezone)
+    };
+    let window = app
+      .get_window("main")
+      .ok_or_else(|| "Jendela utama Muse Hub tidak ditemukan.".to_string())?;
+    let (position, size) = Self::initial_hidden_child_rect(&window);
+    let build = || {
+      Ok(self.build_desktop_account_webview(
+        app,
+        key.clone(),
+        spec.clone(),
+        parsed_uuid,
+        profile_dir,
+        timezone.as_deref(),
+        webview_label,
+        view_instance_id,
+        Arc::new(AtomicBool::new(true)),
+        Arc::clone(alive_flag),
+        Arc::clone(load_gen),
+      ))
+    };
+    #[cfg(windows)]
+    let webview =
+      platform::create_windows_account_webview(&window, profile_dir, position, size, build)
+        .await?;
+    #[cfg(not(windows))]
+    let webview = window
+      .add_child(build()?, position, size)
+      .map_err(|err| format!("Gagal membuat jendela akun Muse: {err}"))?;
+    // Sembunyi hanya sampai paint_ready/watchdog menampilkan di
+    // rect foreground; jangan biarkan login tampil setengah jadi.
+    let _ = webview.hide();
+    self
+      .navigate_desktop_account(app, &webview, key, view_instance_id, load_gen)
+      .await
+  }
+
+  // Bawa jendela utama ke depan (login adalah webview anak di jendela
+  // ini, bukan jendela Alt+Tab terpisah): pulihkan minimize, tampilkan,
+  // fokus. Always-on-top sesaat lalu dilepas agar tidak tertutup app lain.
+  #[cfg(desktop)]
+  pub(super) fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_window("main") {
+      let _ = win.unminimize();
+      let _ = win.show();
+      let _ = win.set_always_on_top(true);
+      let _ = win.set_focus();
+      let _ = win.set_always_on_top(false);
+    }
+  }
+
+  // 0.9.36 watchdog foreground: switch yang masih "switching" sesudah
+  // 12 detik dipaksa tampil bila webviewnya ada (paint probe/klasifikasi
+  // URL gagal tidak boleh menyembunyikan login selamanya), atau gagal
+  // jelas dengan notice Indonesia bila webview tidak pernah dibuat.
+  #[cfg(desktop)]
+  pub(super) fn spawn_foreground_show_watchdog(
+    self: &Arc<Self>,
+    app: AppHandle,
+    key: AccountKey,
+    seq: u64,
+  ) {
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      for _ in 0..24 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let done = {
+          let locked = mgr.inner.lock().await;
+          match &locked.active_slot {
+            Some(slot) if slot.switch_seq == seq && slot.account_key == key => slot.committed,
+            _ => true,
+          }
+        };
+        if done {
+          return;
+        }
+      }
+      let snap = {
+        let mut locked = mgr.inner.lock().await;
+        let still_waiting = locked.active_slot.as_ref().is_some_and(|slot| {
+          slot.switch_seq == seq && slot.account_key == key && !slot.committed
+        });
+        if !still_waiting {
+          return;
+        }
+        let label = locked
+          .warm_pool
+          .get(&key)
+          .map(|e| e.webview_label.clone())
+          .filter(|label| app.get_webview(label).is_some());
+        if let Some(label) = label {
+          if let Some(entry) = locked.warm_pool.get_mut(&key) {
+            entry.paint_ready = true;
+            let _ = entry.readiness.send_replace(Ok(true));
+          }
+          if let Some(slot) = &mut locked.active_slot {
+            slot.committed = true;
+          }
+          locked.modal_active = false;
+          locked.invalidate_webview_layout_cache(&label);
+          Self::apply_desktop_layout_locked(&app, &locked);
+        } else {
+          locked.active_slot = None;
+          mgr.active_view_id.store(0, Ordering::SeqCst);
+          locked.notice = Some(
+            "Jendela login Muse gagal dibuka. Periksa koneksi lalu coba lagi dari tombol Login lagi."
+              .to_string(),
+          );
+          Self::apply_desktop_layout_locked(&app, &locked);
+        }
+        Self::snapshot_from_locked(&locked)
+      };
+      Self::focus_main_window(&app);
+      mgr.emit_snapshot(&app, &snap);
+    });
   }
 
   #[cfg(desktop)]

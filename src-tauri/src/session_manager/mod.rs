@@ -1084,7 +1084,6 @@ pub(crate) async fn auto_resolve_protocol_approvals(
 }
 
 impl SessionManager {
-  #[cfg(desktop)] pub fn register_desktop_stop_shortcut(_app: &tauri::AppHandle) {}
   pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -3497,7 +3496,7 @@ impl SessionManager {
     if let Some(wv) = app.get_webview(&entry.webview_label) {
       #[cfg(windows)]
       platform::resume_windows_webview(&wv);
-      let sync_js = format!("window.__musehubAutoApprove = {};",
+      let sync_js = format!(
         if auto_approve { "true" } else { "false" }
       );
       let _ = wv.eval(&sync_js);
@@ -3642,29 +3641,33 @@ impl SessionManager {
       if keep_group_behind {
         Self::resume_warm_entry_if_needed(app, entry, auto_approve);
         let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
-        if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
-          if let Some(wv) = app.get_webview(&entry.webview_label) {
+        if let Some(wv) = app.get_webview(&entry.webview_label) {
+          if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
             let _ = wv.set_bounds(tauri::Rect {
               position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
               size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
             });
-            let _ = wv.show();
           }
+          // 0.9.36: show() di luar cache bounds — bounds sama bukan
+          // berarti webview sedang terlihat.
         }
+          let _ = wv.show();
       } else if keep_group_offscreen_win {
         Self::resume_warm_entry_if_needed(app, entry, auto_approve);
         let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
         let park_w = right_phys.max(800);
         let park_h = wv_height_phys.max(600);
         let rect = (offscreen_x, top_phys as i32, park_w, park_h);
-        if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
-          if let Some(wv) = app.get_webview(&entry.webview_label) {
+        if let Some(wv) = app.get_webview(&entry.webview_label) {
+          if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
             let _ = wv.set_bounds(tauri::Rect {
               position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
               size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
             });
-            let _ = wv.show();
           }
+          // 0.9.36: show() di luar cache bounds — bounds sama bukan
+          // berarti webview sedang terlihat.
+          let _ = wv.show();
         }
       } else if !keep_visible {
         if locked.take_reset_extra_zoom(&entry.webview_label, base_zoom) {
@@ -3726,8 +3729,8 @@ impl SessionManager {
               });
               #[cfg(target_os = "macos")]
               platform::apply_macos_webview_bottom_corners(&acc_wv, 19.0);
-              let _ = acc_wv.show();
             }
+            let _ = acc_wv.show();
             platform::raise_desktop_webview_to_front(&acc_wv);
             if !locked.desktop_resizing {
               Self::set_right_webview_input_frozen(&acc_wv, false);
@@ -3784,8 +3787,8 @@ impl SessionManager {
             });
             #[cfg(target_os = "macos")]
             platform::apply_macos_webview_bottom_corners(&wv, 14.0);
-            let _ = wv.show();
           }
+          let _ = wv.show();
           platform::raise_desktop_webview_to_front(&wv);
           if !locked.desktop_resizing {
             Self::set_right_webview_input_frozen(&wv, false);

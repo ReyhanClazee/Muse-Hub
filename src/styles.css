@@ -946,3 +946,30 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
   .token-grid{grid-template-columns:132px 1fr}
   .donut{width:128px;height:128px}.donut-in{width:98px;height:98px}
 }
+
+/* ---------- 0.9.36: detail akun kecil skala Beranda, refresh muter ----------
+   Kartu kaca pastel ringkas, tombol 32px seukuran kontrol desktop,
+   bukan biru full layar memanjang. Mobile (<900px) tidak berubah. */
+@media (min-width:900px){
+  .detail-akun{max-width:640px}
+  .detail-akun .profile-head{background:color-mix(in srgb,var(--card) 72%,transparent);
+    backdrop-filter:blur(14px);border:1px solid var(--border);border-radius:16px;
+    box-shadow:var(--shadow);margin-bottom:10px}
+  .detail-akun .profile-head .bg{height:6px;background:linear-gradient(90deg,#bcd3fb,#d9f2e4,#e8e1f6)}
+  .detail-akun .profile-head .body{background:transparent;padding:10px 14px;
+    display:grid;grid-template-columns:auto 1fr;column-gap:12px;row-gap:1px;
+    align-items:center;text-align:left}
+  .detail-akun .profile-head .avatar{grid-row:1/4}
+  .detail-akun .profile-head .body p{margin:0!important}
+  .detail-akun .profile-head .avatar{margin:0;width:44px;height:44px;font-size:17px;flex:none}
+  .detail-akun .profile-head .body>div{font-size:16px!important}
+  .detail-akun .profile-head .sub{font-size:12.5px}
+  .detail-akun .card{padding:12px 14px;border-radius:14px;
+    background:color-mix(in srgb,var(--card) 78%,transparent);
+    backdrop-filter:blur(14px);border:1px solid var(--border)}
+  .detail-akun .stack{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px!important}
+  .detail-akun .btn.block{width:auto;min-height:32px;height:32px;padding:0 13px;
+    font-size:13px;border-radius:10px}
+  .detail-akun .banner{border-radius:12px;padding:9px 12px;margin-bottom:10px;font-size:13px}
+  .banner .btn.sm{min-height:32px;height:32px;padding:0 12px;font-size:13px;border-radius:10px}
+}

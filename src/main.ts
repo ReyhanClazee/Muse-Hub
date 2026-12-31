@@ -28,7 +28,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.35";
+const APP_VERSION = "0.9.36";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -79,6 +79,9 @@ interface Snapshot {
   accounts: Account[]; groupChats: GroupChat[];
   directChats: { accountUuid: string; messages: Msg[] }[];
   activeAccount?: { providerId: string; uuid: string } | null;
+  // Status eksplisit backend: activeAccount = webview committed +
+  // ditampilkan; switchingAccount = masih memuat, belum tampil.
+  switchingAccount?: { providerId: string; uuid: string } | null;
   settings?: { replyNotificationEnabled?: boolean; replySoundEnabled?: boolean;
     autoApprove?: boolean } | null;
   notice?: string | null;
@@ -131,7 +134,8 @@ let paletOpen = false; let paletQuery = ""; let paletIndex = 0;
 // 0.9.35: panel akun buka-tutup (diingat), status maximize jendela,
 // indikator tombol Muat ulang.
 let sideTutup = localStorage.getItem("mh-panel-akun-tutup") === "1";
-let winMax = false; let reloading = false;
+let winMax = false; let reloading = false; let remoteLoading = false;
+const loginErrors = new Map<string, string>(); // error login per akun (banner + Coba lagi)
 let paletReturn: { act: string; arg: string; keep: string } | null = null;
 let pinEntry = ""; let lockMsg = ""; let lockShake = false; let lockCountdown = 0; let countdownTimer = 0;
 const drafts = new Map<string, string>();            // teks input per kunci layar
@@ -348,6 +352,7 @@ const ERR_MSG: Record<string, string> = {
   "MH-KUOTA-01": "Kuota belum bisa disinkronkan. Data terakhir tetap ditampilkan.",
   "MH-KUOTA-02": "Belum ada akun terhubung untuk disinkronkan kuotanya.",
   "MH-KUOTA-03": "Sinkronisasi kuota masih berjalan. Tunggu sebentar lalu coba lagi.",
+  "MH-LOGIN-01": "Jendela login Muse gagal dibuka. Periksa koneksi lalu coba lagi.",
 };
 const errText = (e: unknown): string => {
   const c = errorCode(e);
@@ -420,6 +425,69 @@ function clearSecrets(): void {
 function closeSheet(): void {
   sheet = null; sheetError = ""; sheetBio = true;
   clearSecrets();
+}
+
+
+/* ---------- login: toast hanya sesudah backend konfirmasi tampil ----------
+   0.9.36: switch_account bisa return saat webview masih memuat
+   (switchingAccount) atau gagal diam-diam (notice, tanpa active).
+   Tunggu status eksplisit activeAccount === akun ini, dengan timeout;
+   gagal/timeout = banner error + Coba lagi, busy selalu reset. */
+const sleepMs = (ms: number): Promise<void> =>
+  new Promise((r) => window.setTimeout(r, ms));
+function loginFailText(s: Snapshot, uuid: string): string {
+  const ae = s.accountErrors?.find((x) => x.uuid === uuid);
+  if (ae) return errText(ae.message);
+  const notice = sanitizeNotice(s.notice ?? "") ?? "";
+  if (/login|jendela/i.test(notice)) return notice;
+  return errText(new Error("MH-LOGIN-01"));
+}
+async function openLogin(uuid: string): Promise<boolean> {
+  if (!uuid || isBusy(`akun:${uuid}`)) return false; // klik ulang tidak dobel
+  pendingLoginUuid = uuid;
+  loginErrors.delete(uuid);
+  const wasLoggedOut = accountBy(uuid)?.authState !== "authenticated";
+  try {
+    await withBusy("Membuka Muse\u2026", async () => {
+      let s = await invoke<Snapshot>("switch_account",
+        { providerId: "muse", uuid });
+      applySnapshot(s);
+      const deadline = Date.now() + 25_000;
+      while (s.activeAccount?.uuid !== uuid) {
+        if (s.switchingAccount?.uuid !== uuid)
+          throw new Error(loginFailText(s, uuid));
+        if (Date.now() > deadline)
+          throw new Error("Jendela login Muse belum muncul sesudah 25 detik. " +
+            "Periksa koneksi lalu coba lagi.");
+        await sleepMs(500);
+        s = await invoke<Snapshot>("get_manager_state");
+        applySnapshot(s);
+      }
+      return s;
+    }, { key: `akun:${uuid}`, timeoutMs: 35_000 });
+    loginErrors.delete(uuid);
+    toast(wasLoggedOut
+      ? "Selesaikan login Muse di jendela yang terbuka."
+      : "Jendela Muse terbuka.");
+    render();
+    return true;
+  } catch (e) {
+    const raw = e instanceof Error ? e.message : String(e);
+    loginErrors.set(uuid, isTimeout(e)
+      ? "Jendela login Muse belum muncul. Periksa koneksi lalu coba lagi."
+      : /^(Jendela login|Login|Sesi)/.test(raw) ? raw : errText(e));
+    render();
+    return false;
+  }
+}
+function loginErrorHtml(uuid: string): string {
+  const msg = loginErrors.get(uuid);
+  if (!msg) return "";
+  const busy = isBusy(`akun:${uuid}`);
+  return `<div class="banner err" role="alert"><span class="grow">${esc(msg)}</span>
+    <button class="btn sm" data-act="login-akun" data-arg="${esc(uuid)}"
+      ${busy ? "disabled" : ""} aria-busy="${busy}">${busy
+        ? esc(busyText(`akun:${uuid}`)) : "Coba lagi"}</button></div>`;
 }
 
 /* ---------- tema ---------- */
@@ -871,7 +939,8 @@ function desktopShellHtml(inner: string): string {
           ${head.sub ? `<span class="desk-m">${esc(head.sub)}</span>` : ""}
           <span class="grow"></span>
           <button class="desk-btn ${reloading ? "spin-ico" : ""}" data-act="muat-ulang"
-            ${reloading ? "disabled" : ""} aria-label="Muat ulang">${ico("refresh")} Muat ulang</button>
+            ${reloading ? "disabled" : ""} aria-busy="${reloading}" aria-live="polite"
+            aria-label="${reloading ? "Sedang memuat ulang" : "Muat ulang"}">${ico("refresh")} ${reloading ? "Memuat ulang\u2026" : "Muat ulang"}</button>
         </div>
         <div class="desk-scroll">${inner}</div>
       </div>
@@ -942,7 +1011,7 @@ function berandaHtml(): string {
   return page(`
     <div class="desk-r beranda-head">
       <h1>Halo</h1>
-      <button class="icon-btn mob-only ${syncing ? "spin-ico" : ""}" data-act="sync-kuota" aria-label="Sinkronkan kuota" ${syncing ? "disabled" : ""}>${ico("refresh")}</button>
+      <button class="icon-btn mob-only ${syncing ? "spin-ico" : ""}" data-act="sync-kuota" aria-busy="${syncing}" aria-label="${syncing ? "Sedang menyinkronkan kuota" : "Sinkronkan kuota"}" ${syncing ? "disabled" : ""}>${ico("refresh")}</button>
       <button class="desk-btn desk-btn-blue desk-only" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>
       <button class="desk-btn desk-only" data-act="nav" data-arg="buatGrup">Buat grup</button>
     </div>
@@ -1168,6 +1237,9 @@ function catatanHtml(): string {
     <div class="topbar mob-only">${backBtn("beranda")}<span class="title">Catatan</span></div>
     <div class="desk-r">
       <h1 class="grow">Catatan</h1>
+      <button class="desk-btn ${catatanLoading ? "spin-ico" : ""}" data-act="catatan-muat-ulang"
+        ${busy ? "disabled" : ""} aria-busy="${catatanLoading}" aria-live="polite"
+        aria-label="${catatanLoading ? "Sedang memuat ulang catatan" : "Muat ulang catatan"}">${ico("refresh")} ${catatanLoading ? "Memuat ulang\u2026" : "Muat ulang"}</button>
       <button class="desk-btn desk-btn-blue" data-act="catatan-baru"
         ${busy || catatanList === null ? "disabled" : ""}>+ Catatan baru</button>
     </div>
@@ -1177,11 +1249,11 @@ function catatanHtml(): string {
     <div style="margin-top:16px" class="stack">
     ${form}
     ${catatanError ? `<div class="banner err" role="alert">${esc(catatanError)}
-        <button class="btn soft sm" data-act="catatan-muat-ulang" ${busy ? "disabled" : ""}>Muat ulang</button></div>` : ""}
+        <button class="btn soft sm ${catatanLoading ? "spin-ico" : ""}" data-act="catatan-muat-ulang" ${busy ? "disabled" : ""} aria-busy="${catatanLoading}">${ico("refresh")} ${catatanLoading ? "Memuat ulang\u2026" : "Muat ulang"}</button></div>` : ""}
     ${catatanList === null
       ? (catatanLoading ? `<p class="sub" role="status">Memuat catatan…</p>`
          : catatanError ? "" : `<p class="sub">Catatan belum terbaca.</p>
-           <p><button class="btn soft" data-act="catatan-muat-ulang">Muat catatan</button></p>`)
+           <p><button class="btn soft ${catatanLoading ? "spin-ico" : ""}" data-act="catatan-muat-ulang" ${busy ? "disabled" : ""} aria-busy="${catatanLoading}">${ico("refresh")} Muat catatan</button></p>`)
       : catatanList.length === 0
         ? (catatanForm ? "" : emptyHtml("file", "Belum ada catatan",
             "Buat catatan pertamamu — tersimpan terenkripsi di perangkat ini.",
@@ -1298,6 +1370,7 @@ function detailAkunHtml(uuid: string): string {
     ${used != null ? `<div class="bar light"><i style="width:${clampPercent(used)}%"></i></div>` : ""}</div>`;
   return page(`
     <div class="topbar">${backBtn("akun")}<span class="title">Detail akun</span></div>
+    <div class="detail-akun">
     <div class="profile-head">
       <div class="bg" ${bg ? `style="background-image:url(&quot;${esc(bg)}&quot;)"` : ""}></div>
       <div class="body">${avatarHtml(a, "lg")}
@@ -1307,6 +1380,7 @@ function detailAkunHtml(uuid: string): string {
           <span class="status-txt"> ${esc(st.label)}</span></p>
       </div>
     </div>
+    ${loginErrorHtml(uuid)}
     ${err ? `<div class="banner err" role="alert">Login bermasalah. ${esc(err)}</div>` : ""}
     ${quotaWarn(a) ? `<div class="banner warn" role="alert">${ico("alert")} Kuota akun ini hampir habis.</div>` : ""}
     <section class="card" aria-label="Sisa kuota"><b>Sisa kuota</b>
@@ -1317,13 +1391,13 @@ function detailAkunHtml(uuid: string): string {
     </section>
     <div class="stack" style="margin-top:16px">
       <button class="btn block" data-act="chat-akun" data-arg="${esc(uuid)}">${ico("message")} Buka chat pribadi</button>
-      <button class="btn ${a.authState === "authenticated" ? "soft" : ""} block" data-act="login-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>
+      <button class="btn ${a.authState === "authenticated" ? "soft" : ""} block" data-act="login-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""} aria-busy="${isBusy(`akun:${uuid}`)}">
         ${busyText(`akun:${uuid}`) ? esc(busyText(`akun:${uuid}`))
           : a.authState === "authenticated" ? "Buka Muse" : "Login lagi"}</button>
       <button class="btn ghost block" data-act="edit-akun" data-arg="${esc(uuid)}">${ico("pencil")} Edit profil</button>
       <button class="btn ghost block" data-act="logout-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>Keluar</button>
       <button class="btn danger block" data-act="hapus-akun" data-arg="${esc(uuid)}" ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>Hapus akun</button>
-    </div>`);
+    </div></div>`);
 }
 
 /* ---------- chat (pribadi & grup) ---------- */
@@ -1457,7 +1531,7 @@ function msgHtml(m: Msg, opts: MsgOpts, msgs: Msg[], idx: number): string {
     // needs_auth: aksi utama Login ulang (alur switch_account yang ada),
     // bukan Coba lagi yang akan gagal dengan cara yang sama.
     const buttons = m.status === "needs_auth" && loginUuid
-      ? `<button class="btn sm" data-act="login-akun" data-arg="${esc(loginUuid)}"
+      ? `<button class="btn sm" data-act="login-akun" data-arg="${esc(loginUuid)}" aria-busy="${isBusy(`akun:${loginUuid}`)}"
            ${isBusy(`akun:${loginUuid}`) ? "disabled" : ""}>Login lagi</button>${retryBtn}`
       : retryBtn;
     html += `<div class="msg-err"><div class="banner err" style="margin:0" role="alert">
@@ -1695,9 +1769,10 @@ function chatPribadiHtml(uuid: string): string {
 </div>
     ${online ? "" : `<div style="padding:0 16px">${offlineBanner()}</div>`}
     ${noticeHtml() ? `<div style="padding:10px 12px 0">${noticeHtml()}</div>` : ""}
+    ${loginErrorHtml(uuid) ? `<div style="padding:10px 12px 0">${loginErrorHtml(uuid)}</div>` : ""}
     ${a.authState !== "authenticated" ? `<div style="padding:10px 12px 0">
       <div class="banner warn" style="margin:0" role="alert"><span class="grow">Akun ini belum login. Login lagi untuk melanjutkan chat.</span>
-      <button class="btn sm" data-act="login-akun" data-arg="${esc(uuid)}"
+      <button class="btn sm" data-act="login-akun" data-arg="${esc(uuid)}" aria-busy="${isBusy(`akun:${uuid}`)}"
         ${isBusy(`akun:${uuid}`) ? "disabled" : ""}>${busyText(`akun:${uuid}`) ? esc(busyText(`akun:${uuid}`)) : "Login lagi"}</button></div></div>` : ""}
     ${roundBarHtml(msgs, "stop-direct", stopMsg?.id ?? "", chatKey)}
     <div class="chat-scroll" id="chat-scroll">
@@ -2256,12 +2331,17 @@ async function loadPairingRequests(): Promise<void> {
   }
 }
 async function refreshRemote(): Promise<void> {
+  if (remoteLoading) return; // klik berulang tidak menumpuk request
+  remoteLoading = true; render();
   try {
-    remoteStatus = await withTimeout(
-      invoke<RemoteAccessStatus>("remote_access_status"), 15_000);
-  } catch { /* status lama dipertahankan, bukan dikarang baru */ }
-  await loadPairingRequests();
-  render();
+    try {
+      remoteStatus = await withTimeout(
+        invoke<RemoteAccessStatus>("remote_access_status"), 15_000);
+    } catch { /* status lama dipertahankan, bukan dikarang baru */ }
+    await loadPairingRequests();
+  } finally {
+    remoteLoading = false; render();
+  }
 }
 async function loadSecStatus(announce = false): Promise<void> {
   if (secLoading) return;
@@ -2298,8 +2378,8 @@ function secRowsHtml(): string {
       <span class="muted small">${esc(secLoading && !st ? "Memuat status dari backend…" : sub)}</span></span>
       ${switchHtml(st?.enabled ?? false, act, name, busy || !st)}</div>`;
   const detail = (inner: string) => `<div class="sec-detail">${inner}</div>`;
-  const retry = `<button class="btn soft sm" data-act="sec-muat-ulang"
-    ${busy ? "disabled" : ""}>Muat ulang status</button>`;
+  const retry = `<button class="btn soft sm ${secLoading ? "spin-ico" : ""}" data-act="sec-muat-ulang"
+    ${busy ? "disabled" : ""} aria-busy="${secLoading}" aria-live="polite">${ico("refresh")} ${secLoading ? "Memuat ulang\u2026" : "Muat ulang status"}</button>`;
   // Token penuh hanya dari backend (memori saja): tampil sekali di
   // panelnya dengan tombol salin; tidak disimpan ke draft/log.
   const tokenRow = (kind: string, token?: string | null, hint?: string | null): string =>
@@ -2433,8 +2513,8 @@ function secRowsHtml(): string {
     <div class="sec-form">
       <button class="btn soft sm" data-act="remote-buat-kode" ${busy ? "disabled" : ""}>
         Buat kode pairing</button>
-      <button class="btn soft sm" data-act="remote-muat-permintaan" ${busy ? "disabled" : ""}>
-        Muat ulang permintaan &amp; sesi</button>
+      <button class="btn soft sm ${remoteLoading ? "spin-ico" : ""}" data-act="remote-muat-permintaan" ${busy || remoteLoading ? "disabled" : ""} aria-busy="${remoteLoading}" aria-live="polite">
+        ${ico("refresh")} ${remoteLoading ? "Memuat ulang\u2026" : "Muat ulang permintaan &amp; sesi"}</button>
     </div>
     ${pairingCode ? `<div class="sec-item token-row"><span class="grow">
         <b>Kode pairing perangkat ini</b>
@@ -3497,7 +3577,8 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
         await refresh();
         if (screen.name === "keamanan") void loadSecStatus(true);
       } catch { toast("Muat ulang gagal. Periksa koneksi lalu coba lagi."); }
-      reloading = false; render(); return;
+      finally { reloading = false; render(); }
+      return;
     }
     case "salin-token": {
       const token = arg === "remote" ? remoteStatus?.token : extStatus?.token;
@@ -3926,12 +4007,9 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
           profileAvatarUrl: formAvatar || null, backgroundUrl: formBg || null,
         }));
       if (updated) applySnapshot(updated);
-      pendingLoginUuid = baru.uuid;
-      const switched = await run("Membuka login Muse…", () =>
-        invoke<Snapshot>("switch_account", { providerId: "muse", uuid: baru.uuid }),
-        { key: `akun:${baru.uuid}`, timeoutMs: 60_000 });
-      if (switched) { applySnapshot(switched); toast("Selesaikan login Muse di jendela yang terbuka."); }
-      else toast("Akun tersimpan, tetapi login gagal dibuka. Coba Login ulang dari detail akun.");
+      const shown = await openLogin(baru.uuid);
+      if (!shown)
+        toast("Akun tersimpan, tetapi jendela login gagal dibuka. Coba lagi dari detail akun.");
       go({ name: "detailAkun", uuid: baru.uuid }); return;
     }
     case "simpan-edit": {
@@ -3949,15 +4027,9 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       if (r) { applySnapshot(r); toast("Profil tersimpan."); go({ name: "detailAkun", uuid: arg }); }
       return;
     }
-    case "login-akun": {
-      pendingLoginUuid = arg;
-      const r = await run("Membuka Muse…", () =>
-        invoke<Snapshot>("switch_account", { providerId: "muse", uuid: arg }),
-        { key: `akun:${arg}`, timeoutMs: 60_000 });
-      if (r) { applySnapshot(r); toast("Selesaikan login Muse di jendela yang terbuka."); }
-      else toast("Login gagal dibuka. Periksa koneksi lalu coba lagi.");
+    case "login-akun":
+      await openLogin(arg);
       return;
-    }
     case "logout-akun": {
       const a = accountBy(arg);
       sheet = { kind: "konfirmasi", judul: "Logout akun ini?",

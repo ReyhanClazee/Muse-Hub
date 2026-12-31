@@ -412,7 +412,15 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.35"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.36"/);
+// 0.9.36: login tunggu status eksplisit, banner Coba lagi, refresh
+// muter+aria-busy, detail akun kecil.
+for (const label of ["switchingAccount", "openLogin", "loginErrorHtml",
+  "Coba lagi", "aria-busy", "Memuat ulang", "detail-akun",
+  "Jendela login Muse belum muncul"])
+  assert.ok(mainSrc.includes(label), label);
+assert.match(cssSrc, /\.detail-akun \.btn\.block\{width:auto;min-height:32px/);
+assert.doesNotMatch(mainSrc, /if \(r\) \{ applySnapshot\(r\); toast\("Selesaikan login/);
 assert.match(mainSrc, /desktopActiveKey/);
 assert.match(cssSrc, /blur\(14px\) saturate\(160%\)/);
 assert.match(cssSrc, /#2f6ae6/);

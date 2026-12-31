@@ -11,7 +11,7 @@ chat pribadi per akun, grup multi-akun, dan sesi login yang terpisah serta
 terenkripsi di perangkat.
 
 ![Platform](https://img.shields.io/badge/platform-Android%20(arm64)-3DDC84)
-![Versi](https://img.shields.io/badge/versi-0.9.35-blue)
+![Versi](https://img.shields.io/badge/versi-0.9.36-blue)
 ![Lisensi](https://img.shields.io/badge/lisensi-Apache--2.0-blue)
 ![Status](https://img.shields.io/badge/status-pengembangan%20aktif-orange)
 
@@ -139,12 +139,3 @@ dilisensikan di bawah **Apache License 2.0**. Teks lisensi lengkap ada di
 [NOTICE](NOTICE). Nama, logo, dan sponsor penulis asli tidak dipakai.
 
 Muse Hub bukan produk resmi Meta dan tidak berafiliasi dengan Meta.
-
-## Versi 0.9.35 (Pre-release)
-
-Pre-release **v0.9.35** tersedia di halaman [Releases](https://github.com/ReyhanClazee/Muse-Hub/releases/tag/v0.9.35) dengan installer Windows `Muse.Hub_0.9.35_x64-setup.exe` dan source code.
-
-- Katalog skill dan fitur multi-akun (chat pribadi, grup multi-akun, sesi terpisah per akun) adalah fokus versi ini; rincian fitur ada di bagian **Fitur** di atas.
-- Installer Windows **belum code-signed**, jadi Windows SmartScreen dapat menampilkan peringatan.
-- Fitur akun cadangan (backup account) **belum terbukti di runtime**; belum terverifikasi berjalan end-to-end pada build ini.
-- Karena itu versi ini ditandai **pre-release**, bukan rilis stabil.
