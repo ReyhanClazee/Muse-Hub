@@ -11,7 +11,7 @@ chat pribadi per akun, grup multi-akun, dan sesi login yang terpisah serta
 terenkripsi di perangkat.
 
 ![Platform](https://img.shields.io/badge/platform-Android%20(arm64)-3DDC84)
-![Versi](https://img.shields.io/badge/versi-0.9.36-blue)
+![Versi](https://img.shields.io/badge/versi-0.9.37-blue)
 ![Lisensi](https://img.shields.io/badge/lisensi-Apache--2.0-blue)
 ![Status](https://img.shields.io/badge/status-pengembangan%20aktif-orange)
 
@@ -21,10 +21,6 @@ terenkripsi di perangkat.
 > adalah build debug untuk pengujian. Beberapa alur (isolasi dua akun,
 > grup tiga mode, lampiran, notifikasi, backup–pulihkan) masih menunggu
 > bukti uji di perangkat sungguhan sebelum dinyatakan beres.
-
-## Unduh Windows - Muse Hub 0.9.36 (Pre-release)
-
-Installer Windows x64 tersedia di [Release v0.9.36](https://github.com/ReyhanClazee/Muse-Hub/releases/tag/v0.9.36). Installer belum code-signed, jadi peringatan SmartScreen bisa muncul. Runtime Windows dan login akun cadangan belum terbukti; pakai akun cadangan dulu, jangan akun utama.
 
 ## Fitur
 

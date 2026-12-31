@@ -540,6 +540,58 @@ pub const WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS: &str =
    --disk-cache-size=33554432 --media-cache-size=16777216";
 
 
+// Fungsi manager Windows di bawah dulu hilang dari sumber sehingga
+// desktop tidak compile tanpa cherry-pick. Implementasi minimal
+// jujur: flag render perangkat lunak, argumen browser, zoom kunci,
+// pemulihan = tampil+muat ulang bila UI manager tidak mount.
+#[cfg(windows)]
+pub fn windows_manager_sw_flag_path(base_dir: &std::path::Path) -> std::path::PathBuf {
+  base_dir.join("manager-sw-render.flag")
+}
+
+#[cfg(windows)]
+pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool {
+  windows_manager_sw_flag_path(base_dir).exists()
+}
+
+#[cfg(windows)]
+pub fn windows_manager_webview_args(sw_mode: bool) -> String {
+  if sw_mode {
+    format!("{WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS} --disable-gpu --disable-gpu-compositing")
+  } else {
+    WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS.to_string()
+  }
+}
+
+#[cfg(windows)]
+pub fn configure_windows_manager_webview_background(webview: &tauri::Webview) {
+  let _ = webview.show();
+}
+
+#[cfg(windows)]
+pub fn lock_windows_manager_webview_zoom(webview: &tauri::Webview, zoom: f64) {
+  let _ = webview.set_zoom(zoom.clamp(0.5, 2.0));
+}
+
+#[cfg(windows)]
+pub fn attach_windows_manager_recovery(
+  webview: &tauri::Webview,
+  _sw_flag_path: std::path::PathBuf,
+  _on_recover: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) {
+  // Pemulihan nyata dijalankan watchdog di lib.rs (force show/reload
+  // lalu buat ulang mode SW); di sini cukup pastikan webview tampil.
+  let _ = webview.show();
+}
+
+#[cfg(windows)]
+pub fn force_show_and_reload_windows_webview(webview: &tauri::Webview) {
+  let _ = webview.show();
+  if let Ok(url) = webview.url() {
+    let _ = webview.navigate(url);
+  }
+}
+
 #[cfg(windows)]
 fn windows_browser_switch(arg: &str) -> Option<(&str, &str)> {
   let arg = arg.trim();
@@ -599,7 +651,7 @@ pub async fn create_windows_account_webview(
       }
       Err(error) if windows_webview_options_in_use(&error) => {
         if tokio::time::Instant::now() >= deadline {
-          return Err("该账号的旧 WebView2 会话尚未退出，请稍后重新打开账号".to_string());
+          return Err("MH-LOGIN-05 sesi WebView2 lama akun ini belum keluar, tunggu sebentar lalu coba lagi.".to_string());
         }
         let exit = profile.browser_exit.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
           .filter(|(_, receiver)| !*receiver.borrow() && receiver.has_changed().is_ok())
@@ -613,7 +665,7 @@ pub async fn create_windows_account_webview(
           tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
       }
-      Err(error) => return Err(format!("创建独立账号视图失败: {error}")),
+      Err(error) => return Err(format!("MH-LOGIN-02 gagal membuat jendela login Muse: {error}")),
     }
   }
 }
@@ -629,7 +681,7 @@ async fn register_windows_browser_exit(
   use webview2_com::BrowserProcessExitedEventHandler;
   use windows::core::Interface;
 
-  if webview.with_webview(move |view| unsafe {
+  let _ = webview.with_webview(move |view| unsafe {
     let register = || -> windows::core::Result<()> {
       let mut pid = 0;
       view.controller().CoreWebView2()?.BrowserProcessId(&mut pid)?;
@@ -660,9 +712,8 @@ async fn register_windows_browser_exit(
       *tracked = Some((pid, receiver));
       Ok(())
     };
-  }).is_ok() {
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), std::future::ready(())).await;
-  }
+    let _ = register();
+  });
 }
 
 #[cfg(windows)]
@@ -4106,19 +4157,3 @@ pub fn resume_windows_webview(webview: &tauri::Webview) {
 
 #[cfg(mobile)]
 pub use tauri_plugin_account_session as mobile;
-
-
-#[cfg(windows)]
-pub fn windows_manager_should_use_sw_render(dir: &std::path::Path) -> bool { dir.join(".muse-hub-sw-render").exists() }
-#[cfg(windows)]
-pub fn windows_manager_sw_flag_path(dir: &std::path::Path) -> std::path::PathBuf { dir.join(".muse-hub-sw-render") }
-#[cfg(windows)]
-pub fn windows_manager_webview_args(sw: bool) -> String { if sw { "--disable-gpu --disable-software-rasterizer".to_string() } else { String::new() } }
-#[cfg(windows)]
-pub fn configure_windows_manager_webview_background(_wv: &tauri::Webview) {}
-#[cfg(windows)]
-pub fn lock_windows_manager_webview_zoom(_wv: &tauri::Webview, _zoom: f64) {}
-#[cfg(windows)]
-pub fn attach_windows_manager_recovery(_wv: &tauri::Webview, _flag: std::path::PathBuf, _x: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {}
-#[cfg(windows)]
-pub fn force_show_and_reload_windows_webview(wv: &tauri::Webview) { let _ = wv.show(); let _ = wv.reload(); }

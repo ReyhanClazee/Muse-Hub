@@ -1,7 +1,7 @@
 use crate::group_transport;
 use crate::group_transport::ResolvedMemberTransport;
 use crate::platform::{self, current_platform_name};
-use crate::providers::{all_provider_infos, classify_top_level_url, is_verified_callback_origin, resolve_provider, NavigationDecision, ProviderId, ProviderInfo, ProviderSpec};
+use crate::providers::{all_provider_infos, classify_top_level_url, is_verified_callback_origin, muse_site_adapter, resolve_provider, NavigationDecision, ProviderId, ProviderInfo, ProviderSpec, SiteAdapterConfig};
 use crate::storage::GroupChatMessage;
 use crate::storage::GroupThreadBinding;
 use crate::storage::DirectApprovalOption;
@@ -1084,7 +1084,6 @@ pub(crate) async fn auto_resolve_protocol_approvals(
 }
 
 impl SessionManager {
-  #[cfg(desktop)] pub fn register_desktop_stop_shortcut(_app: &tauri::AppHandle) {}
   pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -2562,6 +2561,13 @@ impl SessionManager {
 
 
   #[cfg(desktop)]
+  pub fn register_desktop_stop_shortcut(_app: &AppHandle) {
+    // Shortcut global Stop belum diimplementasikan; tombol Stop di
+    // UI grup adalah jalur berhenti yang nyata. Fungsi ini ada agar
+    // pemanggil startup desktop compile tanpa mengklaim fitur palsu.
+  }
+
+  #[cfg(desktop)]
   async fn apply_global_shortcut_on(app: &AppHandle, shortcut: &str) -> Result<bool, String> {
     let trimmed = shortcut.trim().to_string();
     let app_handle = app.clone();
@@ -3497,7 +3503,8 @@ impl SessionManager {
     if let Some(wv) = app.get_webview(&entry.webview_label) {
       #[cfg(windows)]
       platform::resume_windows_webview(&wv);
-      let sync_js = format!("window.__musehubAutoApprove = {};",
+      let sync_js = format!(
+        "(() => {{ try {{ window.__musehubAutoApprove = {}; if (typeof window.__musehubSyncAutoApproveWatcher === 'function') window.__musehubSyncAutoApproveWatcher(); if (window.__musehubAutoApprove && typeof window.__musehubScanAutoApprove === 'function') window.__musehubScanAutoApprove(); }} catch (_) {{}} }})()",
         if auto_approve { "true" } else { "false" }
       );
       let _ = wv.eval(&sync_js);
@@ -3649,9 +3656,9 @@ impl SessionManager {
               size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
             });
           }
-          // 0.9.36: show() di luar cache bounds — bounds sama bukan
+          // show() di luar cache bounds — bounds sama bukan
           // berarti webview sedang terlihat.
-        let _ = wv.show();
+          let _ = wv.show();
         }
       } else if keep_group_offscreen_win {
         Self::resume_warm_entry_if_needed(app, entry, auto_approve);

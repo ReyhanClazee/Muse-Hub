@@ -53,6 +53,42 @@ pub struct ProviderSpec {
   pub protocol_cookie_hosts: Vec<String>,
 }
 
+/// Selektor DOM situs Muse untuk jalur webview grup desktop.
+/// Dulu hilang dari sumber (desktop tidak compile); selektor generik
+/// textarea/contenteditable + aria-label, bukan provider lain.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAdapterConfig {
+  pub composer_selectors: Vec<String>,
+  pub send_button_selectors: Vec<String>,
+  pub stop_button_selectors: Vec<String>,
+  pub new_chat_selectors: Vec<String>,
+  pub message_list_selectors: Vec<String>,
+  pub assistant_message_selectors: Vec<String>,
+  pub transient_status_words: Vec<String>,
+  pub chat_api_patterns: Vec<String>,
+  pub thread_url_patterns: Vec<String>,
+  pub prefer_enter_submit: bool,
+  pub async_agent: bool,
+}
+
+pub fn muse_site_adapter() -> SiteAdapterConfig {
+  let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+  SiteAdapterConfig {
+    composer_selectors: v(&["textarea", "[contenteditable='true']", "[role='textbox']"]),
+    send_button_selectors: v(&["button[aria-label*='Send' i]", "button[aria-label*='Kirim' i]", "button[type='submit']"]),
+    stop_button_selectors: v(&["button[aria-label*='Stop' i]", "button[aria-label*='Berhenti' i]"]),
+    new_chat_selectors: v(&["a[href='/']", "button[aria-label*='New chat' i]", "button[aria-label*='Obrolan baru' i]"]),
+    message_list_selectors: v(&["main", "[role='log']"]),
+    assistant_message_selectors: v(&["[data-message-author-role='assistant']", "article"]),
+    transient_status_words: v(&["Thinking", "Preparing a reply", "Berpikir", "Menyiapkan balasan"]),
+    chat_api_patterns: v(&["/api/"]),
+    thread_url_patterns: Vec::new(),
+    prefer_enter_submit: true,
+    async_agent: false,
+  }
+}
+
 impl ProviderSpec {
   pub fn cookie_hosts(&self) -> Vec<String> {
     self.protocol_cookie_hosts.clone()

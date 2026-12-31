@@ -352,7 +352,15 @@ const ERR_MSG: Record<string, string> = {
   "MH-KUOTA-01": "Kuota belum bisa disinkronkan. Data terakhir tetap ditampilkan.",
   "MH-KUOTA-02": "Belum ada akun terhubung untuk disinkronkan kuotanya.",
   "MH-KUOTA-03": "Sinkronisasi kuota masih berjalan. Tunggu sebentar lalu coba lagi.",
-  "MH-LOGIN-01": "Jendela login Muse gagal dibuka. Periksa koneksi lalu coba lagi.",
+  "MH-LOGIN-01": "Jendela login Muse gagal dibuka tanpa keterangan dari backend. Tutup lalu buka lagi aplikasinya, lalu coba lagi.",
+  "MH-LOGIN-02": "Jendela login Muse gagal dibuat di perangkat ini. Tutup lalu buka lagi aplikasinya, lalu coba lagi.",
+  "MH-LOGIN-03": "Profil akun tidak terikat aman, login diblokir agar tidak tertukar akun. Tutup lalu buka lagi aplikasinya.",
+  "MH-LOGIN-04": "Halaman login Muse gagal dibuka. Periksa koneksi lalu coba lagi.",
+  "MH-LOGIN-05": "Sesi lama akun ini belum keluar. Tunggu sebentar lalu coba lagi.",
+  "MH-LOGIN-06": "Jendela login Muse tidak pernah dibuat. Coba lagi dari tombol Login lagi.",
+  "MH-LOGIN-07": "Profil akun ini masih dibersihkan sesudah logout. Tunggu sebentar lalu coba lagi.",
+  "MH-LOGIN-08": "Akun tidak ditemukan di penyimpanan lokal.",
+  "MH-LOGIN-09": "Folder profil akun tidak bisa dibuat. Periksa ruang penyimpanan lalu coba lagi.",
 };
 const errText = (e: unknown): string => {
   const c = errorCode(e);
@@ -438,7 +446,14 @@ const sleepMs = (ms: number): Promise<void> =>
 function loginFailText(s: Snapshot, uuid: string): string {
   const ae = s.accountErrors?.find((x) => x.uuid === uuid);
   if (ae) return errText(ae.message);
-  const notice = sanitizeNotice(s.notice ?? "") ?? "";
+  // 0.9.37: notice backend berkode MH-LOGIN-xx adalah penyebab
+  // spesifik per jalur; tampilkan pesannya, jangan generik koneksi.
+  const raw = (s.notice ?? "").trim();
+  if (/^MH-LOGIN-\d+\b/.test(raw)) {
+    const clean = sanitizeNotice(raw.replace(/^MH-LOGIN-\d+\s*/, "")) ?? "";
+    return clean ? `${clean} (${errorCode(raw)})` : errText(raw);
+  }
+  const notice = sanitizeNotice(raw) ?? "";
   if (/login|jendela/i.test(notice)) return notice;
   return errText(new Error("MH-LOGIN-01"));
 }
@@ -447,6 +462,7 @@ async function openLogin(uuid: string): Promise<boolean> {
   pendingLoginUuid = uuid;
   loginErrors.delete(uuid);
   const wasLoggedOut = accountBy(uuid)?.authState !== "authenticated";
+  const noticeBefore = snap?.notice ?? null;
   try {
     await withBusy("Membuka Muse\u2026", async () => {
       let s = await invoke<Snapshot>("switch_account",
@@ -454,6 +470,9 @@ async function openLogin(uuid: string): Promise<boolean> {
       applySnapshot(s);
       const deadline = Date.now() + 25_000;
       while (s.activeAccount?.uuid !== uuid) {
+        if (s.notice !== noticeBefore &&
+            /^MH-LOGIN-\d+\b/.test((s.notice ?? "").trim()))
+          throw new Error(loginFailText(s, uuid));
         if (s.switchingAccount?.uuid !== uuid)
           throw new Error(loginFailText(s, uuid));
         if (Date.now() > deadline)

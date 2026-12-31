@@ -732,7 +732,7 @@ impl SessionManager {
         }
         if locked.store.pending_cleanup.contains(&key) {
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
-          locked.notice = Some("该账号正在清理本地资料，请稍后重试或重新创建".to_string());
+          locked.notice = Some("MH-LOGIN-07 profil akun ini masih dibersihkan sesudah logout, tunggu sebentar lalu coba lagi.".to_string());
           DesktopSwitchPlan::Abort(Self::snapshot_from_locked(&locked))
         } else {
           let Some(acc) = locked
@@ -743,7 +743,7 @@ impl SessionManager {
             .cloned()
           else {
             self.hide_foreground_slot(app, next_seq, &mut locked).await;
-            locked.notice = Some("账号归属核对失败，已回到管理页".to_string());
+            locked.notice = Some("MH-LOGIN-08 akun tidak ditemukan di penyimpanan lokal, kembali ke halaman akun.".to_string());
             return Ok(Self::snapshot_from_locked(&locked));
           };
 
@@ -1000,7 +1000,7 @@ impl SessionManager {
         }
         if locked.store.pending_cleanup.contains(&key) {
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
-          locked.notice = Some("该账号正在清理本地资料，请稍后重试或重新创建".to_string());
+          locked.notice = Some("MH-LOGIN-07 profil akun ini masih dibersihkan sesudah logout, tunggu sebentar lalu coba lagi.".to_string());
           return Ok(Self::snapshot_from_locked(&locked));
         }
         let Some(acc) = locked
@@ -1011,7 +1011,7 @@ impl SessionManager {
           .cloned()
         else {
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
-          locked.notice = Some("账号归属核对失败，已回到管理页".to_string());
+          locked.notice = Some("MH-LOGIN-08 akun tidak ditemukan di penyimpanan lokal, kembali ke halaman akun.".to_string());
           return Ok(Self::snapshot_from_locked(&locked));
         };
         locked.active_group_id = None;
@@ -1590,7 +1590,8 @@ impl SessionManager {
     }
   }
 
-  
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
   pub(super) fn build_desktop_account_webview(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1686,7 +1687,7 @@ impl SessionManager {
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__musehubAutoApprove = {}; window.__musehubProtoEnabled = {};",
+      "window.__musehubAutoApprove = {}; window.__musehubProtoCapture = {};",
       if self.auto_approve.load(Ordering::SeqCst) {
         "true"
       } else {
@@ -1826,7 +1827,8 @@ impl SessionManager {
       let popup_pending_dl = Arc::clone(&pending_for_popup_dl);
       let popup_tz_js = popup_timezone_js.clone();
 
-      let popup_auto_approve_js = format!("window.__musehubAutoApprove = {};",
+      let popup_auto_approve_js = format!(
+        "window.__musehubAutoApprove = {};",
         if mgr_for_popup.auto_approve.load(Ordering::SeqCst) {
           "true"
         } else {
@@ -1890,12 +1892,8 @@ impl SessionManager {
         if let tauri::webview::PageLoadEvent::Finished = payload.event() {
           if let Some(win) = app_popup_load.get_webview_window(&popup_label_for_load) {
             let sync_js = format!(
-              "window.__musehubAutoApprove = {};",
-              if mgr_popup_load.auto_approve.load(Ordering::SeqCst) {
-                "true"
-              } else {
-                "false"
-              }
+              "(() => {{ try {{ window.__musehubAutoApprove = {}; if (typeof window.__musehubSyncAutoApproveWatcher === 'function') window.__musehubSyncAutoApproveWatcher(); if (window.__musehubAutoApprove && typeof window.__musehubScanAutoApprove === 'function') window.__musehubScanAutoApprove(); }} catch (_) {{}} }})()",
+              if mgr_popup_load.auto_approve.load(Ordering::SeqCst) { "true" } else { "false" }
             );
             let _ = win.eval(&sync_js);
           }
@@ -2002,20 +2000,17 @@ impl SessionManager {
       }
       match payload.event() {
         tauri::webview::PageLoadEvent::Started => {
-          if true {
+          if handle_page_load {
             load_gen_for_load.fetch_add(1, Ordering::SeqCst);
           }
         }
         tauri::webview::PageLoadEvent::Finished => {
-          let sync_auto_js = format!("window.__musehubAutoApprove = {};",
-            if mgr_for_load.auto_approve.load(Ordering::SeqCst) {
-              "true"
-            } else {
-              "false"
-            }
+          let sync_auto_js = format!(
+            "(() => {{ try {{ window.__musehubAutoApprove = {}; if (typeof window.__musehubSyncAutoApproveWatcher === 'function') window.__musehubSyncAutoApproveWatcher(); if (window.__musehubAutoApprove && typeof window.__musehubScanAutoApprove === 'function') window.__musehubScanAutoApprove(); }} catch (_) {{}} }})()",
+            if mgr_for_load.auto_approve.load(Ordering::SeqCst) { "true" } else { "false" }
           );
           let _ = wv.eval(&sync_auto_js);
-          if false {
+          if !handle_page_load {
             return;
           }
           let expected_gen = load_gen_for_load.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2056,7 +2051,6 @@ impl SessionManager {
       builder = builder.data_directory(profile_dir.to_path_buf());
     }
 
-    #[cfg(not(target_os = "macos"))]
     builder
   }
 
@@ -2092,7 +2086,7 @@ impl SessionManager {
     };
     let window = app
       .get_window("main")
-      .ok_or_else(|| "Jendela utama Muse Hub tidak ditemukan.".to_string())?;
+      .ok_or_else(|| "MH-LOGIN-02 jendela utama Muse Hub tidak ditemukan.".to_string())?;
     let (position, size) = Self::initial_hidden_child_rect(&window);
     let build = || {
       Ok(self.build_desktop_account_webview(
@@ -2116,7 +2110,7 @@ impl SessionManager {
     #[cfg(not(windows))]
     let webview = window
       .add_child(build()?, position, size)
-      .map_err(|err| format!("Gagal membuat jendela akun Muse: {err}"))?;
+      .map_err(|err| format!("MH-LOGIN-02 gagal membuat jendela login Muse: {err}"))?;
     // Sembunyi hanya sampai paint_ready/watchdog menampilkan di
     // rect foreground; jangan biarkan login tampil setengah jadi.
     let _ = webview.hide();
@@ -2193,7 +2187,7 @@ impl SessionManager {
           locked.active_slot = None;
           mgr.active_view_id.store(0, Ordering::SeqCst);
           locked.notice = Some(
-            "Jendela login Muse gagal dibuka. Periksa koneksi lalu coba lagi dari tombol Login lagi."
+            "MH-LOGIN-06 jendela login Muse tidak pernah dibuat dalam 12 detik, coba lagi dari tombol Login lagi."
               .to_string(),
           );
           Self::apply_desktop_layout_locked(&app, &locked);
@@ -2362,10 +2356,15 @@ impl SessionManager {
       let timezone = account.timezone.clone();
       let uuid = Uuid::parse_str(&key.uuid).map_err(|err| format!("非法 UUID: {err}"))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (String::new(), timezone, Uuid::parse_str(&key.uuid).unwrap_or_default(), profile_dir, String::new())
+      let entry_url_str = pending_url
+        .clone()
+        .unwrap_or_else(|| spec.info.entry_url.clone());
+      (pending_url, timezone, uuid, profile_dir, entry_url_str)
     };
 
-    platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
+    platform::verify_desktop_profile_binding(webview, uuid, &profile_dir)
+      .await
+      .map_err(|err| format!("MH-LOGIN-03 profil akun tidak terikat aman, login diblokir agar tidak tertukar akun: {err}"))?;
     #[cfg(target_os = "macos")]
     platform::hydrate_macos13_webview_cookies(app, webview, uuid, true).await;
     #[cfg(any(windows, target_os = "linux"))]
@@ -2375,7 +2374,9 @@ impl SessionManager {
     #[cfg(windows)]
     platform::resume_windows_webview(webview);
     #[cfg(windows)]
-    platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
+    // Zona waktu bukan syarat login: gagal di sini tidak boleh
+    // menggagalkan jendela login (0.9.37).
+    let _ = platform::configure_windows_timezone(webview, timezone.as_deref()).await;
     #[cfg(not(windows))]
     let _ = timezone;
     #[cfg(target_os = "macos")]
@@ -2385,11 +2386,9 @@ impl SessionManager {
       };
       platform::configure_macos_navigation_delegate(webview, on_failed).await?;
     }
-    #[cfg(windows)]
-
     let entry_url: Url = entry_url_str
       .parse()
-      .map_err(|err| format!("服务入口地址错误: {err}"))?;
+      .map_err(|err| format!("MH-LOGIN-04 alamat masuk Muse tidak valid: {err}"))?;
     {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
@@ -2400,7 +2399,7 @@ impl SessionManager {
         return Ok(());
       }
     }
-    webview.navigate(entry_url.clone()).map_err(|err| format!("导航到服务入口失败: {err}"))?;
+    webview.navigate(entry_url.clone()).map_err(|err| format!("MH-LOGIN-04 gagal membuka halaman login Muse: {err}"))?;
 
     self.spawn_fg_early_paint_probe(
       app.clone(),
@@ -2436,7 +2435,7 @@ impl SessionManager {
     #[cfg(not(windows))]
     let _ = is_cold_start;
 
-    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
+    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("MH-LOGIN-09 folder profil akun tidak bisa dibuat: {e}"))?;
 
     let webview_label = format!("account-{view_instance_id}");
     let alive_flag = Arc::new(AtomicBool::new(true));
@@ -2454,6 +2453,7 @@ impl SessionManager {
       if let Some(entry) = locked.warm_pool.remove(&key) {
         Self::close_warm_entry(app, entry);
       }
+      locked.notice = None;
       locked.active_slot = Some(ActiveSessionSlot {
         account_key: key.clone(),
         view_instance_id,
@@ -3737,7 +3737,9 @@ impl SessionManager {
 
     let (position, size) = Self::initial_hidden_child_rect(&window);
     #[cfg(windows)]
-    let temp_wv = platform::create_windows_account_webview(&window, &profile_dir, position, size, || Ok(build())).await;
+    let temp_wv = platform::create_windows_account_webview(&window, &profile_dir, position, size, || {
+      Ok(build())
+    }).await;
     #[cfg(not(windows))]
     let temp_wv = window.add_child(build(), position, size);
     let Ok(temp_wv) = temp_wv else {

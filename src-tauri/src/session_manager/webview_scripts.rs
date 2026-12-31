@@ -1,4 +1,3 @@
-#[derive(Clone,Debug,Default,serde::Serialize)] #[serde(rename_all="camelCase")] pub(super) struct SiteAdapterConfig { pub new_chat_selectors: Vec<String>, pub composer_selectors: Vec<String>, pub assistant_message_selectors: Vec<String>, pub message_list_selectors: Vec<String>, pub send_button_selectors: Vec<String>, pub stop_button_selectors: Vec<String>, pub transient_status_words: Vec<String>, pub chat_api_patterns: Vec<String>, pub async_agent: bool, #[serde(skip)] pub thread_url_patterns: Vec<String> }
 #[cfg(desktop)]
 use super::*;
 
@@ -2480,7 +2479,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
 
 #[cfg(desktop)]
 pub(super) fn build_new_chat_click_js(adapter: &SiteAdapterConfig) -> String {
-  let adapter_json = serde_json::to_string(&SiteAdapterConfig::default()).unwrap_or_else(|_| "{}".to_string());
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   r#"(() => {
   try {
     const adapter = __ADAPTER__;
@@ -2507,7 +2506,7 @@ pub(super) fn build_new_chat_click_js(adapter: &SiteAdapterConfig) -> String {
 
 #[cfg(desktop)]
 pub(super) fn build_group_attach_file_js(adapter: &SiteAdapterConfig, attachment: &GroupAttachment) -> String {
-  let adapter_json = serde_json::to_string(&SiteAdapterConfig::default()).unwrap_or_else(|_| "{}".to_string());
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let name_json = serde_json::to_string(&attachment.filename).unwrap_or_else(|_| "\"draft.md\"".to_string());
   let mime_json = serde_json::to_string(&attachment.mime_type).unwrap_or_else(|_| "\"text/markdown\"".to_string());
   let content_json = serde_json::to_string(&attachment.content).unwrap_or_else(|_| "\"\"".to_string());
@@ -2649,9 +2648,10 @@ pub(super) fn build_group_attach_file_js(adapter: &SiteAdapterConfig, attachment
 
 #[cfg(desktop)]
 pub(super) fn build_group_attach_binary_files_js(
+  adapter: &SiteAdapterConfig,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
 ) -> String {
-  let adapter_json = serde_json::to_string(&SiteAdapterConfig::default()).unwrap_or_else(|_| "{}".to_string());
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let files_val: Vec<serde_json::Value> = attachments
     .iter()
     .map(|att| {
@@ -2822,14 +2822,15 @@ pub(super) fn build_group_attach_binary_files_js(
 
 #[cfg(desktop)]
 pub(super) fn build_group_attach_binary_file_js(
+  adapter: &SiteAdapterConfig,
   attachment: &crate::protocol_client::DirectUploadAttachment,
 ) -> String {
-  build_group_attach_binary_files_js(std::slice::from_ref(attachment))
+  build_group_attach_binary_files_js(adapter, std::slice::from_ref(attachment))
 }
 
 #[cfg(desktop)]
 pub(super) fn build_group_check_attached_js(adapter: &SiteAdapterConfig, filename: &str) -> String {
-  let adapter_json = serde_json::to_string(&SiteAdapterConfig::default()).unwrap_or_else(|_| "{}".to_string());
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let name_json = serde_json::to_string(filename).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
@@ -2875,7 +2876,7 @@ pub(super) fn build_group_check_attached_js(adapter: &SiteAdapterConfig, filenam
 
 #[cfg(desktop)]
 pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &str) -> String {
-  let adapter_json = serde_json::to_string(&SiteAdapterConfig::default()).unwrap_or_else(|_| "{}".to_string());
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let job_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string());
   let prompt_json = serde_json::to_string(prompt_text).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
@@ -3418,7 +3419,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
 
 #[cfg(desktop)]
 pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
-  let adapter_json = serde_json::to_string(&SiteAdapterConfig::default()).unwrap_or_else(|_| "{}".to_string());
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let job_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
@@ -4455,10 +4456,11 @@ pub(super) fn build_webview_interaction_js(
 
 #[cfg(desktop)]
 pub(super) fn build_group_sync_latest_js(
+  adapter: &SiteAdapterConfig,
   raw_user_content: &str,
   match_original: bool,
 ) -> String {
-  let adapter_json = serde_json::to_string(&SiteAdapterConfig::default()).unwrap_or_else(|_| "{}".to_string());
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let query_json = serde_json::to_string(raw_user_content).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
