@@ -751,6 +751,24 @@ impl SessionManager {
           locked.selected_provider_id = key.provider_id.clone();
           locked.notice = None;
           locked.prewarm_failed.remove(&key);
+          // 0.9.38: akun Muse yang sudah login dibuka ke chat
+          // bawaan, bukan web nempel. Pengecualian: URL jaringan
+          // yang memang diminta dibuka di webview.
+          let acc = if acc.provider_id.is_muse()
+            && acc.auth_state == AuthState::Authenticated
+            && !acc.lightweight_chat
+            && !locked.pending_open_urls.contains_key(&key)
+          {
+            if let Some(a) = locked.store.accounts.iter_mut()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            {
+              a.lightweight_chat = true;
+            }
+            locked.persist_metadata().ok();
+            let mut a = acc.clone();
+            a.lightweight_chat = true;
+            a
+          } else { acc };
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
           if Self::uses_native_direct_stage(&acc) {
             if let Some(entry) = locked.warm_pool.remove(&key) {
@@ -4545,6 +4563,12 @@ impl SessionManager {
 
     if target.auth_state != AuthState::Authenticated {
       target.auth_state = AuthState::Authenticated;
+      // 0.9.38: login terbukti -> chat bawaan Muse Hub, webview
+      // hanya untuk login. Mode native menyembunyikan webview
+      // foreground (layout) tanpa menutup sesi/profile.
+      if key.provider_id.is_muse() {
+        target.lightweight_chat = true;
+      }
       if !suppressed_by_recent_sync || target.auth_updated_at_ms == 0 {
         target.auth_updated_at_ms = now_ms();
       }
@@ -4720,6 +4744,11 @@ impl SessionManager {
     };
 
     if became_authenticated {
+      #[cfg(desktop)]
+      {
+        let locked = self.inner.lock().await;
+        Self::apply_desktop_layout_locked(app, &locked);
+      }
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
       let pdir = {
         let locked = self.inner.lock().await;

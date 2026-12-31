@@ -412,7 +412,17 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.36"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.38"/);
+// 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
+// (bukan Logout), probe identitas backend tidak throw.
+for (const label of ["Terhubung", "Belum login", "chatPribadi"])
+  assert.ok(mainSrc.includes(label), label);
+assert.doesNotMatch(mainSrc, /"Logout" : "Belum diketahui"/);
+const probeSrc = readFileSync("src-tauri/src/session_manager/webview_scripts.rs", "utf8");
+for (const label of ["const typed =", "const acMuse =", "const pendingHotkey ="])
+  assert.ok(probeSrc.includes(label), label);
+const lifeSrc = readFileSync("src-tauri/src/session_manager/webview_lifecycle.rs", "utf8");
+assert.match(lifeSrc, /target\.lightweight_chat = true/);
 // 0.9.36: login tunggu status eksplisit, banner Coba lagi, refresh
 // muter+aria-busy, detail akun kecil.
 for (const label of ["switchingAccount", "openLogin", "loginErrorHtml",

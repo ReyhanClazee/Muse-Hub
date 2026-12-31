@@ -1708,6 +1708,17 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     });
     try {
     } catch (_) {}
+    // 0.9.38: variabel probe yang hilang karena mutilasi lama —
+    // tanpa ini probe selalu throw, auth tidak pernah terdeteksi,
+    // status macet Logout dan webview login tidak pernah diganti
+    // chat bawaan.
+    const typed = String(window.__musehubTypedIdentity || '').trim();
+    const phone = '';
+    const ac = window.__musehubAuthCheck || null;
+    const acMuse = ac;
+    const providerMeta = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
+    const pendingHotkey = (typeof window.__musehubPendingHotkey === 'number')
+      ? window.__musehubPendingHotkey : null;
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
     const isPrimary =

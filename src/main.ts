@@ -28,7 +28,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.36";
+const APP_VERSION = "0.9.38";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -656,8 +656,8 @@ function deskAvatarHtml(a: Account, cls = ""): string {
     img ? `<img src="${esc(img)}" alt="" />` : animalSvg(AVATAR_ANIMALS[i])}</span>`;
 }
 const deskStatus = (a: Account): string =>
-  isWorking(a) ? "Bekerja" : a.authState === "authenticated" ? "Siap"
-  : a.authState === "logged_out" ? "Logout" : "Belum diketahui";
+  isWorking(a) ? "Sedang bekerja" : a.authState === "authenticated" ? "Terhubung"
+  : a.authState === "logged_out" ? "Belum login" : "Status belum diketahui";
 const logoHtml = (cls = ""): string =>
   `<div class="logo ${cls}" aria-hidden="true"><i></i><i></i></div>`;
 const emptyHtml = (icon: IconName, judul: string, isi: string, tombol = ""): string =>
@@ -3072,7 +3072,12 @@ function applySnapshot(next: Snapshot): boolean {
     if (before && before !== "authenticated" && a.authState === "authenticated" &&
         (pendingLoginUuid === a.uuid || before !== "unknown")) {
       toast(`Login berhasil — ${a.alias} terhubung.`);
-      if (pendingLoginUuid === a.uuid) pendingLoginUuid = "";
+      if (pendingLoginUuid === a.uuid) {
+        pendingLoginUuid = "";
+        // 0.9.38: sesudah login chat bawaan tampil, webview login
+        // disembunyikan backend (mode native).
+        screen = { name: "chatPribadi", uuid: a.uuid };
+      }
     }
     prevAuth.set(a.uuid, a.authState);
   }
