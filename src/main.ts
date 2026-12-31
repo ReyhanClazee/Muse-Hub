@@ -17,10 +17,15 @@ import {
   skillInstallMessage, skillRemoveMessage, activityClass,
   computerKindLabel, computerDetailError, computerStatusLabel,
   bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
+  expiryLabel, extensionConnLabel, pairingCodeError,
+  normalizePairingRequests, normalizeRemoteSessions, normalizePairingCode,
+  type PairingRequest,
   backupJadwalLabel, secTimeLabel, appendTranscript, speechErrorLabel,
+  filterAccounts, filterNotes, noteError, NOTE_MAX_BODY, NOTE_MAX_TITLE,
+  filterPalette, paletteNextIndex, backupAutoLabel,
 } from "./chat_logic";
 
-const APP_VERSION = "0.9.31";
+const APP_VERSION = "0.9.34";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -92,7 +97,8 @@ type Screen =
   | { name: "detailAkun"; uuid: string } | { name: "chatPribadi"; uuid: string }
   | { name: "buatGrup" } | { name: "chatGrup"; id: string }
   | { name: "broadcast" } | { name: "skill" }
-  | { name: "keamanan" } | { name: "tentang" };
+  | { name: "keamanan" } | { name: "tentang" }
+  | { name: "akunTerhubung" } | { name: "catatan" };
 
 let screen: Screen = { name: "boot" };
 let snap: Snapshot | null = null;
@@ -112,6 +118,14 @@ let akunFilter: "semua" | "terhubung" | "belum" = "semua";
 let akunCari = "";
 let tugasTab: "semua" | "aktif" | "selesai" = "semua";
 let grupCari = "";
+// Tahap 4: akun terhubung, catatan lokal, palet perintah.
+let terhubungCari = "";
+let catatanList: Catatan[] | null = null; // null = belum terbaca backend
+let catatanError = ""; let catatanLoading = false;
+let catatanCari = "";
+let catatanForm: { id: string | null; pin: boolean } | null = null;
+let paletOpen = false; let paletQuery = ""; let paletIndex = 0;
+let paletReturn: { act: string; arg: string; keep: string } | null = null;
 let pinEntry = ""; let lockMsg = ""; let lockShake = false; let lockCountdown = 0; let countdownTimer = 0;
 const drafts = new Map<string, string>();            // teks input per kunci layar
 const draftGen = new Map<string, number>();          // generasi draft chat
@@ -139,7 +153,8 @@ let mentionOpenFor = "";                              // kunci chat yang daftar 
 let formAvatar = ""; let formBg = ""; let formColor = "#3b3fd6";
 let formAnimal = ""; let formBgColor = "";
 let broadcastSelected = new Set<string>();
-let broadcastRun: { at: number; uuids: string[]; prompt: string } | null = null;
+let broadcastRun: { at: number; uuids: string[]; prompt: string;
+  base: Record<string, string> } | null = null;
 let skillAccount = ""; let skillCari = "";
 interface SkillRecord { uuid: string; repo: string; repoUrl: string;
   skill: string; status: string; at: number }
@@ -149,21 +164,39 @@ const saveSkillRecords = (r: SkillRecord[]): void => { lsSet("mh-skill-v1", r); 
 // Keamanan Tahap 3: status nyata dari backend, semua default mati di
 // backend. Null = belum terbaca (saklar nonaktif, tidak dikarang mati).
 interface ComputerUseStatus { enabled: boolean; platformSupported: boolean;
-  pending: { id: string; kind: string; detail: string; createdAt: string }[];
-  audit: { id: string; kind: string; detail: string; decision: string; at: string }[] }
+  pending: { id: string; kind: string; detail: string;
+    createdAt: string | number; expiresAt?: string | number | null }[];
+  audit: { id: string; kind: string; detail: string; decision: string;
+    at: string | number }[] }
 interface ExtensionBridgeStatus { enabled: boolean; listening: boolean;
-  port: number | null; tokenHint: string | null; token?: string | null }
+  port: number | null; tokenHint: string | null; token?: string | null;
+  connected?: boolean | null;
+  lastHeartbeatAt?: string | number | null;
+  lastSeenAt?: string | number | null }
 interface RemoteAccessStatus { enabled: boolean; listening: boolean;
-  address: string | null; tokenHint?: string | null; token?: string | null }
+  address: string | null; tokenHint?: string | null; token?: string | null;
+  // Kontrak backend Tahap 5 (tahap3.rs persis).
+  scope?: string; pairingCode?: string | null;
+  pairingCodeExpiresAt?: string | number | null;
+  requests?: unknown; sessions?: unknown; activeSession?: boolean | null }
 interface BackupAutoStatus { enabled: boolean; jadwal: "harian" | "mingguan";
-  lastRunAt: string | null; nextRunAt: string | null;
-  history: { at: string; ok: boolean; detail: string }[] }
+  lastRunAt: number | null; nextRunAt: number | null;
+  waitingPassword?: boolean;
+  history: { at: number; ok: boolean; detail: string }[] }
+interface Catatan { id: string; judul: string; isi: string; pin: boolean;
+  createdAt: number; updatedAt: number }
 let cuStatus: ComputerUseStatus | null = null;
 let extStatus: ExtensionBridgeStatus | null = null;
 let remoteStatus: RemoteAccessStatus | null = null;
 let backupStatus: BackupAutoStatus | null = null;
 let secError = ""; let secLoading = false;
 let cuKind = "open_app";
+// Pairing remote Tahap 5: kode hanya di memori; null = belum terbaca/
+// belum dibuat. pairingError = status jujur "belum tersedia" bila
+// command backend belum ada/gagal, panel lain tetap berfungsi.
+let pairingCode: { code: string; expiresAt: string | number | null } | null = null;
+let pairingRequests: PairingRequest[] | null = null;
+let pairingError = "";
 let grupSelected = new Set<string>(); let grupMode = "parallel";
 // overlay
 type Sheet =
@@ -622,6 +655,8 @@ function desktopActiveKey(): string {
     case "tugas": return "aktivitas";
     case "skill": return "skill";
     case "keamanan": return "keamanan";
+    case "akunTerhubung": return "akunterhubung";
+    case "catatan": return "catatan";
     case "pengaturan": case "tentang": return "pengaturan";
     default: return "beranda";
   }
@@ -763,6 +798,12 @@ function deskHeadHtml(): { title: string; sub: string } {
     case "tugas": return { title: "Aktivitas", sub: "Hari ini" };
     case "skill": return { title: "Skill", sub: "Per repo GitHub" };
     case "keamanan": return { title: "Keamanan", sub: "Data lokal" };
+    case "akunTerhubung": return { title: "Akun Terhubung",
+      sub: accounts().length ? `${accounts().filter((a) =>
+        a.authState === "authenticated").length}/${accounts().length} terhubung`
+        : "Belum ada akun" };
+    case "catatan": return { title: "Catatan",
+      sub: "Lokal terenkripsi, tanpa sinkronisasi" };
     case "pengaturan": case "tentang": return { title: "Pengaturan", sub: "" };
     default: return { title: "Muse Hub", sub: "" };
   }
@@ -783,11 +824,16 @@ function desktopShellHtml(inner: string): string {
   return `<div class="desk-shell">
     <header class="desk-top">
       <h2 class="desk-brand">Muse Hub</h2>
-      <button class="desk-btn" disabled aria-disabled="true" title="Kontak — segera">Kontak</button>
+      <button class="desk-btn ${screen.name === "akunTerhubung" ? "on" : ""}"
+        data-act="nav" data-arg="akunTerhubung"
+        aria-current="${screen.name === "akunTerhubung" ? "page" : "false"}">Akun Terhubung</button>
       <button class="desk-btn" disabled aria-disabled="true" title="Proxy — segera">Proxy</button>
-      <button class="desk-btn" disabled aria-disabled="true" title="Catatan — segera">Catatan</button>
+      <button class="desk-btn ${screen.name === "catatan" ? "on" : ""}"
+        data-act="nav" data-arg="catatan"
+        aria-current="${screen.name === "catatan" ? "page" : "false"}">Catatan</button>
       <span class="grow"></span>
-      <button class="desk-btn" disabled aria-disabled="true" title="Perintah Ctrl K — segera">Perintah&nbsp; Ctrl K</button>
+      <button class="desk-btn" data-act="buka-palet" aria-haspopup="dialog"
+        aria-expanded="${paletOpen}" title="Palet perintah (Ctrl K)">Perintah&nbsp; Ctrl K</button>
       ${themeBtn("terang", "sun", "Tema terang")}${themeBtn("gelap", "moon", "Tema gelap")}${themeBtn("sistem", "monitor", "Ikuti sistem")}
       <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="tambahAkun">Masuk</button>
     </header>
@@ -824,29 +870,44 @@ function berandaHtml(): string {
   const bs = berandaSummary(list);
   const avg = bs.avg;
   const working = list.filter(isWorking).length;
-  const approvals = [...list.flatMap((a) => directMsgs(a.uuid)),
-    ...groups().flatMap((g) => g.messages)]
-    .filter((m) => m.status === "waiting_approval").length;
+  // Satu daftar pesan untuk persetujuan/terbaru/grafik: render
+  // Beranda tidak mem-flatMap seluruh riwayat berulang kali.
+  const allMsgs = [...groups().flatMap((g) =>
+      g.messages.map((m) => ({ m, where: g.name }))),
+    ...list.flatMap((a) => directMsgs(a.uuid)
+      .map((m) => ({ m, where: a.alias })))];
+  const approvals = allMsgs
+    .filter((x) => x.m.status === "waiting_approval").length;
   const needLogin = list.find((a) => a.authState !== "authenticated");
-  const resetLabel = list.map((a) => cleanLabel(a.quotaDetail?.planSubtext))
+  // Kuota Beranda persen saja dan hanya akun login: reset + umur
+  // data akun logout tidak ikut dihitung, sama seperti rata-rata.
+  const logged = list.filter((a) => a.authState === "authenticated");
+  const resetLabel = logged.map((a) => cleanLabel(a.quotaDetail?.planSubtext))
     .find((x) => x && /reset|berakhir/i.test(x)) ?? "belum diketahui";
-  const recent = [...groups().flatMap((g) => g.messages.map((m) => ({ m, where: g.name }))),
-    ...list.flatMap((a) => directMsgs(a.uuid).map((m) => ({ m, where: a.alias })))]
+  const recent = allMsgs
     .filter((x) => x.m.createdAtMs && x.m.role !== "user")
     .sort((x, y) => (y.m.createdAtMs ?? 0) - (x.m.createdAtMs ?? 0)).slice(0, 6);
-  const fresh = quotaFreshness(list.map((a) => ({
+  const fresh = quotaFreshness(logged.map((a) => ({
     percent: a.quotaPercent, syncedAtMs: a.quotaSyncedAtMs })), Date.now());
   const syncing = isBusy("kuota");
-  // Grafik 7 hari dari pesan terkirim nyata (bukan token karangan).
-  const days = Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - (6 - i));
-    const t0 = d.getTime(); const t1 = t0 + 86_400_000;
-    const n = [...list.flatMap((a) => directMsgs(a.uuid)),
-      ...groups().flatMap((g) => g.messages)]
-      .filter((m) => m.role === "user" && (m.createdAtMs ?? 0) >= t0 &&
-        (m.createdAtMs ?? 0) < t1).length;
-    return { label: d.toLocaleDateString("id-ID", { weekday: "short" }), n };
+  // Grafik 7 hari dari pesan terkirim nyata (bukan token karangan),
+  // dihitung satu pass atas allMsgs.
+  const dayStarts = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(); d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() - (6 - i)); return d;
   });
+  const dayCounts = dayStarts.map(() => 0);
+  for (const { m } of allMsgs) {
+    if (m.role !== "user" || !m.createdAtMs) continue;
+    const i = dayStarts.findIndex((d, j) => m.createdAtMs! >= d.getTime() &&
+      (j === 6 || m.createdAtMs! < dayStarts[j + 1].getTime()));
+    if (i >= 0 && m.createdAtMs < dayStarts[6].getTime() + 86_400_000)
+      dayCounts[i] += 1;
+  }
+  const days = dayStarts.map((d, i) => ({
+    label: d.toLocaleDateString("id-ID", { weekday: "short" }),
+    n: dayCounts[i],
+  }));
   const maxDay = Math.max(1, ...days.map((d) => d.n));
   const info = (icon: string, label: string, value: string, sub: string): string =>
     `<div class="desk-k desk-r desk-nowrap info-card">
@@ -1026,6 +1087,130 @@ function akunHtml(): string {
           }).join("")}</div>`}
     <p style="margin-top:16px"><button class="btn block" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button></p></div>`,
     "akun");
+}
+
+/* ---------- Akun Terhubung (Tahap 4) ----------
+   Daftar akun nyata dari snapshot saja: status, role, kuota persen.
+   Klik akun terhubung membuka chatnya; belum login membuka detail. */
+function akunTerhubungHtml(): string {
+  const list = filterAccounts(accounts(), terhubungCari, akunFilter);
+  const chip = (id: typeof akunFilter, label: string): string =>
+    `<button class="chip ${akunFilter === id ? "on" : ""}" data-act="akun-filter" data-arg="${id}"
+      aria-pressed="${akunFilter === id}">${label}</button>`;
+  return page(`
+    <div class="topbar mob-only">${backBtn("beranda")}<span class="title">Akun Terhubung</span></div>
+    <div class="desk-r">
+      <h1 class="grow">Akun Terhubung</h1>
+      <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>
+    </div>
+    <p class="sub">Akun Muse yang tersimpan di perangkat ini beserta status dan sisa kuotanya.</p>
+    <div style="margin-top:16px"><input class="search" type="search" placeholder="Cari akun…"
+      data-keep="terhubung-cari" value="${esc(terhubungCari)}" aria-label="Cari akun terhubung" /></div>
+    <div class="chips">${chip("semua", "Semua")}${chip("terhubung", "Terhubung")}${chip("belum", "Belum login")}</div>
+    ${accounts().length === 0
+      ? emptyHtml("user", "Belum ada akun terhubung",
+          "Tambahkan akun Muse pertamamu untuk mulai mengobrol.",
+          `<p style="margin-top:14px"><button class="btn" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button></p>`)
+      : list.length === 0
+        ? emptyHtml("search", "Tidak ada akun yang cocok", "Coba kata kunci atau filter lain.")
+        : `<div class="stack">${list.map((a) => {
+            const st = statusOf(a); const err = accountError(a.uuid);
+            const pct = a.quotaPercent != null ? clampPercent(a.quotaPercent) : null;
+            const act = a.authState === "authenticated" ? "chat-akun" : "detail-akun";
+            return `<button class="list-item" data-act="${act}" data-arg="${esc(a.uuid)}"
+              aria-label="${esc(a.alias)} — ${esc(st.label)}${a.authState === "authenticated" ? ", buka chat" : ", buka detail"}">
+              ${deskAvatarHtml(a)}
+              <span class="grow"><span class="name ellipsis" style="display:block">${esc(a.alias)}</span>
+              <span class="muted small ellipsis" style="display:block">${esc(
+                [st.label, a.role].filter(Boolean).join(" · "))}</span>
+              ${pct != null ? `<span class="desk-bar" role="img" aria-label="Sisa kuota ${pct}%"><i style="width:${pct}%"></i></span>` : ""}
+              <span class="muted small ellipsis" style="display:block">${esc(quotaLabel(a))}</span>
+              ${err ? `<span class="small" style="color:var(--danger);display:block">${esc(err)}</span>` : ""}</span>
+              ${quotaWarn(a) ? `<span class="badge warn">Kuota hampir habis</span>` : ""}
+              <span class="dot ${st.cls}" aria-hidden="true"></span>
+              <span class="status-txt">${esc(st.label)}</span></button>`;
+          }).join("")}</div>`}`);
+}
+
+/* ---------- Catatan lokal (Tahap 4) ----------
+   CRUD + cari + pin. Isi disimpan backend terenkripsi AES-GCM kunci
+   aplikasi di perangkat ini; tidak disinkronkan ke mana pun. */
+async function loadCatatan(): Promise<void> {
+  if (catatanLoading) return;
+  catatanLoading = true; render();
+  try {
+    catatanList = await withTimeout(invoke<Catatan[]>("catatan_list"), 15_000);
+    catatanError = "";
+  } catch (e) {
+    catatanError = `Catatan belum bisa dibaca dari backend. ${errText(e)}`;
+  }
+  catatanLoading = false; render();
+}
+function catatanHtml(): string {
+  const busy = isBusy("catatan") || catatanLoading;
+  const shown = catatanList ? filterNotes(catatanList, catatanCari) : [];
+  const form = catatanForm ? `
+    <section class="desk-k desk-col" aria-label="${catatanForm.id ? "Edit catatan" : "Catatan baru"}">
+      <div class="field" style="margin:0"><label for="catatan-judul">Judul</label>
+        <input id="catatan-judul" type="text" data-keep="catatan-judul"
+          maxlength="${NOTE_MAX_TITLE}" autocomplete="off"
+          value="${esc(drafts.get("catatan-judul") ?? "")}" /></div>
+      <div class="field" style="margin:0"><label for="catatan-isi">Isi</label>
+        <textarea id="catatan-isi" data-keep="catatan-isi" rows="6"
+          maxlength="${NOTE_MAX_BODY}">${esc(drafts.get("catatan-isi") ?? "")}</textarea>
+        <p class="hint">${(drafts.get("catatan-isi") ?? "").length.toLocaleString("id-ID")} / ${NOTE_MAX_BODY.toLocaleString("id-ID")} karakter</p></div>
+      <div class="desk-r">
+        <button class="desk-btn ${catatanForm.pin ? "on" : ""}" data-act="catatan-form-pin"
+          aria-pressed="${catatanForm.pin}">${catatanForm.pin ? "Disematkan" : "Sematkan"}</button>
+        <span class="grow"></span>
+        <button class="desk-btn" data-act="catatan-batal" ${busy ? "disabled" : ""}>Batal</button>
+        <button class="desk-btn desk-btn-blue" data-act="catatan-simpan" ${busy ? "disabled" : ""}>
+          ${isBusy("catatan") ? esc(busyText("catatan")) : "Simpan catatan"}</button>
+      </div>
+    </section>` : "";
+  return page(`
+    <div class="topbar mob-only">${backBtn("beranda")}<span class="title">Catatan</span></div>
+    <div class="desk-r">
+      <h1 class="grow">Catatan</h1>
+      <button class="desk-btn desk-btn-blue" data-act="catatan-baru"
+        ${busy || catatanList === null ? "disabled" : ""}>+ Catatan baru</button>
+    </div>
+    <p class="sub">Tersimpan terenkripsi di perangkat ini. Tidak disinkronkan ke akun atau cloud mana pun.</p>
+    <div style="margin-top:16px"><input class="search" type="search" placeholder="Cari catatan…"
+      data-keep="catatan-cari" value="${esc(catatanCari)}" aria-label="Cari catatan" /></div>
+    <div style="margin-top:16px" class="stack">
+    ${form}
+    ${catatanError ? `<div class="banner err" role="alert">${esc(catatanError)}
+        <button class="btn soft sm" data-act="catatan-muat-ulang" ${busy ? "disabled" : ""}>Muat ulang</button></div>` : ""}
+    ${catatanList === null
+      ? (catatanLoading ? `<p class="sub" role="status">Memuat catatan…</p>`
+         : catatanError ? "" : `<p class="sub">Catatan belum terbaca.</p>
+           <p><button class="btn soft" data-act="catatan-muat-ulang">Muat catatan</button></p>`)
+      : catatanList.length === 0
+        ? (catatanForm ? "" : emptyHtml("file", "Belum ada catatan",
+            "Buat catatan pertamamu — tersimpan terenkripsi di perangkat ini.",
+            `<p style="margin-top:14px"><button class="btn" data-act="catatan-baru">${ico("plus")} Catatan baru</button></p>`))
+        : shown.length === 0
+          ? emptyHtml("search", "Tidak ada catatan yang cocok", "Coba kata kunci lain.")
+          : shown.map((n) => `
+            <article class="desk-k desk-col" aria-label="Catatan ${esc(n.judul || "tanpa judul")}">
+              <div class="desk-r desk-nowrap">
+                <b class="grow ellipsis">${esc(n.judul || "Tanpa judul")}</b>
+                ${n.pin ? `<span class="badge">Disematkan</span>` : ""}
+                <span class="desk-m">${esc(fmtDate(n.updatedAt))} ${esc(fmtTime(n.updatedAt))}</span>
+              </div>
+              ${n.isi ? `<p class="note-isi">${esc(n.isi)}</p>` : ""}
+              <div class="desk-r">
+                <button class="desk-btn" data-act="catatan-pin" data-arg="${esc(n.id)}"
+                  aria-pressed="${n.pin}" ${busy ? "disabled" : ""}>${n.pin ? "Lepas sematan" : "Sematkan"}</button>
+                <button class="desk-btn" data-act="catatan-edit" data-arg="${esc(n.id)}"
+                  ${busy ? "disabled" : ""}>Edit</button>
+                <span class="grow"></span>
+                <button class="desk-btn" data-act="catatan-hapus" data-arg="${esc(n.id)}"
+                  ${busy ? "disabled" : ""}>Hapus</button>
+              </div>
+            </article>`).join("")}
+    </div>`);
 }
 
 /* ---------- form profil (tambah / edit) ---------- */
@@ -1374,45 +1559,70 @@ const micCtor = (): (new () => MicRec) | null => {
   return typeof ctor === "function" ? ctor as new () => MicRec : null;
 };
 let micRec: MicRec | null = null; let micChatKey = ""; let micStopping = false;
-function stopMic(): void {
+// Status dikte terakhir per chat, tampil di composer (bukan hanya
+// toast sesaat): berhenti/gagal/izin ditolak jujur apa adanya.
+let micNote: { chatKey: string; text: string } | null = null;
+function stopMic(note?: string): void {
   if (!micRec) return;
   micStopping = true;
+  if (note) micNote = { chatKey: micChatKey, text: note };
   try { micRec.stop(); } catch { /* sudah berhenti */ }
   micRec = null; micChatKey = "";
 }
 function toggleMic(chatKey: string): void {
-  if (micRec && micChatKey === chatKey) { stopMic(); render(); return; }
+  if (micRec && micChatKey === chatKey) {
+    stopMic("Dikte berhenti."); render(); return;
+  }
   stopMic();
   const Ctor = micCtor();
-  if (!Ctor) { toast("Mikrofon tidak tersedia di perangkat ini."); return; }
+  if (!Ctor) {
+    micNote = { chatKey,
+      text: "Mikrofon tidak tersedia di perangkat ini." };
+    toast(micNote.text); render(); return;
+  }
   const rec = new Ctor();
   rec.lang = "id-ID"; rec.interimResults = false; rec.continuous = false;
   micRec = rec; micChatKey = chatKey; micStopping = false;
+  micNote = null;
+  let gotText = false; let errored = false;
   rec.onresult = (e) => {
     let text = "";
     for (let i = e.resultIndex; i < e.results.length; i++)
       if (e.results[i].isFinal) text += e.results[i][0].transcript;
     if (!text.trim()) return;
+    gotText = true;
     const key = `chat:${chatKey}`;
-    const next = appendTranscript(drafts.get(key) ?? "", text);
+    // Append ke draft terkini (termasuk yang diketik selagi
+    // mendengarkan), tidak pernah menimpanya.
+    const ta = app.querySelector<HTMLTextAreaElement>(
+      `[data-keep="${CSS.escape(key)}"]`);
+    const next = appendTranscript(ta?.value ?? drafts.get(key) ?? "", text);
     drafts.set(key, next);
     draftGen.set(chatKey, (draftGen.get(chatKey) ?? 0) + 1);
     // Samakan DOM agar render() tidak menimpa draft hasil dikte.
-    const ta = app.querySelector<HTMLTextAreaElement>(
-      `[data-keep="${CSS.escape(key)}"]`);
     if (ta) ta.value = next;
     persistDrafts(); render();
   };
   rec.onerror = (e) => {
+    errored = true;
     const msg = micStopping ? null : speechErrorLabel(e.error);
-    if (msg) toast(msg);
+    if (micRec === rec) { micRec = null; micChatKey = ""; }
+    if (msg) { micNote = { chatKey, text: msg }; toast(msg); }
+    render();
   };
   rec.onend = () => {
-    if (micRec === rec) { micRec = null; micChatKey = ""; render(); }
+    if (micRec === rec) { micRec = null; micChatKey = ""; }
+    if (!errored && !micStopping)
+      micNote = { chatKey, text: gotText
+        ? "Dikte selesai — hasil masuk ke kolom tulis, belum terkirim."
+        : "Dikte berhenti tanpa hasil. Ketuk mikrofon untuk mencoba lagi." };
+    render();
   };
   try { rec.start(); render(); }
   catch { micRec = null; micChatKey = "";
-    toast("Mikrofon tidak bisa dimulai. Periksa izin mikrofon lalu coba lagi.");
+    micNote = { chatKey,
+      text: "Mikrofon tidak bisa dimulai. Periksa izin mikrofon lalu coba lagi." };
+    toast(micNote.text);
     render(); }
 }
 
@@ -1437,7 +1647,9 @@ function composerHtml(chatKey: string, placeholder: string, sendAct: string, sen
       ? "Antrean teks tersimpan di perangkat ini."
       : "Penyimpanan HP penuh: antrean hanya ada di sesi ini dan hilang bila aplikasi ditutup."}</p>` : ""}
     ${unknownSend.has(chatKey) ? `<p class="queue-note" role="status">Status kirim pesan sebelumnya belum diketahui — antrean ditahan sampai tersinkron.</p>` : ""}
-    ${listening ? `<p class="queue-note" role="status">Mendengarkan… bicara sekarang, ketuk mikrofon lagi untuk berhenti. Hasil dikte masuk ke kolom tulis.</p>` : ""}
+    ${listening ? `<p class="queue-note" role="status">Mendengarkan… bicara sekarang, ketuk mikrofon lagi untuk berhenti. Hasil dikte ditambahkan ke kolom tulis, tidak menimpa draft.</p>`
+      : micNote?.chatKey === chatKey
+        ? `<p class="queue-note" role="status">${esc(micNote.text)}</p>` : ""}
     ${atts.length ? `<div class="attach-chips">${atts.map((f, i) =>
       `<span class="attach-chip">${thumbHtml(f)} <span class="ellipsis">${esc(f.name)}</span> ${fmtSize(f.size)}
         <button data-act="hapus-lampiran" data-arg="${esc(chatKey)}" data-idx="${i}"
@@ -1816,8 +2028,15 @@ function broadcastHtml(): string {
   const run = broadcastRun;
   const col = (uuid: string): string => {
     const a = accountBy(uuid); if (!a || !run) return "";
-    const msgs = directMsgs(uuid).filter((m) => (m.createdAtMs ?? 0) >= run.at - 5000);
-    const reply = [...msgs].reverse().find((m) => m.role !== "user");
+    // Hanya pesan sesudah baseline saat kirim: balasan lama tidak
+    // boleh tampil sebagai jawaban broadcast ini.
+    const all = directMsgs(uuid);
+    const baseAt = all.findIndex((m) => m.id === run.base[uuid]);
+    const msgs = baseAt >= 0 ? all.slice(baseAt + 1)
+      : all.filter((m) => (m.createdAtMs ?? 0) >= run.at);
+    // Balasan pertama sesudah baseline = jawaban broadcast; pesan
+    // direct berikutnya (mis. skill) tidak boleh menimpanya.
+    const reply = msgs.find((m) => m.role !== "user");
     const status = !reply ? "Menunggu jawaban"
       : reply.status === "waiting_approval" ? "Menunggu persetujuan"
       : WORKING.has(reply.status) ? "Sedang mengetik"
@@ -1872,7 +2091,9 @@ function skillHtml(): string {
   const list = accounts().filter((a) => a.authState === "authenticated");
   const target = list.find((a) => a.uuid === skillAccount) ?? list[0];
   const q = skillCari.trim().toLowerCase();
-  const records = skillRecords().filter((r) =>
+  // Indeks asli dipertahankan: aksi pasang/hapus pada hasil filter
+  // pencarian tidak boleh mengenai record lain.
+  const records = skillRecords().map((r, i) => ({ r, i })).filter(({ r }) =>
     !q || r.repo.toLowerCase().includes(q) || r.skill.toLowerCase().includes(q));
   return page(`
     <h1 class="mob-only">Skill</h1>
@@ -1905,11 +2126,11 @@ function skillHtml(): string {
             “pasang skill ini”. Status di bawah adalah catatan lokal permintaan,
             bukan bukti skill terpasang di server.</p>
         </section>
-        ${records.slice(0, 5).map((r) => `<section class="desk-k desk-col">
+        ${records.slice(0, 5).map(({ r, i }) => `<section class="desk-k desk-col">
           <h3 class="ellipsis">${esc(r.skill)}</h3>
           <p class="desk-m ellipsis">${esc(r.repo)}<br />${esc(r.status)}</p>
           <span class="grow"></span>
-          <button class="desk-btn desk-btn-blue" data-act="pasang-skill"
+          <button class="desk-btn desk-btn-blue" data-act="pasang-skill" data-arg="${i}"
             ${isBusy("skill") || !list.length ? "disabled" : ""}>Pasang skill ini</button>
         </section>`).join("")}
       </div>
@@ -1920,7 +2141,7 @@ function skillHtml(): string {
             <div class="grow"><b>Belum ada catatan skill</b>
             <div class="desk-m">${q ? "Tidak ada yang cocok dengan pencarian."
               : "Skill yang kamu minta pasang akan tercatat di sini."}</div></div></div>`
-        : records.map((r, i) => {
+        : records.map(({ r, i }) => {
             const a = accountBy(r.uuid);
             return `<div class="desk-k desk-r desk-nowrap">
               ${a ? deskAvatarHtml(a) : `<span class="desk-av" aria-hidden="true">${animalSvg("Kucing")}</span>`}
@@ -1981,6 +2202,8 @@ function pengaturanHtml(): string {
       ${menuRow("shield", "Privasi", "Data ada di perangkat ini", "nav", "keamanan", val("Lihat"))}
       ${menuRow("globe", "Proxy", "Jaringan per akun · belum aktif", "noop", "", val("Kelola"))}
       ${menuRow("info", "Tentang", `Muse Hub · versi ${APP_VERSION}`, "nav", "tentang", val("Info"))}
+      <div class="mob-only">${menuRow("users", "Akun Terhubung", "Status dan kuota semua akun", "nav", "akunTerhubung")}</div>
+      <div class="mob-only">${menuRow("file", "Catatan", "Lokal terenkripsi, tanpa sinkronisasi", "nav", "catatan")}</div>
       ${notif ? menuRow("bell", "Kirim notifikasi uji",
         "Meminta izin sistem bila belum diberikan, lalu menampilkan notifikasi uji",
         "uji-notif", "", val("Kirim")) : ""}
@@ -2022,6 +2245,39 @@ async function secInvoke<T>(label: string, fn: () => Promise<T>): Promise<T | nu
     toast(secError); render(); return null;
   }
 }
+/* Pairing remote: invoke gagal (termasuk command belum ada di backend)
+   tidak merusak halaman — statusnya jujur "belum tersedia" di panel. */
+async function pairingInvoke<T>(label: string,
+                                fn: () => Promise<T>): Promise<T | null> {
+  try {
+    const r = await withBusy(label, fn, { key: "keamanan", timeoutMs: 20_000 });
+    pairingError = ""; return r;
+  } catch (e) {
+    pairingError = `${label} belum tersedia: ${errText(e)} ` +
+      "Pairing remote belum bisa dipakai dari sini; panel keamanan lain tetap berfungsi.";
+    toast(pairingError); render(); return null;
+  }
+}
+async function loadPairingRequests(): Promise<void> {
+  if (!remoteStatus?.enabled) { pairingRequests = null; return; }
+  try {
+    pairingRequests = normalizePairingRequests(await withTimeout(
+      invoke<unknown>("remote_requests_list"), 15_000));
+    pairingError = "";
+  } catch (e) {
+    pairingRequests = null;
+    pairingError = `Permintaan pairing masuk belum tersedia: ${errText(e)} ` +
+      "Belum bisa dipastikan ada/tidaknya permintaan yang menunggu.";
+  }
+}
+async function refreshRemote(): Promise<void> {
+  try {
+    remoteStatus = await withTimeout(
+      invoke<RemoteAccessStatus>("remote_access_status"), 15_000);
+  } catch { /* status lama dipertahankan, bukan dikarang baru */ }
+  await loadPairingRequests();
+  render();
+}
 async function loadSecStatus(announce = false): Promise<void> {
   if (secLoading) return;
   secLoading = true; render();
@@ -2039,6 +2295,7 @@ async function loadSecStatus(announce = false): Promise<void> {
   await Promise.all(jobs.map(async ([name, fn]) => {
     try { await fn(); } catch { failed.push(name); }
   }));
+  await loadPairingRequests();
   secLoading = false;
   secError = failed.length
     ? `Status ${failed.join(", ")} belum bisa dibaca dari backend. Saklarnya nonaktif sampai status terbaca — coba muat ulang.`
@@ -2069,6 +2326,11 @@ function secRowsHtml(): string {
 
   const cu = cuStatus;
   const cuDetail = !cu ? detail(retry) : detail(`
+    <p class="muted small">Risiko: aksi yang kamu setujui benar-benar dijalankan di
+      komputer ini (membuka aplikasi, mengetik, mengklik) atas namamu. Baca jenis dan
+      detailnya baik-baik sebelum menyetujui; tolak yang tidak kamu kenali.
+      Tidak ada aksi yang berjalan tanpa persetujuan eksplisitmu, dan setiap
+      keputusan tercatat di audit log di bawah.</p>
     ${cu.platformSupported ? "" : `<p class="banner warn">Platform ini tidak didukung
       untuk eksekusi computer use. Permintaan tetap bisa diantrekan dan diputuskan,
       tetapi keputusan dicatat sebagai tidak didukung, bukan dijalankan.</p>`}
@@ -2078,7 +2340,7 @@ function secRowsHtml(): string {
       : `<div class="sec-list">${cu.pending.map((a) => `
         <div class="sec-item"><span class="grow"><b>${esc(computerKindLabel(a.kind))}</b>
           <span class="muted small" style="display:block;overflow-wrap:anywhere">${esc(a.detail)}</span>
-          <span class="muted small">${esc(secTimeLabel(a.createdAt))}</span></span>
+          <span class="muted small">Diminta ${esc(secTimeLabel(a.createdAt))}${expiryLabel(a.expiresAt, Date.now()) ? ` · ${esc(expiryLabel(a.expiresAt, Date.now()))}` : ""}</span></span>
           <button class="btn sm" data-act="cu-setujui" data-arg="${esc(a.id)}"
             ${busy ? "disabled" : ""}>Setujui</button>
           <button class="btn danger sm" data-act="cu-tolak" data-arg="${esc(a.id)}"
@@ -2113,21 +2375,127 @@ function secRowsHtml(): string {
           <span class="badge">${esc(cleanSystemLabel(a.decision, "tercatat"))}</span></div>`).join("")}</div>`}`);
 
   const ext = extStatus;
+  const extConn = extensionConnLabel(ext, Date.now());
   const extDetail = !ext ? detail(retry) : detail(`
-    <p class="muted small">Bridge hanya mendengarkan di loopback (perangkat ini sendiri).
-      Status: ${ext.listening ? `mendengarkan${ext.port ? ` di port ${ext.port}` : ""}` : "tidak mendengarkan"}.</p>
+    <p class="muted small">Bridge hanya mendengarkan di loopback (perangkat ini sendiri),
+      bukan jaringan luar. Status bridge:
+      ${ext.listening ? `mendengarkan${ext.port ? ` di port ${ext.port}` : ""}` : "tidak mendengarkan"}.</p>
+    <div class="sec-item"><span class="grow"><b>Koneksi ekstensi</b>
+      <span class="muted small" style="display:block">${esc(extConn.label)}</span></span>
+      <span class="badge ${extConn.state === "terhubung" ? "ok" : extConn.state === "belum" ? "warn" : ""}">${
+        extConn.state === "terhubung" ? "Terhubung" : extConn.state === "belum" ? "Belum terhubung" : "Belum diketahui"}</span></div>
     ${tokenRow("ekstensi", ext.token, ext.tokenHint)}
-    <p class="muted small">Ekstensi belum terpasang, muat folder extension/ manual di
-      browser kamu. Izinnya minimal dan tidak menyinkronkan cookie.</p>`);
+    <p class="muted small"><b>Pasang ekstensi lokal (Chrome/Edge/Brave)</b></p>
+    <ol class="sec-steps">
+      <li>Buka <code>chrome://extensions</code> di browser, aktifkan <b>Developer mode</b>.</li>
+      <li>Klik <b>Load unpacked</b>, lalu pilih folder <code>extension/</code> dari Muse Hub
+        (muat folder extension/ manual — ekstensi ini tidak dipasang otomatis dan
+        tidak ada di toko ekstensi).</li>
+      <li>Nyalakan saklar Ekstensi browser di atas, catat port yang tampil di panel ini.</li>
+      <li>Klik ikon ekstensi Muse Hub Bridge, isi port + token ekstensi dari panel ini,
+        lalu tekan <b>Cek koneksi</b>.</li>
+      <li>Status di atas berubah jadi Terhubung hanya bila backend menerima heartbeat
+        ekstensi; bila belum, periksa port dan tokennya.</li>
+    </ol>
+    <p class="muted small">Risiko &amp; batas jujur: siapa pun yang memegang token bisa
+      menghubungi bridge lokal ini, jadi jangan bagikan tokennya. Token sekali pakai:
+      tiap heartbeat sukses token berputar dan ekstensi menyimpan token berikutnya
+      otomatis; token kedaluwarsa 10 menit bila tidak dipakai. Sesudah aplikasi
+      dimulai ulang atau token ditolak, isi port + token baru di popup ekstensi.
+      Izin ekstensi minimal (<code>activeTab</code> + <code>storage</code>, host hanya
+      127.0.0.1), tanpa sinkronisasi cookie dan tidak membaca cookie.</p>`);
 
   const rem = remoteStatus;
+  const remSessions = rem ? normalizeRemoteSessions(rem.sessions) : [];
+  const remSessionKnown = rem != null &&
+    (rem.sessions != null || rem.activeSession != null);
+  const remSessionCount = remSessions.length ||
+    (rem?.activeSession ? 1 : 0);
+  const remOff = !rem?.enabled;
   const remDetail = !rem ? detail(retry) : detail(`
     <p class="muted small">${rem.listening
-      ? `Mendengarkan di ${esc(rem.address ?? "alamat belum diketahui")} — loopback/LAN saja, bukan internet publik. Token dan persetujuan diperiksa backend.`
+      ? `Mendengarkan di ${esc(rem.address ?? "alamat belum diketahui")} — loopback/LAN saja, bukan internet publik. Kode pairing dan persetujuanmu diperiksa backend; koneksi HTTP tanpa TLS, hanya di LAN tepercaya.`
       : "Tidak mendengarkan. Remote hanya membuka loopback/LAN, bukan internet publik."}</p>
-    ${tokenRow("remote", rem.token, rem.tokenHint)}
+    <div class="sec-item"><span class="grow"><b>Sesi remote</b>
+      <span class="muted small" style="display:block">${!remSessionKnown
+        ? "Backend belum melaporkan daftar sesi aktif, jadi ada/tidaknya sesi belum bisa dipastikan dari sini."
+        : remSessionCount > 0
+          ? `${remSessionCount} sesi aktif terhubung ke perangkat ini.`
+          : "Tidak ada sesi aktif."}</span></span>
+      <span class="badge ${remSessionKnown && remSessionCount > 0 ? "warn" : remSessionKnown ? "ok" : ""}">${
+        !remSessionKnown ? "Belum diketahui" : remSessionCount > 0 ? "Sesi aktif" : "Tidak ada sesi"}</span></div>
+    ${remSessions.length ? `<div class="sec-list">${remSessions.map((s) => `
+      <div class="sec-item"><span class="grow"><b>${esc(s.deviceName || "Perangkat tanpa nama")}</b>
+        <span class="muted small" style="display:block;overflow-wrap:anywhere">${
+          [s.address, s.connectedAt != null ? `terhubung ${secTimeLabel(s.connectedAt)}` : "",
+           s.lastSeenAt != null ? `terakhir terlihat ${secTimeLabel(s.lastSeenAt)}` : ""]
+            .filter(Boolean).join(" · ") || "Detail sesi belum dilaporkan backend."}</span></span>
+        <button class="btn danger sm" data-act="remote-sesi-cabut" data-arg="${esc(s.id)}"
+          ${busy ? "disabled" : ""}>Cabut sesi</button></div>`).join("")}</div>`
+      : remSessionKnown && remSessionCount > 0
+        ? `<p class="muted small">Detail sesi (nama/alamat) belum dilaporkan backend,
+            jadi sesi belum bisa dicabut satu per satu dari sini — matikan saklar
+            Remote untuk memutus aksesnya.</p>` : ""}
+    <p class="muted small"><b>Pairing dua sisi</b> — satu perangkat membuat kode,
+      perangkat lain memasukkan kode itu, lalu pemilik perangkat ini menyetujui
+      atau menolak permintaannya secara eksplisit. Tanpa persetujuan itu tidak
+      ada sesi yang terbentuk. Pairing hanya bekerja di loopback/LAN yang sama;
+      belum bisa lewat internet publik.</p>
+    ${pairingError ? `<p class="banner warn" role="status">${esc(pairingError)}</p>` : ""}
+    ${remOff ? `<p class="muted small">Nyalakan Remote dulu untuk membuat kode
+      dan melihat permintaan masuk. Untuk bergabung ke perangkat lain, isi
+      alamat + kode di bawah — Remote perangkat ini tidak perlu menyala.</p>` : `
+    <div class="sec-form">
+      <button class="btn soft sm" data-act="remote-buat-kode" ${busy ? "disabled" : ""}>
+        Buat kode pairing</button>
+      <button class="btn soft sm" data-act="remote-muat-permintaan" ${busy ? "disabled" : ""}>
+        Muat ulang permintaan &amp; sesi</button>
+    </div>
+    ${pairingCode ? `<div class="sec-item token-row"><span class="grow">
+        <b>Kode pairing perangkat ini</b>
+        <span class="muted small token-val" style="display:block;overflow-wrap:anywhere">${esc(pairingCode.code)}</span>
+        ${expiryLabel(pairingCode.expiresAt, Date.now())
+          ? `<span class="muted small">${esc(expiryLabel(pairingCode.expiresAt, Date.now()))}</span>` : ""}</span>
+        <button class="btn soft sm" data-act="remote-salin-kode">Salin kode</button></div>
+      <p class="muted small">Berikan kode ini hanya ke perangkat yang kamu percaya,
+        lalu setujui permintaannya di bawah saat masuk.</p>` : ""}`}
+    <div class="sec-form">
+      <input class="sec-input" type="text" data-keep="sec-remote-address" maxlength="64"
+        aria-label="Alamat tuan rumah LAN" autocomplete="off" inputmode="decimal"
+        placeholder="Alamat tuan rumah LAN (mis. 192.168.1.10:4318)"
+        value="${esc(drafts.get("sec-remote-address") ?? "")}" />
+      <input class="sec-input" type="text" data-keep="sec-remote-code" maxlength="64"
+        aria-label="Kode pairing dari perangkat lain" autocomplete="off"
+        placeholder="Kode pairing dari perangkat lain"
+        value="${esc(drafts.get("sec-remote-code") ?? "")}" />
+      <button class="btn soft sm" data-act="remote-gabung" ${busy ? "disabled" : ""}>
+        Kirim permintaan pairing</button>
+    </div>
+    <p class="muted small">Memasukkan kode hanya mengirim permintaan — sesi baru
+      terbentuk sesudah disetujui eksplisit di perangkat pemilik kode. Koneksi ke
+      tuan rumah memakai HTTP tanpa TLS di LAN tepercaya, jadi kode terlihat di
+      jaringan lokal; alamat publik ditolak backend.</p>
+    ${remOff ? "" : `
+    <p class="muted small"><b>Permintaan pairing masuk${
+      pairingRequests ? ` (${pairingRequests.length})` : ""}</b></p>
+    ${pairingRequests == null
+      ? `<p class="muted small">Daftar permintaan belum terbaca — muat ulang untuk memeriksa.</p>`
+      : pairingRequests.length === 0
+        ? `<p class="muted small">Tidak ada permintaan menunggu persetujuanmu.</p>`
+        : `<div class="sec-list">${pairingRequests.map((r) => `
+          <div class="sec-item"><span class="grow"><b>${esc(r.deviceName || "Perangkat tanpa nama")}</b>
+            <span class="muted small" style="display:block">${
+              [r.createdAt != null ? `diminta ${secTimeLabel(r.createdAt)}` : "",
+               expiryLabel(r.expiresAt, Date.now())].filter(Boolean).join(" · ") ||
+              "Waktu permintaan belum dilaporkan backend."}</span></span>
+            <button class="btn sm" data-act="remote-permintaan-setujui" data-arg="${esc(r.id)}"
+              ${busy ? "disabled" : ""}>Setujui</button>
+            <button class="btn danger sm" data-act="remote-permintaan-tolak" data-arg="${esc(r.id)}"
+              ${busy ? "disabled" : ""}>Tolak</button></div>`).join("")}</div>`}`}
     <p class="banner warn">Nyalakan hanya di jaringan yang dipercaya. Siapa pun di
-      jaringan itu bisa mencoba menghubungi alamat di atas.</p>`);
+      jaringan itu bisa mencoba menghubungi alamat di atas dan mengirim permintaan
+      pairing — jangan setujui permintaan yang tidak kamu kenali. Remote belum
+      membuka akses dari internet publik.</p>`);
 
   const bak = backupStatus;
   const bakDetail = !bak ? detail(retry) : detail(`
@@ -2137,8 +2505,14 @@ function secRowsHtml(): string {
           data-act="jadwal-backup" data-arg="${j}" aria-pressed="${normalizeBackupJadwal(bak.jadwal) === j}"
           ${busy ? "disabled" : ""}>${backupJadwalLabel(j)}</button>`).join("")}
     </div>
-    <p class="muted small">Terakhir berjalan: ${esc(secTimeLabel(bak.lastRunAt, "belum pernah"))}
-      · Berikutnya: ${esc(secTimeLabel(bak.nextRunAt, bak.enabled ? "belum dijadwalkan" : "mati"))}</p>
+    ${bak.waitingPassword ? `<p class="banner warn" role="status">Menunggu kata sandi backup —
+      jadwal jatuh tempo, tetapi backup belum dibuat. Kata sandi tidak disimpan,
+      jadi buat backup manual berkata sandi untuk menyelesaikannya.</p>
+      <div class="sec-form"><button class="btn soft sm" data-act="buka-backup">
+        Backup sekarang</button></div>` : ""}
+    <p class="muted small">Terakhir berhasil: ${esc(secTimeLabel(bak.lastRunAt, "belum pernah"))}
+      · Berikutnya: ${esc(bak.waitingPassword ? "menunggu kata sandi"
+        : secTimeLabel(bak.nextRunAt, bak.enabled ? "belum dijadwalkan" : "mati"))}</p>
     <p class="muted small"><b>Riwayat</b></p>
     ${bak.history.length === 0
       ? `<p class="muted small">Belum pernah berjalan — riwayat masih kosong.</p>`
@@ -2146,8 +2520,10 @@ function secRowsHtml(): string {
         <div class="sec-item"><span class="grow">
           <span style="display:block;overflow-wrap:anywhere">${esc(h.detail)}</span>
           <span class="muted small">${esc(secTimeLabel(h.at))}</span></span>
-          <span class="badge ${h.ok ? "ok" : "err"}">${h.ok ? "Berhasil" : "Gagal"}</span></div>`).join("")}</div>`}
-    <p class="muted small">Backup terenkripsi manual tetap tersedia di Pengaturan.</p>`);
+          <span class="badge ${h.ok ? "ok" : h.detail.includes("menunggu kata sandi") ? "warn" : "err"}">${h.ok ? "Berhasil" : h.detail.includes("menunggu kata sandi") ? "Menunggu kata sandi" : "Gagal"}</span></div>`).join("")}</div>`}
+    <p class="muted small">Kata sandi backup tidak pernah disimpan, jadi backup otomatis
+      tidak bisa membuat file sendiri: saat jatuh tempo statusnya menunggu kata sandi
+      sampai kamu membuat backup manual. Backup terenkripsi manual tetap tersedia di Pengaturan.</p>`);
 
   return `<div class="sec-groups">
     ${secError ? `<div class="banner err" role="alert">${esc(secError)}</div>` : ""}
@@ -2164,10 +2540,8 @@ function secRowsHtml(): string {
       ${remDetail}
     </div>
     <div class="menu-group">
-      ${srow("backup", "Backup otomatis", bak
-        ? (bak.enabled ? `Aktif, jadwal ${backupJadwalLabel(bak.jadwal).toLowerCase()}.`
-                       : "Mati. Backup terenkripsi manual tersedia di Pengaturan.")
-        : "Status belum terbaca dari backend.", bak, "toggle-backup-auto")}
+      ${srow("backup", "Backup otomatis", backupAutoLabel(bak),
+        bak, "toggle-backup-auto")}
       ${bakDetail}
     </div></div>`;
 }
@@ -2222,7 +2596,9 @@ function keamananHtml(): string {
         `<button class="desk-btn" data-act="noop" title="Izin diatur di pengaturan perangkat">Kelola</button>`)}
       ${card("Ekstensi browser", "Buatan sendiri, izin minimal",
         switchHtml(extStatus?.enabled ?? false, "toggle-ekstensi", "Ekstensi browser", busy || !extStatus))}
-      ${card("Backup otomatis", "Terenkripsi, jalan sendiri",
+      ${card("Backup otomatis", backupStatus?.waitingPassword
+          ? "Menunggu kata sandi — backup belum dibuat"
+          : "Terenkripsi, sesuai jadwal",
         switchHtml(backupStatus?.enabled ?? false, "toggle-backup-auto", "Backup otomatis", busy || !backupStatus))}
       ${card("Jadwal backup", "Ketuk untuk mengganti",
         `<button class="desk-btn" data-act="jadwal-backup"
@@ -2387,8 +2763,112 @@ function sheetHtml(): string {
     <div class="grab" aria-hidden="true"></div>${body}</div></div>`;
 }
 
+/* ---------- palet perintah Ctrl K (Tahap 4) ----------
+   Cari halaman/akun/grup/aksi nyata; menjalankan aksi yang sama
+   dengan tombolnya lewat handle(), bukan jalur kedua. */
+interface PaletItem { id: string; label: string; sub: string;
+  act: string; arg: string }
+let paletShown: PaletItem[] = [];
+function paletItems(): PaletItem[] {
+  const halaman: [string, string][] = [
+    ["beranda", "Beranda"], ["akun", "Chat"], ["grup", "Grup"],
+    ["broadcast", "Broadcast"], ["tugas", "Aktivitas"],
+    ["skill", "Skill"], ["keamanan", "Keamanan"],
+    ["pengaturan", "Pengaturan"],
+  ];
+  return [
+    ...halaman.map(([arg, label]) => ({
+      id: `halaman:${arg}`, label, sub: "Halaman", act: "nav", arg })),
+    ...accounts().map((a) => ({
+      id: `akun:${a.uuid}`, label: a.alias,
+      sub: `Akun · ${[statusOf(a).label, a.role].filter(Boolean).join(" · ")}`,
+      act: a.authState === "authenticated" ? "chat-akun" : "detail-akun",
+      arg: a.uuid })),
+    ...groups().map((g) => ({
+      id: `grup:${g.id}`, label: g.name,
+      sub: `Grup · ${g.members.length} akun`, act: "chat-grup", arg: g.id })),
+    { id: "aksi:tambah-akun", label: "Tambah akun", sub: "Aksi",
+      act: "nav", arg: "tambahAkun" },
+    { id: "aksi:buat-grup", label: "Buat grup", sub: "Aksi",
+      act: "nav", arg: "buatGrup" },
+    { id: "aksi:akun-terhubung", label: "Akun Terhubung", sub: "Aksi",
+      act: "nav", arg: "akunTerhubung" },
+    { id: "aksi:catatan", label: "Catatan", sub: "Aksi · lokal terenkripsi",
+      act: "nav", arg: "catatan" },
+    { id: "aksi:tema-terang", label: "Tema terang", sub: "Aksi · ganti tema",
+      act: "pilih-tema", arg: "terang" },
+    { id: "aksi:tema-gelap", label: "Tema gelap", sub: "Aksi · ganti tema",
+      act: "pilih-tema", arg: "gelap" },
+    { id: "aksi:tema-sistem", label: "Tema sistem", sub: "Aksi · ganti tema",
+      act: "pilih-tema", arg: "sistem" },
+    { id: "aksi:backup-sekarang", label: "Backup sekarang",
+      sub: "Aksi · backup terenkripsi berkata sandi",
+      act: "buka-backup", arg: "" },
+    { id: "aksi:keamanan-backup", label: "Keamanan backup",
+      sub: "Aksi · jadwal dan riwayat backup otomatis",
+      act: "nav", arg: "keamanan" },
+  ];
+}
+function paletHtml(): string {
+  if (!paletOpen) { paletShown = []; return ""; }
+  paletShown = filterPalette(paletItems(), paletQuery);
+  if (paletIndex >= paletShown.length) paletIndex = Math.max(0, paletShown.length - 1);
+  const activeId = paletShown[paletIndex] ? `palet-opt-${paletIndex}` : "";
+  return `<div class="overlay palet-overlay" data-act="palet-overlay">
+    <div class="palet" role="dialog" aria-modal="true" aria-label="Palet perintah">
+      <input class="palet-input" type="text" data-keep="palet-cari"
+        value="${esc(paletQuery)}" placeholder="Cari halaman, akun, grup, atau aksi…"
+        aria-label="Cari perintah" role="combobox" aria-expanded="true"
+        aria-controls="palet-list" aria-activedescendant="${activeId}"
+        autocomplete="off" />
+      <div class="palet-list" id="palet-list" role="listbox" aria-label="Hasil perintah">
+        ${paletShown.length ? paletShown.map((i, idx) => `
+          <button class="palet-opt ${idx === paletIndex ? "on" : ""}"
+            id="palet-opt-${idx}" role="option" aria-selected="${idx === paletIndex}"
+            data-act="palet-pilih" data-arg="${esc(i.id)}">
+            <span class="grow ellipsis"><b>${esc(i.label)}</b>
+            <span class="desk-m desk-block ellipsis">${esc(i.sub)}</span></span>
+          </button>`).join("")
+        : `<p class="sub" role="status" style="padding:14px">Tidak ada yang cocok dengan “${esc(paletQuery)}”.</p>`}
+      </div>
+      <p class="desk-m palet-hint">Panah atas/bawah untuk memilih · Enter untuk membuka · Esc untuk menutup</p>
+    </div></div>`;
+}
+function openPalet(): void {
+  if (screen.name === "boot" || screen.name === "mulai" ||
+      screen.name === "terkunci") return;
+  const a = document.activeElement as HTMLElement | null;
+  paletReturn = a && a !== document.body
+    ? { act: a.dataset?.act ?? "", arg: a.dataset?.arg ?? "",
+        keep: a.dataset?.keep ?? "" } : null;
+  paletOpen = true; paletQuery = ""; paletIndex = 0;
+  drafts.set("palet-cari", "");
+  render();
+  app.querySelector<HTMLInputElement>("[data-keep='palet-cari']")?.focus();
+}
+function closePalet(restoreFocus = true): void {
+  paletOpen = false; paletQuery = ""; paletIndex = 0;
+  drafts.delete("palet-cari");
+  render();
+  if (!restoreFocus || !paletReturn) return;
+  const { act, arg, keep } = paletReturn;
+  paletReturn = null;
+  const el = keep
+    ? app.querySelector<HTMLElement>(`[data-keep="${CSS.escape(keep)}"]`)
+    : act ? app.querySelector<HTMLElement>(
+        `[data-act="${CSS.escape(act)}"][data-arg="${CSS.escape(arg)}"]`)
+      : null;
+  el?.focus();
+}
+function runPaletItem(item: PaletItem | undefined): void {
+  if (!item) return;
+  closePalet(false);
+  void handle(item.act, item.arg, document.body);
+}
+
 /* ---------- render (jaga isi input + fokus + scroll chat) ---------- */
 let lastScreenKey = "";
+let lastHtml = "";
 function render(): void {
   const screenKey = JSON.stringify(screen);
   const sameScreen = screenKey === lastScreenKey;
@@ -2428,9 +2908,16 @@ function render(): void {
     case "skill": html = skillHtml(); break;
     case "keamanan": html = keamananHtml(); break;
     case "tentang": html = tentangHtml(); break;
+    case "akunTerhubung": html = akunTerhubungHtml(); break;
+    case "catatan": html = catatanHtml(); break;
   }
-  app.innerHTML = desktopShellHtml(html) + sheetHtml() +
+  const fullHtml = desktopShellHtml(html) + sheetHtml() + paletHtml() +
     (toastText ? `<div class="toast" role="status">${esc(toastText)}</div>` : "");
+  // Snapshot/event duplikat saat idle: HTML sama = DOM tidak
+  // dibangun ulang (fokus, scroll, dan memori tidak churn).
+  if (fullHtml === lastHtml) return;
+  lastHtml = fullHtml;
+  app.innerHTML = fullHtml;
 
   if (focusKey) {
     const el = app.querySelector<HTMLInputElement | HTMLTextAreaElement>(
@@ -2622,6 +3109,7 @@ document.addEventListener("change", (e) => {
 function go(s: Screen): void {
   stopMic(); screen = s; mentionOpenFor = ""; render(); window.scrollTo(0, 0);
   if (s.name === "keamanan") void loadSecStatus(true);
+  if (s.name === "catatan" && catatanList === null) void loadCatatan();
 }
 function navTo(arg: string): void {
   if (arg.startsWith("detail:")) return go({ name: "detailAkun", uuid: arg.slice(7) });
@@ -2928,11 +3416,35 @@ document.addEventListener("click", (e) => {
   if (!el) return;
   const act = el.dataset.act!; const arg = el.dataset.arg ?? "";
   if (act === "overlay") { if (e.target === el) { closeSheet(); render(); } return; }
+  if (act === "palet-overlay") { if (e.target === el) closePalet(); return; }
   if (el.getAttribute("aria-disabled") === "true") return;
   void handle(act, arg, el);
 });
 document.addEventListener("keydown", (e) => {
   const el = e.target as HTMLElement;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey &&
+      e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    if (paletOpen) closePalet(); else openPalet();
+    return;
+  }
+  if (paletOpen) {
+    if (e.key === "Escape") { e.preventDefault(); closePalet(); return; }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      paletIndex = paletteNextIndex(paletIndex,
+        e.key === "ArrowDown" ? 1 : -1, paletShown.length);
+      render();
+      app.querySelector(`#palet-opt-${paletIndex}`)
+        ?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runPaletItem(paletShown[paletIndex]);
+      return;
+    }
+  }
   if ((e.key === "Enter" || e.key === " ") && el.getAttribute("role") === "switch" &&
       el.getAttribute("aria-disabled") !== "true") {
     e.preventDefault(); void handle(el.dataset.act!, "", el);
@@ -2952,6 +3464,11 @@ document.addEventListener("input", (e) => {
   if (keep === "akun-cari") { akunCari = el.value; render(); }
   if (keep === "skill-cari") { skillCari = el.value; render(); }
   if (keep === "grup-cari") { grupCari = el.value; render(); }
+  if (keep === "terhubung-cari") { terhubungCari = el.value; render(); }
+  if (keep === "catatan-cari") { catatanCari = el.value; render(); }
+  if (keep === "catatan-isi") render(); // counter karakter hidup
+  if (keep === "palet-cari") {
+    paletQuery = el.value; paletIndex = 0; render(); }
   if (keep.startsWith("chat:")) {
     const chatKey = keep.slice(5);
     draftGen.set(chatKey, (draftGen.get(chatKey) ?? 0) + 1);
@@ -3001,7 +3518,8 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
         .filter((u) => accountBy(u)?.authState === "authenticated");
       if (!uuids.length) { toast("Pilih minimal satu akun terhubung."); return; }
       if (!prompt) { toast("Prompt broadcast wajib diisi."); return; }
-      broadcastRun = { at: Date.now(), uuids, prompt };
+      broadcastRun = { at: Date.now(), uuids, prompt, base: Object.fromEntries(
+        uuids.map((u) => [u, directMsgs(u).at(-1)?.id ?? ""])) };
       render();
       const results = await withBusy("Mengirim broadcast…", () =>
         Promise.all(uuids.map((u) => sendChat("direct", u,
@@ -3015,8 +3533,12 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
     }
     case "skill-akun": skillAccount = arg; render(); return;
     case "pasang-skill": {
-      const parsed = parseGithubRepo(drafts.get("skill-repo") ?? "");
-      const skill = (drafts.get("skill-nama") ?? "").trim();
+      // Tombol kartu record membawa indeksnya: pasang record itu,
+      // bukan isi form. Tanpa arg = dari form.
+      const rec = arg === "" ? undefined : skillRecords()[Number(arg)];
+      const parsed = parseGithubRepo(rec?.repoUrl ??
+        drafts.get("skill-repo") ?? "");
+      const skill = (rec?.skill ?? drafts.get("skill-nama") ?? "").trim();
       const target = accounts().find((a) => a.uuid === skillAccount &&
         a.authState === "authenticated")
         ?? accounts().find((a) => a.authState === "authenticated");
@@ -3055,6 +3577,80 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       render(); return;
     }
     case "mic": toggleMic(arg); return;
+    case "buka-palet": openPalet(); return;
+    case "palet-pilih":
+      runPaletItem(paletShown.find((i) => i.id === arg)); return;
+    case "catatan-muat-ulang": await loadCatatan(); return;
+    case "catatan-baru":
+      catatanForm = { id: null, pin: false };
+      drafts.set("catatan-judul", ""); drafts.set("catatan-isi", "");
+      render();
+      app.querySelector<HTMLInputElement>("#catatan-judul")?.focus();
+      return;
+    case "catatan-edit": {
+      const n = catatanList?.find((x) => x.id === arg);
+      if (!n) return;
+      catatanForm = { id: n.id, pin: n.pin };
+      drafts.set("catatan-judul", n.judul); drafts.set("catatan-isi", n.isi);
+      render();
+      app.querySelector<HTMLInputElement>("#catatan-judul")?.focus();
+      return;
+    }
+    case "catatan-batal":
+      catatanForm = null;
+      drafts.delete("catatan-judul"); drafts.delete("catatan-isi");
+      render(); return;
+    case "catatan-form-pin":
+      if (catatanForm) catatanForm.pin = !catatanForm.pin;
+      render(); return;
+    case "catatan-simpan": {
+      if (!catatanForm || isBusy("catatan")) return;
+      const judul = drafts.get("catatan-judul") ?? "";
+      const isi = drafts.get("catatan-isi") ?? "";
+      const err = noteError(judul, isi, catatanList?.length ?? 0,
+        catatanForm.id === null);
+      if (err) { toast(err); return; }
+      try {
+        catatanList = await withBusy("Menyimpan catatan…", () =>
+          invoke<Catatan[]>("catatan_simpan",
+            { id: catatanForm!.id, judul, isi, pin: catatanForm!.pin }),
+          { key: "catatan", timeoutMs: 15_000 });
+        catatanForm = null; catatanError = "";
+        drafts.delete("catatan-judul"); drafts.delete("catatan-isi");
+        toast("Catatan tersimpan terenkripsi di perangkat ini.");
+      } catch (e) { toast(`Catatan belum tersimpan. ${errText(e)}`); }
+      render(); return;
+    }
+    case "catatan-pin": {
+      const n = catatanList?.find((x) => x.id === arg);
+      if (!n || isBusy("catatan")) return;
+      try {
+        catatanList = await withBusy("Menyimpan catatan…", () =>
+          invoke<Catatan[]>("catatan_simpan",
+            { id: n.id, judul: n.judul, isi: n.isi, pin: !n.pin }),
+          { key: "catatan", timeoutMs: 15_000 });
+        toast(n.pin ? "Sematan catatan dilepas." : "Catatan disematkan.");
+      } catch (e) { toast(`Sematan belum berubah. ${errText(e)}`); }
+      render(); return;
+    }
+    case "catatan-hapus": {
+      const n = catatanList?.find((x) => x.id === arg);
+      if (!n) return;
+      sheet = { kind: "konfirmasi", judul: "Hapus catatan ini?",
+        isi: `“${n.judul || "Tanpa judul"}” akan dihapus dari perangkat ini. Tindakan ini tidak bisa dibatalkan.`,
+        tombol: "Hapus catatan", busyKey: "catatan",
+        aksi: () => void (async () => {
+          try {
+            catatanList = await withBusy("Menghapus catatan…", () =>
+              invoke<Catatan[]>("catatan_hapus", { id: n.id }),
+              { key: "catatan", timeoutMs: 15_000 });
+            if (catatanForm?.id === n.id) catatanForm = null;
+            toast("Catatan dihapus.");
+          } catch (e) { toast(`Catatan belum terhapus. ${errText(e)}`); }
+          closeSheet(); render();
+        })() };
+      render(); return;
+    }
     case "sec-muat-ulang": await loadSecStatus(true); return;
     case "cu-jenis": cuKind = arg; render(); return;
     case "cu-minta": {
@@ -3086,6 +3682,64 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
         toast("Computer use mati dan antrean dikosongkan."); }
       render(); return;
     }
+    case "remote-buat-kode": {
+      if (!remoteStatus?.enabled) { toast("Nyalakan Remote dulu."); return; }
+      const r = await pairingInvoke("Membuat kode pairing", () =>
+        invoke<unknown>("remote_pairing_create_code"));
+      if (r != null) {
+        // Hasilnya RemoteAccessStatus penuh; segarkan status sekalian.
+        if (typeof r === "object" && "enabled" in r)
+          remoteStatus = r as RemoteAccessStatus;
+        pairingCode = normalizePairingCode(r);
+        if (pairingCode) toast("Kode pairing dibuat — berikan hanya ke perangkat yang kamu percaya.");
+        else { pairingError = "Kode pairing belum tersedia: backend tidak " +
+          "mengembalikan kode yang bisa ditampilkan."; toast(pairingError); }
+      }
+      render(); return;
+    }
+    case "remote-salin-kode": {
+      if (!pairingCode) { toast("Belum ada kode pairing. Buat kode dulu."); return; }
+      try { await navigator.clipboard.writeText(pairingCode.code);
+        toast("Kode pairing disalin."); }
+      catch { toast("Kode tidak bisa disalin otomatis. Salin manual dari panel."); }
+      return;
+    }
+    case "remote-gabung": {
+      // Sisi tamu: Remote perangkat ini tidak perlu menyala.
+      const address = (drafts.get("sec-remote-address") ?? "").trim();
+      if (!address) {
+        toast("Isi alamat tuan rumah LAN dulu, mis. 192.168.1.10:4318."); return; }
+      const code = (drafts.get("sec-remote-code") ?? "").trim();
+      const err = pairingCodeError(code);
+      if (err) { toast(err); return; }
+      const r = await pairingInvoke("Mengirim permintaan pairing", () =>
+        invoke<unknown>("remote_pairing_join", { address, code }));
+      if (r != null) { drafts.set("sec-remote-code", "");
+        const state = (r as { state?: string }).state;
+        toast(`Permintaan pairing terkirim (status: ${state ?? "menunggu"}) — ` +
+          "menunggu persetujuan eksplisit di perangkat pemilik kode, belum terhubung.");
+        await refreshRemote(); }
+      render(); return;
+    }
+    case "remote-muat-permintaan": await refreshRemote(); return;
+    case "remote-permintaan-setujui": case "remote-permintaan-tolak": {
+      const approve = act === "remote-permintaan-setujui";
+      const r = await pairingInvoke(
+        approve ? "Menyetujui permintaan pairing" : "Menolak permintaan pairing",
+        () => invoke<unknown>("remote_request_resolve", { id: arg, approve }));
+      if (r != null) {
+        toast(approve ? "Permintaan pairing disetujui."
+                      : "Permintaan pairing ditolak.");
+        await refreshRemote();
+      }
+      render(); return;
+    }
+    case "remote-sesi-cabut": {
+      const r = await pairingInvoke("Mencabut sesi remote", () =>
+        invoke<unknown>("remote_session_revoke", { id: arg }));
+      if (r != null) { toast("Sesi remote dicabut."); await refreshRemote(); }
+      render(); return;
+    }
     case "toggle-remote": case "toggle-ekstensi":
     case "toggle-computer": case "toggle-backup-auto": {
       if (isBusy("keamanan") || secLoading) return;
@@ -3109,7 +3763,10 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
         } else if (act === "toggle-remote") {
           const r = await secInvoke(`${enabled ? "Menyalakan" : "Mematikan"} remote`, () =>
             invoke<RemoteAccessStatus>("remote_access_set_enabled", { enabled }));
-          if (r) { remoteStatus = r; ok = true; }
+          if (r) { remoteStatus = r; ok = true;
+            if (!enabled) { pairingCode = null; pairingRequests = null;
+              pairingError = ""; }
+            else void loadPairingRequests().then(() => render()); }
         } else {
           const jadwal = normalizeBackupJadwal(backupStatus?.jadwal ?? "harian");
           const r = await secInvoke(`${enabled ? "Menyalakan" : "Mematikan"} backup otomatis`, () =>
@@ -3125,10 +3782,10 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
         isi: act === "toggle-computer"
           ? "Computer use buatan sendiri. Setiap aksi tetap wajib persetujuanmu satu per satu sebelum dieksekusi, dan Kill switch bisa mematikannya kapan saja."
           : act === "toggle-remote"
-          ? "Remote hanya membuka loopback/LAN dengan token dan persetujuan backend, bukan internet publik. Nyalakan hanya di jaringan yang dipercaya."
+          ? "Remote hanya membuka loopback/LAN dengan kode pairing sekali pakai dan persetujuan eksplisitmu, bukan internet publik. Koneksi HTTP tanpa TLS — nyalakan hanya di jaringan yang dipercaya."
           : act === "toggle-ekstensi"
           ? "Bridge ekstensi hanya mendengarkan di loopback perangkat ini, izin minimal, tanpa sinkronisasi cookie. Ekstensi belum terpasang — muat folder extension/ manual."
-          : "Backup otomatis berjalan sesuai jadwal yang dipilih. Riwayatnya tampil di panel ini.",
+          : "Backup otomatis mengingatkan sesuai jadwal yang dipilih. Kata sandi backup tidak disimpan, jadi saat jatuh tempo statusnya menunggu kata sandi sampai kamu membuat backup manual berkata sandi — backup tidak diklaim jadi sebelum itu. Riwayatnya tampil di panel ini.",
         tombol: "Setujui dan aktifkan",
         aksi: () => { closeSheet();
           void apply(true).then((ok) => { if (ok) toast(`${label} aktif.`); }); } };

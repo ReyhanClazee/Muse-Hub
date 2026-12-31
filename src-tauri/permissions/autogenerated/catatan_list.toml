@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-catatan-list"
+description = "Enables the catatan_list command without any pre-configured scope."
+commands.allow = ["catatan_list"]
+
+[[permission]]
+identifier = "deny-catatan-list"
+description = "Denies the catatan_list command without any pre-configured scope."
+commands.deny = ["catatan_list"]

@@ -444,7 +444,6 @@ impl SessionManager {
       .data_directory(profile_dir.clone())
       .on_navigation(|url| url.as_str() == "about:blank")
       .focused(false);
-        Ok(builder)
     }).await?;
     #[cfg(target_os = "linux")]
     let webview = {
@@ -560,24 +559,55 @@ impl SessionManager {
     result
   }
 
+  /// Vault cookie tertunda: kunci data di folder app, AAD terikat
+  /// uuid profile (`profiles/<uuid>`), jadi file akun A yang disalin
+  /// ke folder B gagal didekripsi. Tanpa struktur itu: fail closed.
+  fn deferred_cookie_vault(profile_dir: &Path) -> Option<(PathBuf, String)> {
+    let uuid = profile_dir.file_name()?.to_str()?;
+    Uuid::parse_str(uuid).ok()?;
+    let profiles = profile_dir.parent()?;
+    if profiles.file_name()?.to_str()? != "profiles" {
+      return None;
+    }
+    Some((profiles.parent()?.to_path_buf(), uuid.to_string()))
+  }
+
   #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
   pub(super) fn save_deferred_windows_cookies(
     profile_dir: &Path,
     specs: &[platform::ImportedCookieSpec],
     clear_hosts: &[String],
   ) -> Result<(), String> {
+    Self::save_deferred_windows_cookies_at(profile_dir, specs, clear_hosts, now_ms())
+  }
+
+  fn save_deferred_windows_cookies_at(
+    profile_dir: &Path,
+    specs: &[platform::ImportedCookieSpec],
+    clear_hosts: &[String],
+    saved_at_ms: u64,
+  ) -> Result<(), String> {
     if specs.is_empty() {
       return Ok(());
     }
+    let (app_data_dir, uuid) = Self::deferred_cookie_vault(profile_dir)
+      .ok_or_else(|| "Folder profile cookie tidak valid".to_string())?;
     std::fs::create_dir_all(profile_dir)
       .map_err(|e| format!("创建账号缓存目录失败: {e}"))?;
     let payload = DeferredWindowsCookieImport {
       clear_hosts: clear_hosts.to_vec(),
       specs: specs.to_vec(),
-      saved_at_ms: now_ms(),
+      saved_at_ms,
     };
-    let json = serde_json::to_vec(&payload)
+    let json = serde_json::to_string(&payload)
       .map_err(|e| format!("序列化延迟 Cookie 缓存失败: {e}"))?;
+    // Cookie sesi tidak pernah plaintext di disk.
+    let key = crate::secure::load_or_create_key_file(&app_data_dir)?;
+    let stored = crate::secure::encrypt_text_aad(
+      &key,
+      &format!("deferred-cookies:{uuid}"),
+      &json,
+    )?;
     let dest = profile_dir.join(DEFERRED_WINDOWS_COOKIES_FILE);
     let tmp = profile_dir.join(format!("{DEFERRED_WINDOWS_COOKIES_FILE}.tmp"));
     {
@@ -593,7 +623,8 @@ impl SessionManager {
         .open(&tmp)
         .map_err(|e| format!("写入延迟 Cookie 缓存失败: {e}"))?;
       file
-        .write_all(&json)
+        .write_all(stored.as_bytes())
+        .and_then(|()| file.sync_all())
         .map_err(|e| format!("写入延迟 Cookie 缓存失败: {e}"))?;
     }
     if let Err(e) = std::fs::rename(&tmp, &dest) {
@@ -608,9 +639,24 @@ impl SessionManager {
     profile_dir: &Path,
   ) -> Option<DeferredWindowsCookieImport> {
     let path = profile_dir.join(DEFERRED_WINDOWS_COOKIES_FILE);
-    let raw = std::fs::read(&path).ok()?;
-    let parsed = serde_json::from_slice::<DeferredWindowsCookieImport>(&raw).ok()?;
-    // Cookie plaintext tertunda kedaluwarsa 7 hari; yang lebih tua
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let (json, legacy_plaintext) = if crate::secure::is_encrypted(raw.trim()) {
+      let (app_data_dir, uuid) = Self::deferred_cookie_vault(profile_dir)?;
+      let key = crate::secure::load_or_create_key_file(&app_data_dir).ok()?;
+      let plain = crate::secure::decrypt_text_aad(
+        &key,
+        &format!("deferred-cookies:{uuid}"),
+        raw.trim(),
+      )
+      .ok()?;
+      (plain, false)
+    } else {
+      // Plaintext lama diterima sekali untuk migrasi, lalu ditulis
+      // ulang terenkripsi dengan saved_at asli (expiry tidak molor).
+      (raw, true)
+    };
+    let parsed = serde_json::from_str::<DeferredWindowsCookieImport>(&json).ok()?;
+    // Cookie tertunda kedaluwarsa 7 hari; yang lebih tua
     // (atau dari masa depan) dibuang, bukan dihidupkan lagi.
     let now = now_ms();
     if parsed.saved_at_ms > now.saturating_add(60_000)
@@ -618,6 +664,14 @@ impl SessionManager {
     {
       let _ = std::fs::remove_file(&path);
       return None;
+    }
+    if legacy_plaintext && !parsed.specs.is_empty() {
+      let _ = Self::save_deferred_windows_cookies_at(
+        profile_dir,
+        &parsed.specs,
+        &parsed.clear_hosts,
+        parsed.saved_at_ms,
+      );
     }
     (!parsed.specs.is_empty()).then_some(parsed)
   }
@@ -756,7 +810,8 @@ impl SessionManager {
           .data_directory(profile_dir.to_path_buf());
           let (position, size) = Self::initial_hidden_child_rect(&window);
           #[cfg(windows)]
-          let temp_wv = platform::create_windows_account_webview(&window, profile_dir, position, size, || Ok(build())).await?;
+          let temp_wv = platform::create_windows_account_webview(&window, profile_dir, position, size, || {
+          }).await?;
           #[cfg(not(windows))]
           let temp_wv = {
             let mut b = build();

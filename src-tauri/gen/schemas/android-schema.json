@@ -189,6 +189,18 @@
           "markdownDescription": "Enables the append_group_shared_context command without any pre-configured scope."
         },
         {
+          "description": "Enables the backup_auto_set command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-backup-auto-set",
+          "markdownDescription": "Enables the backup_auto_set command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the backup_auto_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-backup-auto-status",
+          "markdownDescription": "Enables the backup_auto_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the batch_remove_accounts command without any pre-configured scope.",
           "type": "string",
           "const": "allow-batch-remove-accounts",
@@ -213,6 +225,24 @@
           "markdownDescription": "Enables the cancel_direct_message command without any pre-configured scope."
         },
         {
+          "description": "Enables the catatan_hapus command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-catatan-hapus",
+          "markdownDescription": "Enables the catatan_hapus command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the catatan_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-catatan-list",
+          "markdownDescription": "Enables the catatan_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the catatan_simpan command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-catatan-simpan",
+          "markdownDescription": "Enables the catatan_simpan command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clear_account_data command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clear-account-data",
@@ -235,6 +265,36 @@
           "type": "string",
           "const": "allow-clear-group-messages",
           "markdownDescription": "Enables the clear_group_messages command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the computer_use_kill command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-computer-use-kill",
+          "markdownDescription": "Enables the computer_use_kill command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the computer_use_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-computer-use-request",
+          "markdownDescription": "Enables the computer_use_request command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the computer_use_resolve command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-computer-use-resolve",
+          "markdownDescription": "Enables the computer_use_resolve command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the computer_use_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-computer-use-set-enabled",
+          "markdownDescription": "Enables the computer_use_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the computer_use_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-computer-use-status",
+          "markdownDescription": "Enables the computer_use_status command without any pre-configured scope."
         },
         {
           "description": "Enables the convert_heic_to_jpeg command without any pre-configured scope.",
@@ -301,6 +361,18 @@
           "type": "string",
           "const": "allow-export-protocol-capture",
           "markdownDescription": "Enables the export_protocol_capture command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_bridge_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-bridge-set-enabled",
+          "markdownDescription": "Enables the extension_bridge_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_bridge_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-bridge-status",
+          "markdownDescription": "Enables the extension_bridge_status command without any pre-configured scope."
         },
         {
           "description": "Enables the focus_manager_webview command without any pre-configured scope.",
@@ -391,6 +463,18 @@
           "type": "string",
           "const": "allow-reload-account",
           "markdownDescription": "Enables the reload_account command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remote_access_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-access-set-enabled",
+          "markdownDescription": "Enables the remote_access_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remote_access_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-access-status",
+          "markdownDescription": "Enables the remote_access_status command without any pre-configured scope."
         },
         {
           "description": "Enables the remove_account command without any pre-configured scope.",
@@ -687,6 +771,18 @@
           "markdownDescription": "Denies the append_group_shared_context command without any pre-configured scope."
         },
         {
+          "description": "Denies the backup_auto_set command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-backup-auto-set",
+          "markdownDescription": "Denies the backup_auto_set command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the backup_auto_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-backup-auto-status",
+          "markdownDescription": "Denies the backup_auto_status command without any pre-configured scope."
+        },
+        {
           "description": "Denies the batch_remove_accounts command without any pre-configured scope.",
           "type": "string",
           "const": "deny-batch-remove-accounts",
@@ -711,6 +807,24 @@
           "markdownDescription": "Denies the cancel_direct_message command without any pre-configured scope."
         },
         {
+          "description": "Denies the catatan_hapus command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-catatan-hapus",
+          "markdownDescription": "Denies the catatan_hapus command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the catatan_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-catatan-list",
+          "markdownDescription": "Denies the catatan_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the catatan_simpan command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-catatan-simpan",
+          "markdownDescription": "Denies the catatan_simpan command without any pre-configured scope."
+        },
+        {
           "description": "Denies the clear_account_data command without any pre-configured scope.",
           "type": "string",
           "const": "deny-clear-account-data",
@@ -733,6 +847,36 @@
           "type": "string",
           "const": "deny-clear-group-messages",
           "markdownDescription": "Denies the clear_group_messages command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the computer_use_kill command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-computer-use-kill",
+          "markdownDescription": "Denies the computer_use_kill command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the computer_use_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-computer-use-request",
+          "markdownDescription": "Denies the computer_use_request command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the computer_use_resolve command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-computer-use-resolve",
+          "markdownDescription": "Denies the computer_use_resolve command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the computer_use_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-computer-use-set-enabled",
+          "markdownDescription": "Denies the computer_use_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the computer_use_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-computer-use-status",
+          "markdownDescription": "Denies the computer_use_status command without any pre-configured scope."
         },
         {
           "description": "Denies the convert_heic_to_jpeg command without any pre-configured scope.",
@@ -799,6 +943,18 @@
           "type": "string",
           "const": "deny-export-protocol-capture",
           "markdownDescription": "Denies the export_protocol_capture command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_bridge_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-bridge-set-enabled",
+          "markdownDescription": "Denies the extension_bridge_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_bridge_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-bridge-status",
+          "markdownDescription": "Denies the extension_bridge_status command without any pre-configured scope."
         },
         {
           "description": "Denies the focus_manager_webview command without any pre-configured scope.",
@@ -889,6 +1045,18 @@
           "type": "string",
           "const": "deny-reload-account",
           "markdownDescription": "Denies the reload_account command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_access_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-access-set-enabled",
+          "markdownDescription": "Denies the remote_access_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_access_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-access-status",
+          "markdownDescription": "Denies the remote_access_status command without any pre-configured scope."
         },
         {
           "description": "Denies the remove_account command without any pre-configured scope.",

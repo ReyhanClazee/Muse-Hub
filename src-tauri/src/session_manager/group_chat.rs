@@ -1637,6 +1637,21 @@ impl SessionManager {
     Ok((best.key.clone(), best.alias.clone()))
   }
 
+  /// Pipeline eksekusi ditentukan mode + jumlah job, bukan label
+  /// tahap tampilan (label pernah diganti bahasa dan dispatch
+  /// Komandan diam-diam jatuh ke jalur paralel).
+  pub(super) fn group_dispatch_pipeline(
+    mode: GroupWorkflowMode,
+    jobs_len: usize,
+  ) -> &'static str {
+    match mode {
+      GroupWorkflowMode::Review if jobs_len >= 2 => "review",
+      GroupWorkflowMode::Commander if jobs_len == 1 => "commander",
+      GroupWorkflowMode::A2aRelay => "relay",
+      _ => "parallel",
+    }
+  }
+
   /// Hasil routing grup: `participants` = himpunan peserta ronde
   /// (disimpan di pesan pengguna sebagai `targets`), `jobs` = bubble
   /// awal yang dibuat sekarang. Mode menentukan hubungan keduanya:
@@ -3143,14 +3158,14 @@ impl SessionManager {
     _pre_send_norm: Option<&str>,
     wv: &tauri::Webview,
   ) {
-    if super::webview_scripts::SiteAdapterConfig::default().thread_url_patterns.is_empty() {
+    if adapter.thread_url_patterns.is_empty() {
       return;
     }
     let Ok(cur_url) = wv.url() else {
       return;
     };
     let cur_str = cur_url.as_str().to_string();
-    let matches_pat = super::webview_scripts::SiteAdapterConfig::default()
+    let matches_pat = adapter
       .thread_url_patterns
       .iter()
       .any(|p| !p.is_empty() && cur_str.contains(p));
@@ -4402,8 +4417,8 @@ impl SessionManager {
 
       self.emit_snapshot(app, &snap);
 
-      match workflow_mode {
-        GroupWorkflowMode::Review if dispatch_jobs.len() >= 2 => {
+      match Self::group_dispatch_pipeline(workflow_mode, dispatch_jobs.len()) {
+        "review" => {
           let mgr = Arc::clone(self);
           let app_handle = app.clone();
           let gid = group_id.clone();
@@ -4415,7 +4430,7 @@ impl SessionManager {
               .await;
           });
         }
-        GroupWorkflowMode::Commander if dispatch_jobs.len() == 1 && dispatch_jobs[0].3.as_deref() == Some("指挥拆解") => {
+        "commander" => {
           let (_, cmd_key, cmd_msg_id, _, auto_ch) = dispatch_jobs.into_iter().next().unwrap();
           let mgr = Arc::clone(self);
           let app_handle = app.clone();
@@ -4437,7 +4452,7 @@ impl SessionManager {
               .await;
           });
         }
-        GroupWorkflowMode::A2aRelay => {
+        "relay" => {
           for (_order_idx, member_key, msg_id, _, _) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();

@@ -169,7 +169,7 @@ html[data-theme="dark"] .bubble .sender{color:#b9bbff}
 .composer{padding:10px 14px calc(12px + env(safe-area-inset-bottom));background:var(--bg)}
 .composer .box{display:flex;gap:9px;align-items:flex-end}
 .composer textarea{flex:1;border:1.5px solid var(--border);background:var(--card);border-radius:20px;
-  padding:12px 15px;font-size:16px;resize:none;max-height:120px;min-height:50px}
+  padding:12px 15px;font-size:16px;resize:none;max-height:120px;min-height:50px;field-sizing:content}
 .send-btn{width:50px;height:50px;border-radius:16px;background:var(--primary);color:#fff;font-size:20px;flex:none;display:grid;place-items:center}
 .attach-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:9px}
 .attach-chip{display:flex;gap:4px;align-items:center;background:var(--primary-soft);color:var(--primary);
@@ -467,6 +467,9 @@ h1,.sub{overflow-wrap:anywhere}
 .sec-form{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .sec-input{flex:1;min-width:min(220px,100%);border:1.5px solid var(--border);
   background:var(--card);border-radius:14px;padding:12px 14px;font-size:16px}
+.sec-steps{margin:0;padding-left:20px;display:grid;gap:6px;line-height:1.5;
+  font-size:14px;color:var(--muted)}
+.sec-steps code{overflow-wrap:anywhere}
 .icon-btn.mic-on{background:var(--danger-soft);color:var(--danger);
   animation:pulse 1.2s ease-in-out infinite}
 .animal-row{display:flex;gap:8px;flex-wrap:wrap}
@@ -679,7 +682,7 @@ h1,.sub{overflow-wrap:anywhere}
   .composer .box{display:flex;gap:8px;align-items:center;flex-wrap:nowrap;
     border-radius:24px;padding:6px;background:var(--glass);
     border:1px solid var(--glass-border);box-shadow:var(--card-shadow)}
-  .composer .attach-btn{order:1;width:auto;padding:0 14px;gap:7px}
+  .composer .attach-btn{order:1;width:auto;padding:0 14px;gap:7px;display:flex;align-items:center}
   .composer textarea{order:2;flex:1;min-width:0;min-height:44px;border-radius:14px;
     padding:10px 14px;font-size:14px;background:var(--glass)}
   .composer .icon-btn:not(.attach-btn){order:3;padding:0 12px}
@@ -786,3 +789,22 @@ h1,.sub{overflow-wrap:anywhere}
   .donut{width:200px;height:200px}.donut-in{width:156px;height:156px}
   .form-cols .form-col:first-child{width:380px}
 }
+
+/* ---------- Tahap 4: palet perintah, catatan, bar kuota ---------- */
+.desk-bar{display:block;height:5px;border-radius:9px;background:var(--line);margin:5px 0}
+.desk-bar i{display:block;height:5px;border-radius:9px;background:#16b364}
+.note-isi{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.palet-overlay{align-items:flex-start;padding:12vh 16px 16px;box-sizing:border-box}
+.palet{width:min(560px,100%);max-height:70vh;display:flex;flex-direction:column;
+  background:rgba(255,255,255,.98);border:1px solid var(--border);border-radius:20px;
+  box-shadow:var(--shadow);backdrop-filter:blur(22px) saturate(180%);
+  -webkit-backdrop-filter:blur(22px) saturate(180%);padding:12px;box-sizing:border-box;
+  overflow:hidden}
+html[data-theme="dark"] .palet{background:rgba(27,31,50,.98)}
+.palet-input{width:100%;box-sizing:border-box;min-height:48px;border:1.5px solid var(--border);
+  border-radius:14px;background:var(--card);padding:0 14px;font-size:16px;color:var(--text);flex:none}
+.palet-list{overflow-y:auto;min-height:0;margin-top:10px;display:grid;gap:4px}
+.palet-opt{display:flex;align-items:center;gap:10px;width:100%;text-align:left;
+  min-height:52px;border-radius:14px;padding:8px 12px;color:var(--text)}
+.palet-opt.on{background:var(--primary-soft)}
+.palet-hint{margin-top:10px;flex:none}

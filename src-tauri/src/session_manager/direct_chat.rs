@@ -193,7 +193,7 @@ impl SessionManager {
     }
   }
 
-  fn apply_quota_only_locked(
+  pub(super) fn apply_quota_only_locked(
     locked: &mut InnerState,
     key: &AccountKey,
     quota_text_opt: Option<String>,
@@ -209,8 +209,15 @@ impl SessionManager {
       return false;
     };
     // Data kuota valid membuktikan sesi vault hidup: Unknown naik
-    // menjadi Authenticated, bukan tetap unknown selamanya.
-    let auth_changed = target.auth_state == AuthState::Unknown;
+    // menjadi Authenticated. Placeholder/kosong bukan bukti login.
+    let incoming_valid = crate::quota_sync::quota_incoming_valid(
+      &crate::quota_sync::QuotaIncoming {
+        text: quota_text_opt.clone(),
+        percent: quota_pct_opt,
+        detail: quota_detail_opt.clone(),
+      },
+    );
+    let auth_changed = incoming_valid && target.auth_state == AuthState::Unknown;
     if auth_changed {
       target.auth_state = AuthState::Authenticated;
     }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-catatan-simpan"
+description = "Enables the catatan_simpan command without any pre-configured scope."
+commands.allow = ["catatan_simpan"]
+
+[[permission]]
+identifier = "deny-catatan-simpan"
+description = "Denies the catatan_simpan command without any pre-configured scope."
+commands.deny = ["catatan_simpan"]

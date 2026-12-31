@@ -775,17 +775,141 @@ export const normalizeBackupJadwal = (v: string): "harian" | "mingguan" =>
   v === "mingguan" ? "mingguan" : "harian";
 export const backupJadwalLabel = (v: string): string =>
   normalizeBackupJadwal(v) === "mingguan" ? "Mingguan" : "Harian";
-// Waktu backend bisa ISO atau epoch (detik/milidetik) sebagai string.
-export function secTimeLabel(raw?: string | null, empty = "belum diketahui"): string {
-  const s = (raw ?? "").trim();
-  if (!s) return empty;
+// Waktu backend bisa ISO string atau epoch angka (detik/milidetik).
+export function secEpochMs(raw?: string | number | null): number | null {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
   const ms = /^\d+$/.test(s)
     ? Number(s) * (s.length <= 10 ? 1000 : 1)
     : Date.parse(s);
-  if (!Number.isFinite(ms) || ms <= 0) return s.slice(0, 40);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+export function secTimeLabel(raw?: string | number | null, empty = "belum diketahui"): string {
+  const s = String(raw ?? "").trim();
+  if (!s) return empty;
+  const ms = secEpochMs(s);
+  if (ms == null) return s.slice(0, 40);
   return new Date(ms).toLocaleString("id-ID",
     { day: "numeric", month: "short", year: "numeric",
       hour: "2-digit", minute: "2-digit" });
+}
+// "" bila backend tidak memberi waktu kedaluwarsa (jangan dikarang).
+export function expiryLabel(raw: string | number | null | undefined,
+                            nowMs: number): string {
+  const ms = secEpochMs(raw);
+  if (ms == null) return "";
+  return `${ms <= nowMs ? "Sudah kedaluwarsa" : "Kedaluwarsa"} ${secTimeLabel(ms)}`;
+}
+
+/* ---------- Tahap 5: heartbeat ekstensi + pairing remote ----------
+   Kontrak backend (tahap3.rs): status ekstensi membawa connected +
+   lastSeenAt; remote_access_status membawa scope "lan", pairingCode,
+   pairingCodeExpiresAt, requests[], sessions[], activeSession.
+   Command: remote_pairing_create_code, remote_pairing_join{address,code},
+   remote_requests_list, remote_request_resolve{id,approve},
+   remote_session_revoke{id}. Normalizer toleran alias field, tetapi
+   tidak mengarang status: field absen = belum bisa dipastikan. */
+export const EXT_HEARTBEAT_FRESH_MS = 90_000;
+export function extensionConnLabel(s: {
+  enabled: boolean; connected?: boolean | null;
+  lastHeartbeatAt?: string | number | null;
+  lastSeenAt?: string | number | null;
+} | null, nowMs: number):
+  { state: "terhubung" | "belum" | "tidak-diketahui"; label: string } {
+  if (!s) return { state: "tidak-diketahui",
+    label: "Status ekstensi belum terbaca dari backend." };
+  const hb = secEpochMs(s.lastHeartbeatAt ?? s.lastSeenAt);
+  const hbText = hb == null ? "" : ` Heartbeat terakhir ${secTimeLabel(hb)}.`;
+  if (!s.enabled) return { state: "belum",
+    label: `Belum terhubung — bridge ekstensi mati.${hbText}` };
+  if (s.connected === true) return { state: "terhubung",
+    label: `Terhubung — backend melaporkan ekstensi aktif.${hbText}` };
+  if (s.connected === false) return { state: "belum",
+    label: `Belum terhubung — backend belum menerima ekstensi.${hbText}` };
+  if (hb == null) return { state: "tidak-diketahui",
+    label: "Backend belum melaporkan heartbeat ekstensi, jadi status " +
+      "terhubung belum bisa dipastikan dari sini." };
+  return nowMs - hb <= EXT_HEARTBEAT_FRESH_MS
+    ? { state: "terhubung", label: `Terhubung.${hbText}` }
+    : { state: "belum",
+        label: `Belum terhubung — heartbeat sudah lama.${hbText}` };
+}
+// Kode pairing sisi lain: trim saja (peka huruf), tanpa spasi/kontrol.
+export function pairingCodeError(raw: string): string | null {
+  const c = (raw ?? "").trim();
+  if (!c) return "Kode pairing wajib diisi.";
+  if (c.length < 4 || c.length > 64)
+    return "Kode pairing harus 4–64 karakter.";
+  if (/[\s\u0000-\u001f\u007f]/.test(c))
+    return "Kode pairing tidak boleh mengandung spasi atau karakter kontrol.";
+  return null;
+}
+type RawObj = Record<string, unknown>;
+const asObj = (v: unknown): RawObj | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? v as RawObj : null;
+const pickStr = (o: RawObj, keys: string[]): string => {
+  for (const k of keys) {
+    const v = o[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  }
+  return "";
+};
+const pickTime = (o: RawObj, keys: string[]): string | number | null => {
+  for (const k of keys) {
+    const v = o[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+  }
+  return null;
+};
+const asList = (raw: unknown, keys: string[]): RawObj[] => {
+  const arr = Array.isArray(raw) ? raw
+    : keys.map((k) => asObj(raw)?.[k]).find(Array.isArray);
+  return Array.isArray(arr)
+    ? arr.map(asObj).filter((x): x is RawObj => x != null) : [];
+};
+export interface PairingRequest { id: string; deviceName: string;
+  createdAt: string | number | null; expiresAt: string | number | null }
+export function normalizePairingRequests(raw: unknown): PairingRequest[] {
+  return asList(raw, ["requests", "pending", "items"])
+    .filter((o) => {
+      const st = pickStr(o, ["state", "status"]).toLowerCase();
+      return !st || /pending|menunggu|waiting/.test(st);
+    })
+    .map((o) => ({
+      id: pickStr(o, ["id", "requestId"]),
+      deviceName: pickStr(o, ["deviceName", "name", "label", "peerName"]),
+      createdAt: pickTime(o, ["createdAt", "requestedAt", "at"]),
+      expiresAt: pickTime(o, ["expiresAt", "expiredAt"]),
+    }))
+    .filter((r) => r.id !== "");
+}
+export interface RemoteSession { id: string; deviceName: string;
+  address: string; connectedAt: string | number | null;
+  lastSeenAt: string | number | null }
+export function normalizeRemoteSessions(raw: unknown): RemoteSession[] {
+  return asList(raw, ["sessions", "activeSessions", "items"])
+    .filter((o) => o.active !== false)
+    .map((o) => ({
+      id: pickStr(o, ["id", "sessionId"]),
+      deviceName: pickStr(o, ["deviceName", "name", "label", "peerName"]),
+      address: pickStr(o, ["address", "peerAddress", "remoteAddress"]),
+      connectedAt: pickTime(o, ["startedAt", "connectedAt", "createdAt", "at"]),
+      lastSeenAt: pickTime(o, ["lastSeenAt", "lastHeartbeatAt"]),
+    }))
+    .filter((r) => r.id !== "");
+}
+// Hasil remote_pairing_create_code = RemoteAccessStatus backend:
+// {pairingCode, pairingCodeExpiresAt, ...} (alias lama tetap diterima).
+export function normalizePairingCode(raw: unknown):
+  { code: string; expiresAt: string | number | null } | null {
+  const o = asObj(raw);
+  if (!o) return null;
+  const code = pickStr(o, ["pairingCode", "code"]);
+  return code ? { code,
+    expiresAt: pickTime(o,
+      ["pairingCodeExpiresAt", "expiresAt", "expiredAt"]) } : null;
 }
 // Hasil dikte ditempel ke draft yang ada, tidak menimpanya.
 export function appendTranscript(draft: string, transcript: string): string {
@@ -806,7 +930,95 @@ export function speechErrorLabel(code: string): string | null {
       return "Tidak ada suara terdengar. Coba lagi lebih dekat ke mikrofon.";
     case "network":
       return "Dikte suara gagal karena jaringan. Periksa koneksi lalu coba lagi.";
+    case "language-not-supported":
+      return "Bahasa Indonesia tidak didukung dikte suara di perangkat ini.";
     default:
       return "Dikte suara gagal. Coba lagi.";
   }
+}
+
+/* ---------- Tahap 4: akun terhubung, catatan, palet, backup ---------- */
+// Cocok bila semua kata kunci muncul di salah satu teks (alias/role/email).
+export function matchQuery(texts: readonly (string | null | undefined)[],
+                           query: string): boolean {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const hay = texts.filter(Boolean).join(" ").toLowerCase();
+  return words.every((w) => hay.includes(w));
+}
+export interface AccountLike {
+  alias: string; role?: string | null; accountEmail?: string | null;
+  authState: string;
+}
+export function filterAccounts<T extends AccountLike>(
+  list: readonly T[], query: string,
+  filter: "semua" | "terhubung" | "belum",
+): T[] {
+  return list.filter((a) =>
+    (filter === "semua" ||
+      (filter === "terhubung" && a.authState === "authenticated") ||
+      (filter === "belum" && a.authState !== "authenticated")) &&
+    matchQuery([a.alias, a.role, a.accountEmail], query));
+}
+
+export const NOTE_MAX_COUNT = 200;
+export const NOTE_MAX_TITLE = 120;
+export const NOTE_MAX_BODY = 20_000;
+export interface NoteLike {
+  judul: string; isi: string; pin: boolean; updatedAt: number;
+}
+// Pin di atas, lalu terbaru diubah. Tidak mengubah array asal.
+export function sortNotes<T extends NoteLike>(list: readonly T[]): T[] {
+  return [...list].sort((a, b) =>
+    Number(b.pin) - Number(a.pin) || b.updatedAt - a.updatedAt);
+}
+export function filterNotes<T extends NoteLike>(
+  list: readonly T[], query: string,
+): T[] {
+  return sortNotes(list.filter((n) => matchQuery([n.judul, n.isi], query)));
+}
+// Pesan error validasi catatan (cermin batas backend), null = valid.
+export function noteError(judul: string, isi: string, count: number,
+                          isNew: boolean): string | null {
+  if (!judul.trim() && !isi.trim()) return "Catatan kosong — isi judul atau isi dulu.";
+  if (judul.trim().length > NOTE_MAX_TITLE)
+    return `Judul maksimal ${NOTE_MAX_TITLE} karakter.`;
+  if (isi.length > NOTE_MAX_BODY)
+    return `Isi catatan maksimal ${NOTE_MAX_BODY.toLocaleString("id-ID")} karakter.`;
+  if (isNew && count >= NOTE_MAX_COUNT)
+    return `Catatan sudah ${NOTE_MAX_COUNT} — hapus yang lama dulu.`;
+  return null;
+}
+
+export interface PaletteLike { label: string; sub?: string }
+export function filterPalette<T extends PaletteLike>(
+  items: readonly T[], query: string,
+): T[] {
+  return items.filter((i) => matchQuery([i.label, i.sub], query));
+}
+// Indeks pilihan palet bergerak melingkar; -1 bila daftar kosong.
+export function paletteNextIndex(cur: number, delta: number,
+                                 len: number): number {
+  if (len <= 0) return -1;
+  return ((cur + delta) % len + len) % len;
+}
+
+export const BACKUP_STEP_MS = { harian: 86_400_000, mingguan: 604_800_000 };
+// Jatuh tempo backup otomatis: belum pernah berhasil = tempo sekarang.
+export function backupDue(lastRunAt: number | null, now: number,
+                          jadwal: string): boolean {
+  if (lastRunAt == null) return true;
+  return now >= lastRunAt + BACKUP_STEP_MS[normalizeBackupJadwal(jadwal)];
+}
+// Label status backup otomatis yang jujur: menunggu kata sandi bukan
+// "berhasil" dan bukan "berjalan".
+export function backupAutoLabel(s: {
+  enabled: boolean; jadwal: string; waitingPassword?: boolean;
+} | null): string {
+  if (!s) return "Status belum terbaca dari backend.";
+  if (!s.enabled) return "Mati. Backup terenkripsi manual tersedia di Pengaturan.";
+  const j = backupJadwalLabel(s.jadwal).toLowerCase();
+  return s.waitingPassword
+    ? `Aktif, jadwal ${j} — menunggu kata sandi backup. Backup belum dibuat.`
+    : `Aktif, jadwal ${j}.`;
 }

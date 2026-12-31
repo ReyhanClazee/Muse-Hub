@@ -2262,7 +2262,7 @@ fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
   }
   #[cfg(windows)]
   {
-    return std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    return std::env::var_os("APPDATA")
   }
   #[cfg(all(not(target_os = "macos"), not(windows)))]
   {
@@ -2367,7 +2367,7 @@ pub fn run() {
       #[cfg(not(target_os = "android"))]
       let data_key = secure::load_or_create_key_file(&app_data_dir)
         .map_err(|_| tauri::Error::Setup(Box::<dyn std::error::Error>::from("MH-KEY-01").into()))?;
-      app.manage(tahap3::Tahap3State::new(app_data_dir.clone()));
+      app.manage(tahap3::Tahap3State::new(app_data_dir.clone(), data_key));
       let session_mgr = Arc::new(SessionManager::new(app_data_dir, data_key));
       session_mgr.set_app_handle(app.handle().clone());
       app.manage(Arc::clone(&session_mgr));
@@ -2901,10 +2901,19 @@ pub fn run() {
       tahap3::computer_use_kill,
       tahap3::extension_bridge_status,
       tahap3::extension_bridge_set_enabled,
+      tahap3::extension_bridge_rotate_token,
       tahap3::remote_access_status,
       tahap3::remote_access_set_enabled,
+      tahap3::remote_pairing_create_code,
+      tahap3::remote_pairing_join,
+      tahap3::remote_requests_list,
+      tahap3::remote_request_resolve,
+      tahap3::remote_session_revoke,
       tahap3::backup_auto_status,
       tahap3::backup_auto_set,
+      tahap3::catatan_list,
+      tahap3::catatan_simpan,
+      tahap3::catatan_hapus,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

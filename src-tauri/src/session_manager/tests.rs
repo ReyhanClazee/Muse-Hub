@@ -2469,3 +2469,126 @@
     assert!(zh.is_some());
 
   }
+
+  #[test]
+  fn group_dispatch_pipeline_semua_mode_tidak_tergantung_label() {
+    // Regresi: label tahap Komandan diganti bahasa, dispatch lama
+    // mencocokkan label lama sehingga Komandan jatuh ke paralel.
+    assert_eq!(
+      SessionManager::group_dispatch_pipeline(GroupWorkflowMode::Commander, 1),
+      "commander"
+    );
+    assert_eq!(
+      SessionManager::group_dispatch_pipeline(GroupWorkflowMode::Parallel, 3),
+      "parallel"
+    );
+    assert_eq!(
+      SessionManager::group_dispatch_pipeline(GroupWorkflowMode::Review, 2),
+      "review"
+    );
+    assert_eq!(
+      SessionManager::group_dispatch_pipeline(GroupWorkflowMode::A2aRelay, 1),
+      "relay"
+    );
+  }
+
+  #[tokio::test]
+  async fn quota_placeholder_tidak_mengangkat_unknown_jadi_authenticated() {
+    let (temp_dir, store_path) = test_store();
+    let uuid = "00000000-0000-4000-8000-0000000000aa";
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![make_test_account(ProviderId::muse(), uuid, "a")],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      direct_chats: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&store_path, &initial).unwrap();
+    let mgr = test_mgr(&temp_dir);
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      assert_eq!(locked.store.accounts[0].auth_state, AuthState::Unknown);
+      SessionManager::apply_quota_only_locked(
+        &mut locked,
+        &key,
+        Some("Menyinkronkan kuota…".to_string()),
+        None,
+        None,
+        false,
+      );
+      assert_eq!(locked.store.accounts[0].auth_state, AuthState::Unknown);
+      // Persen valid = bukti sesi hidup; logout tidak ikut dihitung
+      // karena apply menolak akun LoggedOut.
+      SessionManager::apply_quota_only_locked(
+        &mut locked,
+        &key,
+        None,
+        Some(88),
+        None,
+        false,
+      );
+      assert_eq!(locked.store.accounts[0].auth_state, AuthState::Authenticated);
+      assert_eq!(locked.store.accounts[0].quota_percent, Some(88));
+      locked.store.accounts[0].auth_state = AuthState::LoggedOut;
+      assert!(!SessionManager::apply_quota_only_locked(
+        &mut locked,
+        &key,
+        None,
+        Some(10),
+        None,
+        false,
+      ));
+      assert_eq!(locked.store.accounts[0].quota_percent, Some(88));
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn deferred_cookies_terenkripsi_dan_terikat_uuid_akun() {
+    let (temp_dir, _store_path) = test_store();
+    let uuid_a = "00000000-0000-4000-8000-0000000000a1";
+    let uuid_b = "00000000-0000-4000-8000-0000000000b2";
+    let profile_a = temp_dir.join("profiles").join(uuid_a);
+    let profile_b = temp_dir.join("profiles").join(uuid_b);
+    let spec = platform::ImportedCookieSpec {
+      name: "session".to_string(),
+      value: "nilai-rahasia-a".to_string(),
+      domain: ".muse.ai".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    };
+    SessionManager::save_deferred_windows_cookies(
+      &profile_a,
+      std::slice::from_ref(&spec),
+      &[],
+    )
+    .unwrap();
+    let raw = std::fs::read_to_string(
+      profile_a.join(super::accounts::DEFERRED_WINDOWS_COOKIES_FILE),
+    )
+    .unwrap();
+    assert!(crate::secure::is_encrypted(raw.trim()));
+    assert!(!raw.contains("nilai-rahasia-a"));
+    let loaded = SessionManager::load_deferred_windows_cookies(&profile_a).unwrap();
+    assert_eq!(loaded.specs[0].value, "nilai-rahasia-a");
+    // File akun A disalin ke folder B: AAD uuid beda, ditolak.
+    std::fs::create_dir_all(&profile_b).unwrap();
+    std::fs::write(
+      profile_b.join(super::accounts::DEFERRED_WINDOWS_COOKIES_FILE),
+      &raw,
+    )
+    .unwrap();
+    assert!(SessionManager::load_deferred_windows_cookies(&profile_b).is_none());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }

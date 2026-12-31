@@ -4,23 +4,42 @@
 <meta charset="utf-8">
 <title>Muse Hub Bridge</title>
 <style>
-  body { font-family: system-ui, sans-serif; width: 260px; margin: 12px; }
+  body { font-family: system-ui, sans-serif; width: 280px; margin: 12px; }
   label { display: block; margin-top: 10px; font-size: 12px; }
   input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 2px; }
-  button { margin-top: 12px; width: 100%; padding: 8px; }
-  #status { margin-top: 10px; font-size: 13px; }
+  button { margin-top: 10px; width: 100%; padding: 8px; cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.6; }
+  #status { margin-top: 10px; font-size: 14px; font-weight: 600; }
+  #detail, .catatan { margin-top: 4px; font-size: 12px; color: #555; }
+  #hasil-tab { margin-top: 6px; font-size: 12px; word-break: break-all; }
+  hr { margin: 14px 0 4px; border: none; border-top: 1px solid #ddd; }
 </style>
 </head>
 <body>
   <strong>Muse Hub Bridge</strong>
-  <label>Port bridge (dari Muse Hub)
+  <div id="status">Status: Mati</div>
+  <div id="detail"></div>
+
+  <label>Port bridge (tampil di Muse Hub)
     <input id="port" type="number" min="1" max="65535" placeholder="mis. 51234">
   </label>
-  <label>Token bridge
-    <input id="token" type="password" autocomplete="off" placeholder="tempel token">
+  <label>Token bridge (tempel dari Muse Hub)
+    <input id="token" type="password" autocomplete="off" placeholder="Tempel token dari Muse Hub">
   </label>
-  <button id="cek">Cek koneksi</button>
-  <div id="status">Status: mati (belum dicek)</div>
+  <button id="toggle">Nyalakan heartbeat</button>
+  <button id="hapus-token" hidden>Hapus token tersimpan</button>
+  <p class="catatan">Default mati. Token hanya disimpan di perangkat ini
+    (chrome.storage.local, tanpa sync) dan hanya dikirim ke 127.0.0.1
+    sebagai header x-muse-token saat heartbeat menyala. Token yang
+    ditolak/kedaluwarsa dihapus otomatis.</p>
+
+  <hr>
+  <button id="baca-tab">Lihat judul &amp; alamat tab ini</button>
+  <div id="hasil-tab"></div>
+  <p class="catatan">Hanya berjalan saat tombol ini ditekan. Hasilnya
+    hanya tampil di sini — tidak dikirim ke Muse Hub atau jaringan,
+    dan cookie tidak dibaca.</p>
+
   <script src="popup.js"></script>
 </body>
 </html>

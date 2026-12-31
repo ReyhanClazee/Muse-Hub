@@ -93,6 +93,9 @@ const APP_COMMANDS: &[&str] = &[
   "remote_access_set_enabled",
   "backup_auto_status",
   "backup_auto_set",
+  "catatan_list",
+  "catatan_simpan",
+  "catatan_hapus",
 ];
 
 fn main() {

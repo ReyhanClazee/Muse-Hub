@@ -102,6 +102,9 @@
     "allow-remote-access-status",
     "allow-remote-access-set-enabled",
     "allow-backup-auto-status",
-    "allow-backup-auto-set"
+    "allow-backup-auto-set",
+    "allow-catatan-list",
+    "allow-catatan-simpan",
+    "allow-catatan-hapus"
   ]
 }

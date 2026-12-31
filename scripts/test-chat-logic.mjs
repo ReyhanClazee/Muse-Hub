@@ -16,6 +16,11 @@ import {
   computerKindLabel, computerDetailError, computerStatusLabel,
   bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
   backupJadwalLabel, secTimeLabel, appendTranscript, speechErrorLabel,
+  matchQuery, filterAccounts, sortNotes, filterNotes, noteError,
+  NOTE_MAX_COUNT, NOTE_MAX_TITLE, NOTE_MAX_BODY,
+  filterPalette, paletteNextIndex, backupDue, backupAutoLabel,
+  secEpochMs, expiryLabel, extensionConnLabel, pairingCodeError,
+  normalizePairingRequests, normalizeRemoteSessions, normalizePairingCode,
 } from "../src/chat_logic.ts";
 
 // Nama mention/pengirim utuh, bukan fragmen "p".
@@ -393,9 +398,9 @@ const cssSrc = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8
 assert.match(mainSrc, /desktopShellHtml\(html\)/);
 assert.match(mainSrc, /<h1>Halo<\/h1>/);
 assert.doesNotMatch(mainSrc, /Halo, Rehan|Halo, Reyhan/);
-// Rombak visual persis acuan: Kontak/Proxy/Catatan tanpa badge Segera,
-// tema aria persis, versi 0.9.31, token salin dari status backend.
-for (const label of ["Kontak", "Proxy", "Catatan", "Perintah", "Masuk",
+// Rombak visual persis acuan; Tahap 4: Kontak menjadi Akun Terhubung
+// aktif, Proxy tetap parkir, versi 0.9.34, token salin dari status backend.
+for (const label of ["Akun Terhubung", "Proxy", "Catatan", "Perintah", "Masuk",
   "Tema terang", "Tema gelap", "Ikuti sistem", "Muat ulang",
   "Statistik pemakaian", "Minggu ini", "Chat utama", "Obrolan samping",
   "Mode grup", "Kirim ke", "Pasang ke", "Status terpasang",
@@ -403,7 +408,7 @@ for (const label of ["Kontak", "Proxy", "Catatan", "Perintah", "Masuk",
   "Tambah akun Muse", "Salin token"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.31"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.34"/);
 assert.match(mainSrc, /desktopActiveKey/);
 assert.match(cssSrc, /blur\(22px\) saturate\(180%\)/);
 assert.match(cssSrc, /#2f6ae6/);
@@ -496,5 +501,175 @@ assert.match(mainSrc, /Mendengarkan…/);
 assert.doesNotMatch(mainSrc, /secPrefs|Fondasi .* aktif — fiturnya belum tersedia/);
 assert.match(cssSrc, /\.sec-detail/);
 assert.match(cssSrc, /\.icon-btn\.mic-on/);
+
+// Regresi Tahap 3 frontend: kuota Beranda (rata-rata, reset, umur
+// data) hanya akun login; skill record hasil filter memakai indeks
+// asli dan tombol kartunya memasang record itu; render identik
+// tidak membangun ulang DOM; 4 mode grup + pesan persis.
+assert.match(mainSrc, /const fresh = quotaFreshness\(logged\.map/);
+assert.match(mainSrc, /const resetLabel = logged\.map/);
+assert.doesNotMatch(mainSrc, /quotaFreshness\(list\.map/);
+assert.match(mainSrc, /skillRecords\(\)\.map\(\(r, i\) => \(\{ r, i \}\)\)\.filter/);
+assert.match(mainSrc, /data-act="pasang-skill" data-arg="\$\{i\}"/);
+assert.match(mainSrc, /const rec = arg === "" \? undefined : skillRecords\(\)\[Number\(arg\)\]/);
+assert.match(mainSrc, /if \(fullHtml === lastHtml\) return;/);
+for (const mode of ["parallel", "review", "a2a_relay", "commander"])
+  assert.ok(mainSrc.includes(`id: "${mode}"`), mode);
+assert.match(mainSrc, /\{ text: prompt, optionKey: `broadcast:/);
+assert.match(mainSrc, /baseAt >= 0 \? all\.slice\(baseAt \+ 1\)/);
+assert.doesNotMatch(mainSrc, /run\.at - 5000/);
+
+// Regresi Tahap 4: filter akun terhubung, catatan, palet, jadwal backup.
+const akunT4 = [
+  { alias: "Aira", role: "utama", accountEmail: "aira@x.id", authState: "authenticated" },
+  { alias: "Otak", role: "hub", accountEmail: null, authState: "logged_out" },
+  { alias: "Coding", role: null, accountEmail: null, authState: "unknown" },
+];
+assert.equal(filterAccounts(akunT4, "", "semua").length, 3);
+assert.deepEqual(filterAccounts(akunT4, "", "terhubung").map((a) => a.alias), ["Aira"]);
+assert.deepEqual(filterAccounts(akunT4, "", "belum").map((a) => a.alias), ["Otak", "Coding"]);
+assert.deepEqual(filterAccounts(akunT4, "aira utama", "semua").map((a) => a.alias), ["Aira"]);
+assert.equal(filterAccounts(akunT4, "tidak-ada", "semua").length, 0);
+assert.ok(matchQuery(["Halo Dunia"], "halo dun"));
+assert.ok(!matchQuery(["Halo"], "halo dunia"));
+
+const catatanT4 = [
+  { judul: "lama", isi: "a", pin: false, updatedAt: 100 },
+  { judul: "pin lama", isi: "b", pin: true, updatedAt: 50 },
+  { judul: "baru", isi: "c", pin: false, updatedAt: 200 },
+];
+assert.deepEqual(sortNotes(catatanT4).map((n) => n.judul),
+  ["pin lama", "baru", "lama"]);
+assert.equal(catatanT4[0].judul, "lama"); // asal tidak berubah
+assert.deepEqual(filterNotes(catatanT4, "PIN").map((n) => n.judul), ["pin lama"]);
+assert.equal(noteError("judul", "isi", 0, true), null);
+assert.match(noteError(" ", " ", 0, true), /kosong/);
+assert.match(noteError("a".repeat(NOTE_MAX_TITLE + 1), "x", 0, true), /Judul maksimal/);
+assert.match(noteError("x", "a".repeat(NOTE_MAX_BODY + 1), 0, true), /Isi catatan maksimal/);
+assert.match(noteError("x", "y", NOTE_MAX_COUNT, true), /hapus yang lama/);
+assert.equal(noteError("x", "y", NOTE_MAX_COUNT, false), null);
+
+const paletT4 = [
+  { label: "Beranda", sub: "Halaman" },
+  { label: "Aira", sub: "Akun · Terhubung" },
+  { label: "Backup sekarang", sub: "Aksi" },
+];
+assert.equal(filterPalette(paletT4, "").length, 3);
+assert.deepEqual(filterPalette(paletT4, "backup").map((i) => i.label),
+  ["Backup sekarang"]);
+assert.deepEqual(filterPalette(paletT4, "akun terhubung").map((i) => i.label),
+  ["Aira"]);
+assert.equal(paletteNextIndex(0, 1, 3), 1);
+assert.equal(paletteNextIndex(2, 1, 3), 0);
+assert.equal(paletteNextIndex(0, -1, 3), 2);
+assert.equal(paletteNextIndex(0, 1, 0), -1);
+
+assert.ok(backupDue(null, 1000, "harian"));
+assert.ok(!backupDue(1000, 1000 + 86_400_000 - 1, "harian"));
+assert.ok(backupDue(1000, 1000 + 86_400_000, "harian"));
+assert.ok(!backupDue(1000, 1000 + 86_400_000, "mingguan"));
+assert.ok(backupDue(1000, 1000 + 7 * 86_400_000, "mingguan"));
+assert.match(backupAutoLabel(null), /belum terbaca/);
+assert.match(backupAutoLabel({ enabled: false, jadwal: "harian" }), /^Mati/);
+assert.match(backupAutoLabel({ enabled: true, jadwal: "mingguan" }),
+  /Aktif, jadwal mingguan\./);
+assert.match(backupAutoLabel(
+  { enabled: true, jadwal: "harian", waitingPassword: true }),
+  /menunggu kata sandi backup\. Backup belum dibuat/);
+// Waktu backend angka epoch (bukan string) tidak crash.
+assert.match(secTimeLabel(now), /2023/);
+assert.match(secTimeLabel(null, "belum pernah"), /belum pernah/);
+assert.match(speechErrorLabel("language-not-supported"), /tidak didukung/);
+for (const cmd of ["catatan_list", "catatan_simpan", "catatan_hapus"])
+  assert.ok(mainSrc.includes(`"${cmd}"`), cmd);
+assert.match(mainSrc, /Akun Terhubung/);
+assert.match(mainSrc, /data-act="buka-palet"/);
+assert.match(mainSrc, /aria-activedescendant/);
+assert.match(mainSrc, /Dikte berhenti/);
+assert.match(mainSrc, /menunggu kata sandi/i);
+assert.doesNotMatch(mainSrc, /Kontak — segera|Catatan — segera|Perintah Ctrl K — segera/);
+
+// Tahap 5: heartbeat ekstensi, pairing remote dua sisi, expiry antrean.
+const t5 = 1_800_000_000_000;
+assert.equal(secEpochMs(t5), t5);
+assert.equal(secEpochMs(t5 / 1000), t5);
+assert.equal(secEpochMs(null), null);
+assert.equal(secEpochMs("bukan waktu"), null);
+assert.equal(expiryLabel(null, t5), "");
+assert.equal(expiryLabel(undefined, t5), "");
+assert.match(expiryLabel(t5 + 60_000, t5), /^Kedaluwarsa /);
+assert.match(expiryLabel(t5 - 60_000, t5), /^Sudah kedaluwarsa /);
+// Heartbeat: field absen = tidak diketahui, bukan dikarang terhubung.
+assert.equal(extensionConnLabel(null, t5).state, "tidak-diketahui");
+assert.equal(extensionConnLabel({ enabled: false }, t5).state, "belum");
+assert.equal(extensionConnLabel(
+  { enabled: true, connected: true }, t5).state, "terhubung");
+assert.equal(extensionConnLabel(
+  { enabled: true, connected: false, lastHeartbeatAt: t5 }, t5).state, "belum");
+assert.equal(extensionConnLabel(
+  { enabled: true, lastHeartbeatAt: t5 - 10_000 }, t5).state, "terhubung");
+assert.equal(extensionConnLabel(
+  { enabled: true, lastHeartbeatAt: t5 - 600_000 }, t5).state, "belum");
+assert.equal(extensionConnLabel({ enabled: true }, t5).state, "tidak-diketahui");
+assert.match(extensionConnLabel({ enabled: true }, t5).label,
+  /belum bisa dipastikan/);
+assert.equal(pairingCodeError("AB12-CD34"), null);
+assert.match(pairingCodeError("  "), /wajib diisi/);
+assert.match(pairingCodeError("ab"), /4–64/);
+assert.match(pairingCodeError("AB 12"), /spasi/);
+assert.deepEqual(normalizePairingRequests([
+  { id: "r1", deviceName: "Laptop", createdAt: t5, expiresAt: t5 + 1 },
+  { requestId: "r2", name: "HP", status: "pending" },
+  { id: "r3", status: "approved" },
+  { deviceName: "tanpa id" },
+]).map((r) => r.id), ["r1", "r2"]);
+assert.deepEqual(normalizePairingRequests(
+  { requests: [{ id: "r9", label: "Tablet" }] })[0].deviceName, "Tablet");
+// Bentuk backend persis: state "menunggu" lolos, "disetujui" tersaring.
+assert.deepEqual(normalizePairingRequests([
+  { id: "r1", deviceName: "HP", requestedAt: t5, expiresAt: t5 + 1,
+    state: "menunggu" },
+  { id: "r2", deviceName: "Laptop", state: "disetujui" },
+]).map((r) => [r.id, r.createdAt]), [["r1", t5]]);
+assert.deepEqual(normalizePairingRequests(null), []);
+assert.deepEqual(normalizePairingRequests("rusak"), []);
+assert.deepEqual(normalizeRemoteSessions({ sessions: [
+  { id: "s1", deviceName: "Laptop", address: "192.168.1.9:4318" },
+  { sessionId: "s2", active: false },
+  { name: "tanpa id" },
+] }).map((s) => s.id), ["s1"]);
+assert.deepEqual(normalizeRemoteSessions(undefined), []);
+// Bentuk backend persis: startedAt -> connectedAt, active false tersaring.
+assert.deepEqual(normalizeRemoteSessions([
+  { id: "s1", deviceName: "HP", startedAt: t5, expiresAt: t5 + 1,
+    lastSeenAt: t5, active: true },
+]).map((x) => [x.id, x.connectedAt]), [["s1", t5]]);
+assert.deepEqual(normalizePairingCode(
+  { code: "AB12", expiresAt: t5 }), { code: "AB12", expiresAt: t5 });
+assert.deepEqual(normalizePairingCode({ pairingCode: "XY99" }),
+  { code: "XY99", expiresAt: null });
+// Hasil remote_pairing_create_code = RemoteAccessStatus backend persis.
+assert.deepEqual(normalizePairingCode(
+  { enabled: true, pairingCode: "AB12CD34", pairingCodeExpiresAt: t5 }),
+  { code: "AB12CD34", expiresAt: t5 });
+assert.equal(normalizePairingCode({}), null);
+assert.equal(normalizePairingCode(null), null);
+for (const cmd of ["remote_pairing_create_code", "remote_requests_list",
+    "remote_request_resolve", "remote_pairing_join", "remote_session_revoke"])
+  assert.ok(mainSrc.includes(`"${cmd}"`), cmd);
+// Nama command lama yang tidak ada di backend tidak boleh dipakai lagi.
+for (const cmd of ["remote_pairing_create", "remote_pairing_requests",
+    "remote_pairing_resolve"])
+  assert.ok(!mainSrc.includes(`"${cmd}"`), cmd);
+assert.ok(mainSrc.includes("sec-remote-address"), "input alamat tuan rumah");
+assert.match(mainSrc, /HTTP tanpa TLS/);
+assert.match(mainSrc, /nextToken|token berikutnya/);
+assert.match(mainSrc, /belum tersedia/);
+assert.match(mainSrc, /Load unpacked/);
+assert.match(mainSrc, /chrome:\/\/extensions/);
+assert.match(mainSrc, /belum bisa lewat internet publik/);
+assert.match(mainSrc, /Cabut sesi/);
+assert.match(mainSrc, /expiryLabel\(a\.expiresAt/);
+assert.match(cssSrc, /\.sec-steps/);
 
 console.log("test-chat-logic: semua lolos");
