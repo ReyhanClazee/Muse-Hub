@@ -139,3 +139,9 @@ dilisensikan di bawah **Apache License 2.0**. Teks lisensi lengkap ada di
 [NOTICE](NOTICE). Nama, logo, dan sponsor penulis asli tidak dipakai.
 
 Muse Hub bukan produk resmi Meta dan tidak berafiliasi dengan Meta.
+
+## Muse Hub 0.9.38 (pre-release)
+
+- Chat bawaan, hilangkan web nempel, status Terhubung.
+- Push isi ZIP apa adanya ke main; docs/ dan .github/workflows/ dipertahankan, tanpa cherry-pick perbaikan lama (compile Windows sudah di sumber).
+- Installer Windows belum code-signed dan runtime Windows belum terbukti; uji dengan akun cadangan.
