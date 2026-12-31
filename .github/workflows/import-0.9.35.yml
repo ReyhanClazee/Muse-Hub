@@ -38,13 +38,19 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib
           p = pathlib.Path('src-tauri/src/session_manager/webview_lifecycle.rs')
-          t = p.read_text(encoding='utf-8')
-          t, n = re.subn(r'(\+ &format!\("window\.__musehubAutoApprove[^\n]*\})),\n(\s*\)\))', r'\1\n\2', t)
+          lines = p.read_text(encoding='utf-8').splitlines(True)
+          out = []
+          n = 0
+          for line in lines:
+              if '__musehubAutoApprove' in line and line.rstrip().endswith('}),'):
+                  line = line.rstrip()[:-1] + '\n'
+                  n += 1
+              out.append(line)
           print('tuple comma replacements', n)
           assert n == 2, n
-          p.write_text(t, encoding='utf-8')
+          p.write_text(''.join(out), encoding='utf-8')
           PY
           git diff
           git config user.name 'github-actions[bot]'
