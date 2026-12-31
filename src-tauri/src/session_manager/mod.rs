@@ -3651,8 +3651,8 @@ impl SessionManager {
           }
           // 0.9.36: show() di luar cache bounds — bounds sama bukan
           // berarti webview sedang terlihat.
+        let _ = wv.show();
         }
-          let _ = wv.show();
       } else if keep_group_offscreen_win {
         Self::resume_warm_entry_if_needed(app, entry, auto_approve);
         let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;

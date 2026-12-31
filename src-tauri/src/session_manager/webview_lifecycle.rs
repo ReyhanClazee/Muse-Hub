@@ -1590,18 +1590,7 @@ impl SessionManager {
     }
   }
 
-  #[cfg(desktop)]
-  #[allow(clippy::too_many_arguments)]
-#[cfg(desktop)]
-  pub(super) async fn attach_desktop_account_webview(self: &Arc<Self>, app: &AppHandle, key: &AccountKey, parsed_uuid: Uuid, profile_dir: &std::path::Path, webview_label: &str, view_instance_id: u64, alive_flag: &Arc<AtomicBool>, load_gen: &Arc<AtomicU64>) -> Result<(), String> {
-    let provider_spec = crate::providers::resolve_provider(&key.provider_id).ok_or_else(|| "unknown provider".to_string())?;
-    let timezone = { let locked = self.inner.lock().await; locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid).and_then(|a| a.timezone.clone()) };
-    let builder = self.build_desktop_account_webview(app, key.clone(), provider_spec, parsed_uuid, profile_dir, timezone.as_deref(), webview_label, view_instance_id, Arc::new(AtomicBool::new(false)), alive_flag.clone(), load_gen.clone());
-    let window = app.get_window("main").ok_or_else(|| "main window not found".to_string())?;
-    window.add_child(builder, tauri::LogicalPosition::new(0.0, 0.0), tauri::LogicalSize::new(800.0, 600.0)).map_err(|e| e.to_string())?;
-    Ok(())
-  }
-
+  
   pub(super) fn build_desktop_account_webview(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1712,7 +1701,6 @@ impl SessionManager {
     .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
       "__MUSEHUB_AUTO_APPROVE_WATCHER__",
       WEBVIEW_AUTO_APPROVE_WATCHER_JS,
-      &format!("window.__musehubAutoApprove = {};", if self.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" }),
     ))
     .initialization_script(BACKGROUND_RAF_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
@@ -1856,7 +1844,6 @@ impl SessionManager {
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
         "__MUSEHUB_AUTO_APPROVE_WATCHER__",
         WEBVIEW_AUTO_APPROVE_WATCHER_JS,
-        &format!("window.__musehubAutoApprove = {};", if mgr_for_popup.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" }),
       ));
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
