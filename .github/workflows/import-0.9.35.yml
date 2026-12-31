@@ -38,13 +38,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import pathlib
+          import pathlib, re
           p = pathlib.Path('src-tauri/src/session_manager/webview_lifecycle.rs')
           t = p.read_text(encoding='utf-8')
-          n = t.count('}),),')
-          print('tuple comma count', n)
+          t, n = re.subn(r'(\+ &format!\("window\.__musehubAutoApprove[^\n]*\})),\n(\s*\)\))', r'\1\n\2', t)
+          print('tuple comma replacements', n)
           assert n == 2, n
-          t = t.replace('}),),', '})),')
           p.write_text(t, encoding='utf-8')
           PY
           git diff
