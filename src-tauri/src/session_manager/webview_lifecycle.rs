@@ -1685,7 +1685,7 @@ impl SessionManager {
     ))
     .initialization_script((LOGIN_CAPTURE_INIT_JS.replace(
       "__MUSEHUB_AUTO_APPROVE_WATCHER__",
-      WEBVIEW_AUTO_APPROVE_WATCHER_JS) + &format!("window.__musehubAutoApprove = {};", if self.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" }),
+      WEBVIEW_AUTO_APPROVE_WATCHER_JS) + &format!("window.__musehubAutoApprove = {};", if self.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" })
     ))
     .initialization_script(BACKGROUND_RAF_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
@@ -1826,7 +1826,7 @@ impl SessionManager {
       .initialization_script(&popup_auto_approve_js)
       .initialization_script((LOGIN_CAPTURE_INIT_JS.replace(
         "__MUSEHUB_AUTO_APPROVE_WATCHER__",
-        WEBVIEW_AUTO_APPROVE_WATCHER_JS) + &format!("window.__musehubAutoApprove = {};", if mgr_for_popup.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" }),
+        WEBVIEW_AUTO_APPROVE_WATCHER_JS) + &format!("window.__musehubAutoApprove = {};", if mgr_for_popup.auto_approve.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" })
       ));
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
