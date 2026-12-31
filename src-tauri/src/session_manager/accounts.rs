@@ -444,7 +444,6 @@ impl SessionManager {
       .data_directory(profile_dir.clone())
       .on_navigation(|url| url.as_str() == "about:blank")
       .focused(false);
-        Ok(builder)
     }).await?;
     #[cfg(target_os = "linux")]
     let webview = {
@@ -756,7 +755,8 @@ impl SessionManager {
           .data_directory(profile_dir.to_path_buf());
           let (position, size) = Self::initial_hidden_child_rect(&window);
           #[cfg(windows)]
-          let temp_wv = platform::create_windows_account_webview(&window, profile_dir, position, size, || Ok(build())).await?;
+          let temp_wv = platform::create_windows_account_webview(&window, profile_dir, position, size, || {
+          }).await?;
           #[cfg(not(windows))]
           let temp_wv = {
             let mut b = build();

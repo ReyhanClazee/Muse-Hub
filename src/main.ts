@@ -15,9 +15,12 @@ import {
   queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
   parseMuseOptions, renderMarkdown, berandaSummary, parseGithubRepo,
   skillInstallMessage, skillRemoveMessage, activityClass,
+  computerKindLabel, computerDetailError, computerStatusLabel,
+  bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
+  backupJadwalLabel, secTimeLabel, appendTranscript, speechErrorLabel,
 } from "./chat_logic";
 
-const APP_VERSION = "0.9.30";
+const APP_VERSION = "0.9.31";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -107,7 +110,8 @@ let toastText = ""; let toastTimer = 0;
 let online = navigator.onLine;
 let akunFilter: "semua" | "terhubung" | "belum" = "semua";
 let akunCari = "";
-let tugasTab: "aktif" | "persetujuan" | "selesai" = "aktif";
+let tugasTab: "semua" | "aktif" | "selesai" = "semua";
+let grupCari = "";
 let pinEntry = ""; let lockMsg = ""; let lockShake = false; let lockCountdown = 0; let countdownTimer = 0;
 const drafts = new Map<string, string>();            // teks input per kunci layar
 const draftGen = new Map<string, number>();          // generasi draft chat
@@ -142,13 +146,24 @@ interface SkillRecord { uuid: string; repo: string; repoUrl: string;
 const skillRecords = (): SkillRecord[] =>
   lsGet<SkillRecord[]>("mh-skill-v1") ?? [];
 const saveSkillRecords = (r: SkillRecord[]): void => { lsSet("mh-skill-v1", r); };
-// Fondasi keamanan lokal: semua default mati, tersimpan di perangkat.
-interface SecPrefs { remote: boolean; ekstensi: boolean; computerUse: boolean;
-  backupAuto: boolean; backupJadwal: string }
-const secPrefs = (): SecPrefs => ({ remote: false, ekstensi: false,
-  computerUse: false, backupAuto: false, backupJadwal: "harian",
-  ...(lsGet<Partial<SecPrefs>>("mh-keamanan-v1") ?? {}) });
-const saveSecPrefs = (v: SecPrefs): void => { lsSet("mh-keamanan-v1", v); };
+// Keamanan Tahap 3: status nyata dari backend, semua default mati di
+// backend. Null = belum terbaca (saklar nonaktif, tidak dikarang mati).
+interface ComputerUseStatus { enabled: boolean; platformSupported: boolean;
+  pending: { id: string; kind: string; detail: string; createdAt: string }[];
+  audit: { id: string; kind: string; detail: string; decision: string; at: string }[] }
+interface ExtensionBridgeStatus { enabled: boolean; listening: boolean;
+  port: number | null; tokenHint: string | null; token?: string | null }
+interface RemoteAccessStatus { enabled: boolean; listening: boolean;
+  address: string | null; tokenHint?: string | null; token?: string | null }
+interface BackupAutoStatus { enabled: boolean; jadwal: "harian" | "mingguan";
+  lastRunAt: string | null; nextRunAt: string | null;
+  history: { at: string; ok: boolean; detail: string }[] }
+let cuStatus: ComputerUseStatus | null = null;
+let extStatus: ExtensionBridgeStatus | null = null;
+let remoteStatus: RemoteAccessStatus | null = null;
+let backupStatus: BackupAutoStatus | null = null;
+let secError = ""; let secLoading = false;
+let cuKind = "open_app";
 let grupSelected = new Set<string>(); let grupMode = "parallel";
 // overlay
 type Sheet =
@@ -468,6 +483,52 @@ function avatarHtml(a: Account, cls = ""): string {
   return `<span class="avatar ${cls}" style="background:${esc(bg)}" aria-hidden="true">${
     img ? `<img src="${esc(img)}" alt="" />` : esc(initial(a.alias))}</span>`;
 }
+
+// Ikon + avatar hewan disalin dari HTML acuan desain (path persis),
+// dipakai shell desktop; ikon mobile tetap dari icons.ts.
+const REF_ICONS: Record<string, string> = {
+  sun: "M12 8a4 4 0 100 8 4 4 0 000-8M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2",
+  moon: "M20 14A8 8 0 1110 4a7 7 0 0010 10z",
+  monitor: "M3 4h18v12H3zM8 21h8M12 16v5",
+  home: "M3 11l9-8 9 8v10H3z",
+  chat: "M4 5h16v11H9l-5 4z",
+  grup: "M8 11a3 3 0 100-6 3 3 0 000 6zM17 11a3 3 0 100-6M2 20c0-6 12-6 12 0M16 15c4 0 6 2 6 5",
+  broadcast: "M4 10v4l12 5V5zM19 9v6",
+  aktivitas: "M3 12h4l3-8 4 16 3-8h4",
+  skill: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 17h6M17 14v6",
+  keamanan: "M12 3l8 3v6c0 5-8 9-8 9s-8-4-8-9V6z",
+  pengaturan: "M4 7h16M4 17h16M9 4v6M15 14v6",
+  lampirkan: "M8 12l7-7a4 4 0 016 6l-9 9a5 5 0 01-7-7l8-8",
+  mik: "M9 6a3 3 0 016 0v5a3 3 0 01-6 0zM5 11a7 7 0 0014 0M12 18v3",
+  cek: "M5 12l5 5 9-10",
+  jam: "M12 3a9 9 0 100 18 9 9 0 000-18M12 7v5l3 2",
+};
+const refIco = (name: string, size = 22): string =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="${REF_ICONS[name]}"/></svg>`;
+const ANIMAL_SVG: Record<string, string> = {
+  Kucing: "<path d=\"M11 32L13 8l17 12zM53 32L51 8 34 20z\" fill=\"#f4a85c\"/><path d=\"M15 22l1-9 8 7zM49 22l-1-9-8 7z\" fill=\"#f8b8b8\"/><circle cx=\"32\" cy=\"37\" r=\"22\" fill=\"#f4a85c\" /><ellipse cx=\"32\" cy=\"45\" rx=\"11\" ry=\"8\" fill=\"#fff3e3\" /><circle cx=\"24\" cy=\"34\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"25\" cy=\"33\" r=\"1\" fill=\"#fff\" /><circle cx=\"40\" cy=\"34\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"41\" cy=\"33\" r=\"1\" fill=\"#fff\" /><circle cx=\"17\" cy=\"42\" r=\"3.5\" fill=\"#f59ca9\" /><circle cx=\"47\" cy=\"42\" r=\"3.5\" fill=\"#f59ca9\" /><path d=\"M29 40h6l-3 3z\" fill=\"#d9667a\"/><path d=\"M27 44q2.500 3 5 0q2.500 3 5 0\" fill=\"none\" stroke=\"#2b211d\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>",
+  Anjing: "<circle cx=\"32\" cy=\"36\" r=\"21\" fill=\"#dda66b\" /><ellipse cx=\"11\" cy=\"34\" rx=\"7\" ry=\"15\" fill=\"#8a5a36\" transform=\"rotate(15 11 34)\"/><ellipse cx=\"53\" cy=\"34\" rx=\"7\" ry=\"15\" fill=\"#8a5a36\" transform=\"rotate(-15 53 34)\"/><ellipse cx=\"32\" cy=\"45\" rx=\"12\" ry=\"9\" fill=\"#f8e8d0\" /><circle cx=\"24\" cy=\"34\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"25\" cy=\"33\" r=\"1\" fill=\"#fff\" /><circle cx=\"40\" cy=\"34\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"41\" cy=\"33\" r=\"1\" fill=\"#fff\" /><circle cx=\"17\" cy=\"42\" r=\"3.5\" fill=\"#f59ca9\" /><circle cx=\"47\" cy=\"42\" r=\"3.5\" fill=\"#f59ca9\" /><ellipse cx=\"32\" cy=\"41\" rx=\"4\" ry=\"3\" fill=\"#2b211d\" /><ellipse cx=\"32\" cy=\"51\" rx=\"3\" ry=\"3.5\" fill=\"#f2798a\" /><path d=\"M27 46q2.500 3 5 0q2.500 3 5 0\" fill=\"none\" stroke=\"#2b211d\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>",
+  Jerapah: "<path d=\"M22 8h3v12h-3zM39 8h3v12h-3z\" fill=\"#b9772f\"/><circle cx=\"23.5\" cy=\"8\" r=\"3.5\" fill=\"#7a4a22\" /><circle cx=\"40.5\" cy=\"8\" r=\"3.5\" fill=\"#7a4a22\" /><ellipse cx=\"12\" cy=\"27\" rx=\"8\" ry=\"5\" fill=\"#f6c945\" /><ellipse cx=\"52\" cy=\"27\" rx=\"8\" ry=\"5\" fill=\"#f6c945\" /><ellipse cx=\"32\" cy=\"36\" rx=\"18\" ry=\"21\" fill=\"#f6c945\" /><circle cx=\"21\" cy=\"23\" r=\"4\" fill=\"#c9822f\" /><circle cx=\"43\" cy=\"24\" r=\"3\" fill=\"#c9822f\" /><circle cx=\"32\" cy=\"21\" r=\"2.5\" fill=\"#c9822f\" /><ellipse cx=\"32\" cy=\"48\" rx=\"14\" ry=\"10\" fill=\"#f8e4b5\" /><circle cx=\"24\" cy=\"34\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"25\" cy=\"33\" r=\"1\" fill=\"#fff\" /><circle cx=\"40\" cy=\"34\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"41\" cy=\"33\" r=\"1\" fill=\"#fff\" /><circle cx=\"17\" cy=\"42\" r=\"3.5\" fill=\"#f59ca9\" /><circle cx=\"47\" cy=\"42\" r=\"3.5\" fill=\"#f59ca9\" /><circle cx=\"27\" cy=\"46\" r=\"1.5\" fill=\"#7a4a22\" /><circle cx=\"37\" cy=\"46\" r=\"1.5\" fill=\"#7a4a22\" /><path d=\"M27 51q2.500 3 5 0q2.500 3 5 0\" fill=\"none\" stroke=\"#2b211d\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>",
+  Kelinci: "<ellipse cx=\"23\" cy=\"15\" rx=\"6\" ry=\"15\" fill=\"#fbf7f5\" stroke=\"#6b4f3f\" stroke-width=\"1.2\"/><ellipse cx=\"41\" cy=\"15\" rx=\"6\" ry=\"15\" fill=\"#fbf7f5\" stroke=\"#6b4f3f\" stroke-width=\"1.2\"/><ellipse cx=\"23\" cy=\"15\" rx=\"2.5\" ry=\"10\" fill=\"#f8b8c0\" /><ellipse cx=\"41\" cy=\"15\" rx=\"2.5\" ry=\"10\" fill=\"#f8b8c0\" /><circle cx=\"32\" cy=\"40\" r=\"20\" fill=\"#fbf7f5\" stroke=\"#6b4f3f\" stroke-width=\"1.2\"/><circle cx=\"24\" cy=\"37\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"25\" cy=\"36\" r=\"1\" fill=\"#fff\" /><circle cx=\"40\" cy=\"37\" r=\"3\" fill=\"#2b211d\" /><circle cx=\"41\" cy=\"36\" r=\"1\" fill=\"#fff\" /><circle cx=\"17\" cy=\"45\" r=\"3.5\" fill=\"#f59ca9\" /><circle cx=\"47\" cy=\"45\" r=\"3.5\" fill=\"#f59ca9\" /><ellipse cx=\"32\" cy=\"43\" rx=\"2.5\" ry=\"2\" fill=\"#d9667a\" /><path d=\"M27 46q2.500 3 5 0q2.500 3 5 0\" fill=\"none\" stroke=\"#2b211d\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>",
+  Panda: "<circle cx=\"15\" cy=\"18\" r=\"9\" fill=\"#2b2b30\" /><circle cx=\"49\" cy=\"18\" r=\"9\" fill=\"#2b2b30\" /><circle cx=\"32\" cy=\"36\" r=\"22\" fill=\"#fff\" stroke=\"#6b4f3f\" stroke-width=\"1.2\"/><ellipse cx=\"23\" cy=\"34\" rx=\"6.5\" ry=\"8\" fill=\"#2b2b30\" transform=\"rotate(35 23 34)\"/><ellipse cx=\"41\" cy=\"34\" rx=\"6.5\" ry=\"8\" fill=\"#2b2b30\" transform=\"rotate(-35 41 34)\"/><circle cx=\"24\" cy=\"33\" r=\"2.5\" fill=\"#fff\" /><circle cx=\"40\" cy=\"33\" r=\"2.5\" fill=\"#fff\" /><ellipse cx=\"32\" cy=\"43\" rx=\"4\" ry=\"3\" fill=\"#2b2b30\" /><path d=\"M27 47q2.500 3 5 0q2.500 3 5 0\" fill=\"none\" stroke=\"#2b211d\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>",
+  Katak: "<circle cx=\"19\" cy=\"21\" r=\"11\" fill=\"#8fcf6a\" /><circle cx=\"45\" cy=\"21\" r=\"11\" fill=\"#8fcf6a\" /><ellipse cx=\"32\" cy=\"39\" rx=\"24\" ry=\"18\" fill=\"#8fcf6a\" /><circle cx=\"19\" cy=\"21\" r=\"7\" fill=\"#fff\" /><circle cx=\"45\" cy=\"21\" r=\"7\" fill=\"#fff\" /><circle cx=\"19\" cy=\"22\" r=\"3.5\" fill=\"#2b211d\" /><circle cx=\"45\" cy=\"22\" r=\"3.5\" fill=\"#2b211d\" /><circle cx=\"15\" cy=\"41\" r=\"4\" fill=\"#f59ca9\" /><circle cx=\"49\" cy=\"41\" r=\"4\" fill=\"#f59ca9\" /><path d=\"M22 43q10 9 20 0\" fill=\"none\" stroke=\"#2b4a1d\" stroke-width=\"2\" stroke-linecap=\"round\"/>",
+};
+const ANIMAL_BGS = ["#dbe7fb", "#dcead9", "#e8e1f6", "#f3ead9", "#e6e8ee", "#d9f2e4"];
+const animalSvg = (name: string, size = 37): string =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">${ANIMAL_SVG[name] ?? ANIMAL_SVG.Kucing}</svg>`;
+// Avatar desktop gaya acuan: hewan di kotak pastel radius 14. Pilihan
+// hewan form tidak tersimpan backend, jadi hewan diturunkan stabil
+// dari UUID akun; foto profil nyata tetap didahulukan.
+function deskAvatarHtml(a: Account, cls = ""): string {
+  const img = safeImg(a.profileAvatarUrl) || safeImg(a.avatarUrl);
+  let h = 0; for (const c of a.uuid ?? a.alias) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const i = h % AVATAR_ANIMALS.length;
+  return `<span class="desk-av ${cls}" style="background:${ANIMAL_BGS[i]}" aria-hidden="true">${
+    img ? `<img src="${esc(img)}" alt="" />` : animalSvg(AVATAR_ANIMALS[i])}</span>`;
+}
+const deskStatus = (a: Account): string =>
+  isWorking(a) ? "Bekerja" : a.authState === "authenticated" ? "Siap"
+  : a.authState === "logged_out" ? "Logout" : "Belum diketahui";
 const logoHtml = (cls = ""): string =>
   `<div class="logo ${cls}" aria-hidden="true"><i></i><i></i></div>`;
 const emptyHtml = (icon: IconName, judul: string, isi: string, tombol = ""): string =>
@@ -552,130 +613,208 @@ const page = (inner: string, tab?: Tab): string =>
    desktop disembunyikan CSS sehingga Android tidak berubah.
    Fitur belum jadi diparkir nonaktif berlabel Segera, tidak pura-pura
    berfungsi. Proxy ikut diparkir di belakang. */
-function desktopActiveTab(): Tab {
+function desktopActiveKey(): string {
   switch (screen.name) {
     case "akun": case "tambahAkun": case "editProfil":
-    case "detailAkun": case "chatPribadi": return "akun";
-    case "grup": case "buatGrup": case "chatGrup": case "broadcast": return "grup";
-    case "tugas": case "skill": return "tugas";
-    case "pengaturan": case "keamanan": case "tentang": return "pengaturan";
+    case "detailAkun": case "chatPribadi": return "chat";
+    case "grup": case "buatGrup": case "chatGrup": return "grup";
+    case "broadcast": return "broadcast";
+    case "tugas": return "aktivitas";
+    case "skill": return "skill";
+    case "keamanan": return "keamanan";
+    case "pengaturan": case "tentang": return "pengaturan";
     default: return "beranda";
   }
 }
+const usedPct = (a: Account): number | null =>
+  a.quotaPercent != null ? clampPercent(100 - a.quotaPercent) : null;
+const quotaBarRow = (a: Account): string => {
+  const u = usedPct(a);
+  return `<div><div class="desk-r"><b class="grow ellipsis">${esc(a.alias)}</b>
+    <span class="desk-m">${u != null ? `${u}% terpakai` : "belum diketahui"}</span></div>
+    <div class="desk-bar"><i style="width:${u ?? 0}%"></i></div></div>`;
+};
+function mingguIniHtml(): string {
+  const list = accounts();
+  return `<section class="desk-k desk-col desk-week" aria-label="Minggu ini">
+    <h3>Minggu ini</h3>
+    <p class="desk-m">Token minggu ini belum diketahui · reset mingguan</p>
+    ${list.length ? list.map(quotaBarRow).join("")
+      : `<p class="desk-m">Belum ada akun.</p>`}
+  </section>`;
+}
 function desktopSidebarHtml(): string {
   const list = accounts();
-  // Panel daftar berubah isi: statistik di Beranda, daftar grup di Grup.
   if (screen.name === "beranda") {
-    const bs = berandaSummary(list);
-    const today = new Date(); today.setHours(0,0,0,0);
+    const today = new Date(); today.setHours(0, 0, 0, 0);
     const t0 = today.getTime();
     const countSince = (msgs: Msg[]) => msgs.filter((m) =>
       m.role === "user" && (m.createdAtMs ?? 0) >= t0).length;
-    const chatN = list.reduce((n,a) => n + countSince(directMsgs(a.uuid)), 0);
-    const grupN = groups().reduce((n,g) => n + countSince(g.messages), 0);
-    return `<aside class="desk-side" aria-label="Statistik">
-      <b>Statistik</b>
-      <section class="desk-quota" style="margin-top:0"><b>Token</b>
-        <p class="muted small">Hari ini: belum diketahui</p>
-        <p class="muted small">Minggu ini: belum diketahui</p>
-        <p class="muted small">Muse hanya memberi persentase kuota, bukan jumlah token.</p></section>
-      <section class="desk-quota" style="margin-top:0"><b>Kuota per akun</b>
-        ${list.length ? list.map((a) => `<p class="muted small">${esc(a.alias)} — ${esc(quotaLabel(a))}</p>`).join("")
-          : `<p class="muted small">Belum ada akun.</p>`}
-        <p class="muted small">Rata-rata sisa ${bs.avg != null ? bs.avg + "%" : "belum diketahui"} (${bs.counted}/${bs.loggedIn} akun login berdata)</p></section>
-      <section class="desk-quota" style="margin-top:0"><b>Pesan terkirim hari ini</b>
-        <p class="muted small">Chat ${chatN} · Grup ${grupN} · Broadcast belum diketahui</p></section>
-      <button class="btn sm" data-act="sync-kuota" ${isBusy("kuota") ? "disabled" : ""}>Sinkronkan kuota</button>
+    const chatN = list.reduce((n, a) => n + countSince(directMsgs(a.uuid)), 0);
+    const grupN = groups().reduce((n, g) => n + countSince(g.messages), 0);
+    const total = chatN + grupN;
+    const jenis = (label: string, n: number): string => {
+      const pct = total ? Math.round((n / total) * 100) : 0;
+      return `<div><div class="desk-r"><b class="grow">${label}</b>
+        <span class="desk-m">${total ? `${pct}% · ${n} pesan` : "belum ada pesan"}</span></div>
+        <div class="desk-bar"><i style="width:${pct}%"></i></div></div>`;
+    };
+    return `<aside class="desk-side" aria-label="Statistik pemakaian">
+      <h3>Statistik pemakaian</h3>
+      <p class="desk-m">Muse hanya memberi persentase kuota, bukan jumlah token.</p>
+      <div class="desk-k"><h2>—</h2><p class="desk-m">token hari ini · belum diketahui</p></div>
+      <div class="desk-k"><h2>—</h2><p class="desk-m">token minggu ini · belum diketahui</p></div>
+      <div class="desk-k desk-col"><h3>Kuota per akun</h3>
+        ${list.length ? list.map(quotaBarRow).join("")
+          : `<p class="desk-m">Belum ada akun.</p>`}</div>
+      <div class="desk-k desk-col"><h3>Pemakaian per jenis</h3>
+        ${jenis("Chat", chatN)}${jenis("Grup", grupN)}
+        <div><div class="desk-r"><b class="grow">Broadcast</b>
+          <span class="desk-m">belum diketahui</span></div>
+          <div class="desk-bar"><i style="width:0%"></i></div></div>
+      </div>
     </aside>`;
   }
   if (screen.name === "grup" || screen.name === "buatGrup" || screen.name === "chatGrup") {
-    const gs = groups();
+    const curGrupId = screen.name === "chatGrup" ? screen.id : "";
+    const q = grupCari.trim().toLowerCase();
+    const gs = groups().filter((g) => !q || g.name.toLowerCase().includes(q));
     return `<aside class="desk-side" aria-label="Daftar grup">
-      <div class="row"><b class="grow">Grup</b>
-        <button class="icon-btn" data-act="nav" data-arg="buatGrup" aria-label="Buat grup">${ico("plus")}</button></div>
-      ${gs.length ? `<div class="desk-accts">${gs.map((g) => {
+      <div class="desk-r desk-nowrap">
+        <input class="desk-search" type="search" placeholder="Cari grup" data-keep="grup-cari"
+          value="${esc(grupCari)}" aria-label="Cari grup" />
+        <button class="desk-btn" data-act="noop" title="Filter grup — segera">Filter</button>
+        <button class="desk-btn desk-plus" data-act="nav" data-arg="buatGrup" aria-label="Tambah">+</button>
+      </div>
+      <div class="desk-accts">${gs.length ? gs.map((g) => {
         const members = g.members.map((m) => accountBy(m.uuid)).filter(Boolean) as Account[];
-        const ronde = g.messages.filter((m) => m.role === "user").length;
-        return `<button class="desk-acct ${screen.name === "chatGrup" && screen.id === g.id ? "on" : ""}"
-          data-act="chat-grup" data-arg="${esc(g.id)}">
-          <span class="stack-avatars">${members.slice(0,3).map((a) => avatarHtml(a,"sm")).join("")}</span>
-          <span class="grow"><span class="name ellipsis">${esc(g.name)}</span>
-          <span class="muted small ellipsis">${members.length} anggota · ${esc(workflowLabel(g.workflowMode))} · Ronde ${ronde}</span></span></button>`;
-      }).join("")}</div>`
-      : `<div class="desk-empty"><b>Belum ada grup</b>
-         <button class="btn sm" data-act="nav" data-arg="buatGrup">${ico("plus")} Buat grup</button></div>`}
+        const on = curGrupId === g.id;
+        const initials = g.name.split(/\s+/).slice(0, 2).map((w) => w[0] ?? "").join("").toUpperCase() || "?";
+        return `<button class="desk-acct ${on ? "on" : ""}" data-act="chat-grup"
+          data-arg="${esc(g.id)}" aria-current="${on ? "page" : "false"}">
+          <span class="desk-av desk-av-txt" aria-hidden="true">${esc(initials)}</span>
+          <span class="grow"><b class="ellipsis desk-block">${esc(g.name)}</b>
+          <span class="desk-m ellipsis desk-block">${members.length} akun · ${esc(workflowLabel(g.workflowMode))}</span></span></button>`;
+      }).join("") : `<div class="desk-k desk-col"><b>${groups().length ? "Tidak ada grup yang cocok" : "Belum ada grup"}</b>
+        <p class="desk-m">Buat grup untuk mengobrol dengan beberapa akun sekaligus.</p>
+        <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="buatGrup">+ Buat grup</button></div>`}
+      </div>
+      ${mingguIniHtml()}
     </aside>`;
   }
-  const bs = berandaSummary(list);
-  const rows = list.map((a) => {
-    const st = statusOf(a);
-    const pct = a.quotaPercent != null ? clampPercent(a.quotaPercent) : null;
-    const act = a.authState === "authenticated" ? "chat-akun" : "detail-akun";
-    const active = (screen.name === "chatPribadi" || screen.name === "detailAkun")
-      && screen.uuid === a.uuid;
-    return `<button class="desk-acct ${active ? "on" : ""}" data-act="${act}"
-      data-arg="${esc(a.uuid)}" aria-current="${active ? "page" : "false"}">
-      ${avatarHtml(a)}
-      <span class="grow"><span class="name ellipsis">${esc(a.alias)}</span>
-      <span class="muted small ellipsis">${esc([st.label, a.role].filter(Boolean).join(" · "))}</span>
-      ${pct != null ? `<span class="desk-bar" role="img" aria-label="Sisa kuota ${pct}%"><i style="width:${pct}%"></i></span>` : ""}
-      <span class="muted small ellipsis">${esc(quotaLabel(a))}</span></span>
-      <span class="dot ${st.cls}" aria-hidden="true"></span></button>`;
-  }).join("");
+  const curUuid = (screen.name === "chatPribadi" || screen.name === "detailAkun" ||
+    screen.name === "editProfil") ? screen.uuid : "";
+  const q = akunCari.trim().toLowerCase();
+  const shown = list.filter((a) =>
+    (akunFilter === "semua" ||
+      (akunFilter === "terhubung" && a.authState === "authenticated") ||
+      (akunFilter === "belum" && a.authState !== "authenticated")) &&
+    (!q || a.alias.toLowerCase().includes(q) || (a.role ?? "").toLowerCase().includes(q) ||
+      (a.accountEmail ?? "").toLowerCase().includes(q)));
+  const nextFilter = akunFilter === "semua" ? "terhubung"
+    : akunFilter === "terhubung" ? "belum" : "semua";
   return `<aside class="desk-side" aria-label="Akun dan kuota">
-    <div class="row"><b class="grow">Akun</b>
-      <button class="icon-btn" data-act="nav" data-arg="tambahAkun"
-        aria-label="Tambah akun">${ico("plus")}</button></div>
-    ${list.length ? `<div class="desk-accts">${rows}</div>`
-      : `<div class="desk-empty"><b>Belum ada akun</b>
-         <p class="muted small">Tambahkan akun Muse pertamamu. Sesi tiap akun terpisah dan terenkripsi di perangkat ini.</p>
-         <button class="btn sm" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button></div>`}
-    <section class="desk-quota" aria-label="Ringkasan kuota">
-      <div class="row"><b class="grow">Kuota</b>
-        <button class="icon-btn plain" data-act="sync-kuota"
-          aria-label="Sinkronkan kuota" ${isBusy("kuota") ? "disabled" : ""}>${ico("refresh")}</button></div>
-      <p class="muted small">${bs.avg != null
-        ? `Rata-rata sisa ${bs.avg}% dari ${bs.counted}/${bs.loggedIn} akun login`
-        : "Kuota belum diketahui — belum ada data dari akun login mana pun."}</p>
-      ${isBusy("kuota") ? `<p class="muted small">Menyinkronkan kuota…</p>` : ""}
-    </section></aside>`;
+    <div class="desk-r desk-nowrap">
+      <input class="desk-search" type="search" placeholder="Cari akun" data-keep="akun-cari"
+        value="${esc(akunCari)}" aria-label="Cari akun" />
+      <button class="desk-btn ${akunFilter !== "semua" ? "on" : ""}" data-act="akun-filter"
+        data-arg="${nextFilter}" title="Filter: ${akunFilter === "semua" ? "semua akun"
+          : akunFilter === "terhubung" ? "terhubung" : "belum login"} — ketuk untuk mengganti">Filter</button>
+      <button class="desk-btn desk-plus" data-act="nav" data-arg="tambahAkun" aria-label="Tambah">+</button>
+    </div>
+    <div class="desk-accts">${shown.length ? shown.map((a) => {
+      const st = statusOf(a);
+      const pct = a.quotaPercent != null ? clampPercent(a.quotaPercent) : null;
+      const act = a.authState === "authenticated" ? "chat-akun" : "detail-akun";
+      const on = curUuid === a.uuid;
+      return `<button class="desk-acct ${on ? "on" : ""}" data-act="${act}"
+        data-arg="${esc(a.uuid)}" aria-current="${on ? "page" : "false"}">
+        ${deskAvatarHtml(a)}
+        <span class="grow"><b class="ellipsis desk-block">${esc(a.alias)}</b>
+        <span class="desk-m ellipsis desk-block"><span class="dot ${st.cls} desk-dot" aria-hidden="true"></span> ${esc([deskStatus(a), a.role].filter(Boolean).join(" · "))}</span>
+        ${pct != null ? `<span class="desk-bar" role="img" aria-label="Sisa kuota ${pct}%"><i style="width:${pct}%"></i></span>` : ""}
+        <span class="desk-m ellipsis desk-block">${pct != null ? `Sisa kuota ${pct}%` : "Sisa kuota: belum diketahui"}</span></span></button>`;
+    }).join("") : `<div class="desk-k desk-col"><b>${list.length ? "Tidak ada akun yang cocok" : "Belum ada akun"}</b>
+      <p class="desk-m">${list.length ? "Coba kata kunci atau filter lain."
+        : "Tambahkan akun Muse pertamamu. Sesi tiap akun terpisah dan terenkripsi di perangkat ini."}</p>
+      <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button></div>`}
+    </div>
+    ${mingguIniHtml()}
+  </aside>`;
+}
+function deskHeadHtml(): { title: string; sub: string } {
+  switch (screen.name) {
+    case "beranda": return { title: "Beranda", sub: "" };
+    case "akun": case "tambahAkun": case "editProfil":
+      return { title: "Chat", sub: accounts().length ? "" : "Belum ada akun" };
+    case "detailAkun": { const a = accountBy(screen.uuid);
+      return { title: a?.alias ?? "Chat", sub: a ? deskStatus(a) : "" }; }
+    case "chatPribadi": { const a = accountBy(screen.uuid);
+      const u = a ? usedPct(a) : null;
+      return { title: a?.alias ?? "Chat",
+        sub: a ? `Muse · ${u != null ? `kuota terpakai ${u}%` : "kuota belum diketahui"}` : "" }; }
+    case "grup": case "buatGrup":
+      return { title: "Grup", sub: groups().length ? "" : "Belum ada grup" };
+    case "chatGrup": { const gid = screen.id; const g = groups().find((x) => x.id === gid);
+      const ronde = g?.messages.filter((m) => m.role === "user").length ?? 0;
+      return { title: g?.name ?? "Grup", sub: g
+        ? `${workflowLabel(g.workflowMode)} · ronde ${ronde} · ${g.members.length} akun` : "" }; }
+    case "broadcast": return { title: "Broadcast", sub: "Satu prompt, banyak akun" };
+    case "tugas": return { title: "Aktivitas", sub: "Hari ini" };
+    case "skill": return { title: "Skill", sub: "Per repo GitHub" };
+    case "keamanan": return { title: "Keamanan", sub: "Data lokal" };
+    case "pengaturan": case "tentang": return { title: "Pengaturan", sub: "" };
+    default: return { title: "Muse Hub", sub: "" };
+  }
 }
 function desktopShellHtml(inner: string): string {
   if (screen.name === "boot" || screen.name === "mulai" || screen.name === "terkunci")
     return inner;
-  const active = desktopActiveTab();
+  const active = desktopActiveKey();
   const tema = themeMode();
-  const rail = (target: string, icon: IconName, label: string, on = false): string =>
-    `<button data-act="nav" data-arg="${target}" class="${on ? "on" : ""}"
-      aria-label="${label}" title="${label}" aria-current="${on ? "page" : "false"}">${ico(icon)}</button>`;
-  const themeBtn = (mode: ThemeMode, icon: IconName, label: string): string =>
-    `<button data-act="pilih-tema" data-arg="${mode}" class="desk-chip ${tema === mode ? "on" : ""}"
-      aria-label="Tema ${label}" title="Tema ${label}" aria-pressed="${tema === mode}">${ico(icon)}</button>`;
+  const rail = (target: string, icon: string, label: string): string =>
+    `<button data-act="nav" data-arg="${target}" class="${active === label.toLowerCase() ? "on" : ""}"
+      aria-label="${label}" title="${label}"
+      aria-current="${active === label.toLowerCase() ? "page" : "false"}">${refIco(icon)}</button>`;
+  const themeBtn = (mode: ThemeMode, icon: string, label: string): string =>
+    `<button data-act="pilih-tema" data-arg="${mode}" class="desk-btn desk-theme ${tema === mode ? "on" : ""}"
+      aria-label="${label}" title="${label}" aria-pressed="${tema === mode}">${refIco(icon, 18)}</button>`;
+  const head = deskHeadHtml();
   return `<div class="desk-shell">
     <header class="desk-top">
-      <span class="desk-brand">Muse Hub</span>
-      <button class="desk-chip" disabled aria-disabled="true" title="Akun Terhubung — segera">Akun Terhubung <span class="badge">Segera</span></button>
-      <button class="desk-chip" disabled aria-disabled="true" title="Proxy belum aktif — segera">Proxy <span class="badge">Segera</span></button>
-      <button class="desk-chip" disabled aria-disabled="true" title="Catatan — segera">Catatan <span class="badge">Segera</span></button>
+      <h2 class="desk-brand">Muse Hub</h2>
+      <button class="desk-btn" disabled aria-disabled="true" title="Kontak — segera">Kontak</button>
+      <button class="desk-btn" disabled aria-disabled="true" title="Proxy — segera">Proxy</button>
+      <button class="desk-btn" disabled aria-disabled="true" title="Catatan — segera">Catatan</button>
       <span class="grow"></span>
-      <button class="desk-chip" disabled aria-disabled="true" title="Perintah Ctrl K — segera">Perintah Ctrl K</button>
-      ${themeBtn("terang", "sun", "terang")}${themeBtn("gelap", "moon", "gelap")}${themeBtn("sistem", "monitor", "sistem")}
-      <button class="btn sm" data-act="nav" data-arg="tambahAkun">Masuk</button>
+      <button class="desk-btn" disabled aria-disabled="true" title="Perintah Ctrl K — segera">Perintah&nbsp; Ctrl K</button>
+      ${themeBtn("terang", "sun", "Tema terang")}${themeBtn("gelap", "moon", "Tema gelap")}${themeBtn("sistem", "monitor", "Ikuti sistem")}
+      <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="tambahAkun">Masuk</button>
     </header>
     <div class="desk-body">
       <nav class="desk-rail" aria-label="Menu utama">
-        ${rail("beranda", "home", "Beranda", active === "beranda")}
-        ${rail("akun", "message", "Chat", active === "akun")}
-        ${rail("grup", "users", "Grup", active === "grup")}
-        ${rail("broadcast", "megaphone", "Broadcast", screen.name === "broadcast")}
-        ${rail("tugas", "chart", "Aktivitas dan tugas", active === "tugas")}
-        <span class="grow"></span>
-        ${rail("skill", "grid", "Skill", screen.name === "skill")}
-        ${rail("keamanan", "shield", "Keamanan", screen.name === "keamanan")}
-        ${rail("pengaturan", "gear", "Pengaturan", active === "pengaturan" && screen.name !== "keamanan")}
+        ${rail("beranda", "home", "Beranda")}
+        ${rail("akun", "chat", "Chat")}
+        ${rail("grup", "grup", "Grup")}
+        ${rail("broadcast", "broadcast", "Broadcast")}
+        ${rail("tugas", "aktivitas", "Aktivitas")}
+        <hr class="desk-rail-sep" />
+        ${rail("skill", "skill", "Skill")}
+        ${rail("keamanan", "keamanan", "Keamanan")}
+        ${rail("pengaturan", "pengaturan", "Pengaturan")}
       </nav>
       ${desktopSidebarHtml()}
-      <div class="desk-main">${inner}</div>
+      <div class="desk-main">
+        <div class="desk-head">
+          <h3>${esc(head.title)}</h3>
+          ${head.sub ? `<span class="desk-m">${esc(head.sub)}</span>` : ""}
+          <span class="grow"></span>
+          <button class="desk-btn" data-act="muat-ulang">Muat ulang</button>
+          <button class="desk-btn desk-dots" disabled aria-disabled="true"
+            aria-label="Menu lain" title="Menu lain — segera">···</button>
+        </div>
+        <div class="desk-scroll">${inner}</div>
+      </div>
     </div></div>`;
 }
 
@@ -683,21 +822,37 @@ function desktopShellHtml(inner: string): string {
 function berandaHtml(): string {
   const list = accounts();
   const bs = berandaSummary(list);
-  const avg = bs.avg; const counted = bs.counted;
+  const avg = bs.avg;
   const working = list.filter(isWorking).length;
   const approvals = [...list.flatMap((a) => directMsgs(a.uuid)),
     ...groups().flatMap((g) => g.messages)]
     .filter((m) => m.status === "waiting_approval").length;
+  const needLogin = list.find((a) => a.authState !== "authenticated");
   const resetLabel = list.map((a) => cleanLabel(a.quotaDetail?.planSubtext))
     .find((x) => x && /reset|berakhir/i.test(x)) ?? "belum diketahui";
   const recent = [...groups().flatMap((g) => g.messages.map((m) => ({ m, where: g.name }))),
     ...list.flatMap((a) => directMsgs(a.uuid).map((m) => ({ m, where: a.alias })))]
-    .filter((x) => x.m.createdAtMs).sort((x,y) => (y.m.createdAtMs??0)-(x.m.createdAtMs??0)).slice(0,5);
+    .filter((x) => x.m.createdAtMs && x.m.role !== "user")
+    .sort((x, y) => (y.m.createdAtMs ?? 0) - (x.m.createdAtMs ?? 0)).slice(0, 6);
   const fresh = quotaFreshness(list.map((a) => ({
     percent: a.quotaPercent, syncedAtMs: a.quotaSyncedAtMs })), Date.now());
   const syncing = isBusy("kuota");
-  const tanggal = new Date().toLocaleDateString("id-ID",
-    { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  // Grafik 7 hari dari pesan terkirim nyata (bukan token karangan).
+  const days = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - (6 - i));
+    const t0 = d.getTime(); const t1 = t0 + 86_400_000;
+    const n = [...list.flatMap((a) => directMsgs(a.uuid)),
+      ...groups().flatMap((g) => g.messages)]
+      .filter((m) => m.role === "user" && (m.createdAtMs ?? 0) >= t0 &&
+        (m.createdAtMs ?? 0) < t1).length;
+    return { label: d.toLocaleDateString("id-ID", { weekday: "short" }), n };
+  });
+  const maxDay = Math.max(1, ...days.map((d) => d.n));
+  const info = (icon: string, label: string, value: string, sub: string): string =>
+    `<div class="desk-k desk-r desk-nowrap info-card">
+      <span class="desk-av desk-av-sm" aria-hidden="true">${refIco(icon, 18)}</span>
+      <div class="grow"><p class="desk-m">${label}</p>
+      <b class="info-val">${esc(value)}</b><p class="desk-m">${esc(sub)}</p></div></div>`;
   const aktif = list.slice(0, 6).map((a) => {
     const st = statusOf(a);
     return `<button class="list-item" data-act="detail-akun" data-arg="${esc(a.uuid)}">
@@ -710,51 +865,84 @@ function berandaHtml(): string {
       <span class="status-txt">${esc(st.label)}</span></button>`;
   }).join("");
   return page(`
-    <div class="row"><div class="grow"><h1>Halo</h1><p class="sub">${esc(tanggal)}</p></div>
-      <button class="icon-btn" data-act="sync-kuota" aria-label="Sinkronkan kuota" ${syncing ? "disabled" : ""}>${ico("refresh")}</button></div>
-    <section class="hero-card" aria-label="Ringkasan kuota">
-      <div class="lbl">Penghitung kuota — rata-rata sisa${avg != null
-        ? ` dari ${counted}/${bs.loggedIn} akun login` : ""}</div>
-      <div class="row" style="gap:18px;align-items:center">
-        <div class="quota-ring" role="img" aria-label="${avg != null ? `Masih tersisa ${avg}%` : "Sisa kuota belum diketahui"}"
-          style="--pct:${avg ?? 0}"><b>${avg != null ? avg + "%" : "—"}</b><span>masih tersisa</span></div>
-        <div class="grow"><div class="lbl">Total token: belum diketahui</div>
-        <div class="lbl">Terpakai: belum diketahui</div>
-        <div class="lbl">Sisa: ${avg != null ? avg + "% (persentase saja)" : "belum diketahui"}</div></div>
+    <div class="desk-r beranda-head">
+      <h1>Halo</h1>
+      <button class="icon-btn mob-only" data-act="sync-kuota" aria-label="Sinkronkan kuota" ${syncing ? "disabled" : ""}>${ico("refresh")}</button>
+      <button class="desk-btn desk-btn-blue desk-only" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>
+      <button class="desk-btn desk-only" data-act="nav" data-arg="buatGrup">Buat grup</button>
+    </div>
+    <section class="desk-k token-card" aria-label="Penghitung token">
+      <div class="desk-r"><h2 class="grow">Penghitung token</h2>
+        <span class="desk-m">${avg != null
+          ? `Rata-rata sisa dari ${bs.counted}/${bs.loggedIn} akun login · persentase saja`
+          : "Persentase saja · belum ada data kuota"}</span></div>
+      <div class="token-grid">
+        <div class="donut" role="img" aria-label="${avg != null ? `Sisa token ${avg} persen` : "Sisa kuota belum diketahui"}"
+          style="background:conic-gradient(#2563eb ${(avg ?? 0) * 3.6}deg,var(--line) 0)">
+          <div class="donut-in"><div class="donut-pct">${avg != null ? avg + "%" : "—"}</div>
+          <span class="desk-m">masih tersisa</span></div>
+        </div>
+        <div class="desk-col">
+          <div class="token-3">
+            <div class="desk-k"><p class="desk-m">Token punya</p>
+              <div class="token-num">—</div><p class="desk-m">belum diketahui</p></div>
+            <div class="desk-k"><p class="desk-m">Sudah dipakai</p>
+              <div class="token-num" style="color:#c2571a">${avg != null ? (100 - avg) + "%" : "—"}</div>${avg != null ? "" : `<p class="desk-m">belum diketahui</p>`}</div>
+            <div class="desk-k"><p class="desk-m">Sisa</p>
+              <div class="token-num" style="color:#178a55">${avg != null ? avg + "%" : "—"}</div>${avg != null ? "" : `<p class="desk-m">belum diketahui</p>`}</div>
+          </div>
+          <div class="token-info">
+            ${info("jam", "Kuota reset", resetLabel, syncing ? "Menyinkronkan kuota…"
+              : fresh.counted ? (fresh.unknownAge
+                ? `Umur data ${fresh.unknownAge} akun tidak diketahui`
+                : `Data tertua ${quotaAgeLabel(fresh.oldestMs, Date.now())}`)
+              : "Belum ada data sinkron")}
+            ${info("aktivitas", "Rata-rata per hari",
+              `${Math.round(days.reduce((n, d) => n + d.n, 0) / 7)} pesan`, "7 hari terakhir")}
+            ${info("chat", "Akun perlu login",
+              needLogin ? needLogin.alias : "Tidak ada",
+              needLogin ? "Kuotanya belum diketahui" : `${bs.loggedIn} akun terhubung`)}
+            ${info("cek", "Menunggu persetujuan", `${approvals} tugas`,
+              approvals ? "Periksa di Aktivitas" : "Tidak ada yang menunggu")}
+          </div>
+        </div>
       </div>
-      ${avg != null ? `<div class="bar"><i style="width:${avg}%"></i></div>`
-        : `<p class="lbl" style="margin:10px 0">Kuota belum diketahui — belum ada data kuota dari akun mana pun.</p>`}
-      ${syncing ? `<p class="lbl" style="margin:8px 0 0">Menyinkronkan kuota…</p>`
-        : fresh.counted ? `<p class="lbl" style="margin:8px 0 0">${esc(
-            fresh.unknownAge
-              ? `Umur data ${fresh.unknownAge} akun tidak diketahui`
-              : `Data tertua ${quotaAgeLabel(fresh.oldestMs, Date.now())}`)}</p>` : ""}
-      <div class="hero-stats">
-        <div><b>${list.length}</b><span>akun Muse</span></div>
-        <div><b>${groups().length}</b><span>grup</span></div>
-        <div><b>${working}</b><span>sedang bekerja</span></div>
+      <h3 style="margin-top:18px">Pesan terkirim 7 hari terakhir</h3>
+      <div class="week-chart" role="img" aria-label="Pesan terkirim per hari: ${days.map((d) => `${d.label} ${d.n}`).join(", ")}">
+        ${days.map((d) => `<div class="week-col">
+          <div class="week-bar" style="height:${Math.max(6, Math.round((d.n / maxDay) * 184))}px"></div>
+          <span class="desk-m">${esc(d.label)}<br />${d.n} pesan</span></div>`).join("")}
       </div>
     </section>
-    <section class="card" style="margin-top:16px" aria-label="Info penting">
-      <b>Info penting</b>
-      <p class="sub small" style="margin-top:8px">Waktu reset kuota: ${esc(resetLabel)}</p>
-      <p class="sub small">Rata-rata pemakaian per hari: belum diketahui</p>
-      <p class="sub small">Akun yang perlu login: ${bs.needLogin}</p>
-      <p class="sub small">Tugas menunggu persetujuan: ${approvals}</p>
-      <p class="sub small">Grafik pemakaian 7 hari: belum diketahui — belum ada riwayat pemakaian nyata.</p>
+    <div class="summary-4">
+      <div class="desk-k"><h2 class="summary-num">${avg != null ? avg + "%" : "—"}</h2>
+        <p class="desk-m">Rata-rata sisa, ${bs.loggedIn} akun login</p></div>
+      <div class="desk-k"><h2 class="summary-num">${list.length}</h2><p class="desk-m">Akun</p></div>
+      <div class="desk-k"><h2 class="summary-num">${groups().length}</h2><p class="desk-m">Grup</p></div>
+      <div class="desk-k"><h2 class="summary-num">${working}</h2><p class="desk-m">Sedang bekerja</p></div>
+    </div>
+    <section class="desk-k" aria-label="Aktivitas terbaru">
+      <h3>Aktivitas terbaru</h3>
+      ${recent.length ? `<div class="recent-grid">${recent.map(({ m, where }) => {
+        const acc = senderAccount(m);
+        return `<div class="desk-r desk-nowrap recent-row">
+          ${acc ? deskAvatarHtml(acc, "desk-av-sm") : `<span class="desk-av desk-av-sm" aria-hidden="true">${refIco("cek", 18)}</span>`}
+          <div class="grow"><b class="ellipsis desk-block">${esc(cleanContent(m.content ?? "").split("\n")[0] || workingLabel(m.status, m.stageLabel))}</b>
+          <div class="desk-m">${esc(where)} · ${esc(m.status === "waiting_approval" ? "menunggu persetujuan" : WORKING.has(m.status) ? "aktif" : "selesai")}<br />${esc(fmtTime(m.createdAtMs))}</div></div></div>`;
+      }).join("")}</div>`
+      : `<div class="desk-r desk-nowrap recent-row">
+          <span class="desk-av desk-av-sm" aria-hidden="true">${refIco("aktivitas", 18)}</span>
+          <div><b>Belum ada aktivitas</b>
+          <div class="desk-m">Aktivitas chat dan grup akan muncul di sini.</div></div></div>`}
     </section>
-    <h2>Aktivitas terbaru</h2>
-    ${recent.length ? `<div class="stack">${recent.map(({m,where}) =>
-      `<div class="list-item"><span class="grow"><span class="name ellipsis" style="display:block">${esc(where)}</span>
-       <span class="muted small ellipsis" style="display:block">${esc(cleanContent(m.content ?? "") || workingLabel(m.status, m.stageLabel))}</span></span>
-       <span class="muted small">${esc(fmtDate(m.createdAtMs))} ${esc(fmtTime(m.createdAtMs))}</span></div>`).join("")}</div>`
-      : emptyHtml("chart", "Belum ada aktivitas", "Aktivitas chat dan grup akan muncul di sini.")}
-    <h2>Akun aktif</h2>
-    ${list.length ? `<div class="stack">${aktif}</div>`
-      : emptyHtml("user", "Belum ada akun", "Tambahkan akun Muse pertamamu untuk mulai mengobrol.")}
-    <div class="actions">
-      <button class="btn" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button>
-      <button class="btn soft" data-act="nav" data-arg="buatGrup">${ico("users")} Buat grup</button>
+    <div class="mob-only">
+      <h2>Akun aktif</h2>
+      ${list.length ? `<div class="stack">${aktif}</div>`
+        : emptyHtml("user", "Belum ada akun", "Tambahkan akun Muse pertamamu untuk mulai mengobrol.")}
+      <div class="actions">
+        <button class="btn" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button>
+        <button class="btn soft" data-act="nav" data-arg="buatGrup">${ico("users")} Buat grup</button>
+      </div>
     </div>`, "beranda");
 }
 
@@ -771,6 +959,50 @@ function akunHtml(): string {
     `<button class="chip ${akunFilter === id ? "on" : ""}" data-act="akun-filter" data-arg="${id}"
       aria-pressed="${akunFilter === id}">${label}</button>`;
   return page(`
+    <div class="desk-chat-layout desk-only">
+      <div class="desk-chat-col">
+        <button class="desk-btn on">Chat utama</button>
+        <div class="desk-r"><b class="grow">Obrolan samping</b>
+          <button class="desk-btn desk-plus" disabled aria-disabled="true"
+            aria-label="Obrolan baru" title="Obrolan samping — segera">+</button></div>
+        <p class="desk-m">Belum ada obrolan samping.</p>
+      </div>
+      <div class="desk-chat-center">
+        <div class="desk-chat-empty">
+          <b>${accounts().length ? "Pilih akun di samping" : "Belum ada akun"}</b>
+          <p class="desk-m">${accounts().length
+            ? "Pilih akun terhubung di daftar samping untuk membuka chat utamanya."
+            : "Tambahkan akun Muse pertamamu untuk mulai mengobrol."}</p>
+          ${accounts().length ? "" : `<button class="desk-btn desk-btn-blue" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>`}
+        </div>
+        <div class="desk-composer-off" aria-hidden="true">
+          <button class="desk-btn" disabled>${refIco("lampirkan", 18)} Lampirkan</button>
+          <input placeholder="Tulis pesan..." disabled aria-label="Tulis pesan" />
+          <button class="desk-btn desk-theme" disabled aria-label="Rekam suara">${refIco("mik", 18)}</button>
+          <button class="desk-btn desk-btn-blue" disabled>Kirim</button>
+        </div>
+      </div>
+      <div class="desk-profile">
+        <span class="desk-av desk-av-lg" aria-hidden="true">${animalSvg("Kucing", 82)}</span>
+        <h2>Belum ada akun</h2>
+        <span class="desk-m">Tambahkan akun untuk melihat profilnya di sini.</span>
+        <div class="desk-r desk-icon-row">
+          <button class="desk-btn on" aria-label="Aktivitas" title="Aktivitas">${refIco("aktivitas", 18)}</button>
+          <button class="desk-btn" data-act="nav" data-arg="keamanan" aria-label="Keamanan" title="Keamanan">${refIco("keamanan", 18)}</button>
+          <button class="desk-btn" disabled aria-label="Identitas" title="Identitas — segera">${refIco("pengaturan", 18)}</button>
+          <button class="desk-btn" disabled aria-label="Pesan" title="Pesan — segera">${refIco("chat", 18)}</button>
+        </div>
+        <h3 class="desk-self-start">Hari ini</h3>
+        <p class="desk-m desk-self-start">Belum ada aktivitas hari ini.</p>
+        <span class="grow"></span>
+        <div class="desk-r">
+          <button class="desk-btn" disabled>Edit</button>
+          <button class="desk-btn" disabled>Logout</button>
+          <button class="desk-btn" disabled>Hapus</button>
+        </div>
+      </div>
+    </div>
+    <div class="mob-only">
     <h1>Akun</h1><p class="sub">${accounts().length} akun Muse tersimpan di perangkat ini.</p>
     <div style="margin-top:16px"><input class="search" type="search" placeholder="Cari akun…"
       data-keep="akun-cari" value="${esc(akunCari)}" aria-label="Cari akun" /></div>
@@ -792,7 +1024,7 @@ function akunHtml(): string {
               <span class="dot ${st.cls}" aria-hidden="true"></span>
               <span class="status-txt">${esc(st.label)}</span></button>`;
           }).join("")}</div>`}
-    <p style="margin-top:16px"><button class="btn block" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button></p>`,
+    <p style="margin-top:16px"><button class="btn block" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button></p></div>`,
     "akun");
 }
 
@@ -802,58 +1034,79 @@ function profilFormHtml(mode: "tambah" | "edit", a?: Account): string {
   const role = drafts.get("profil-role") ?? a?.role ?? "";
   const avatarImg = formAvatar || safeImg(a?.profileAvatarUrl) || safeImg(a?.avatarUrl);
   const bgImg = safeBackgroundUrl(formBg) || safeBackgroundUrl(a?.backgroundUrl);
+  const animal = formAnimal || "Kelinci";
   return page(`
-    <div class="topbar">${backBtn(mode === "edit" && a ? `detail:${a.uuid}` : "akun")}
+    <div class="dialog-card" role="dialog" aria-label="${mode === "tambah" ? "Tambah akun Muse" : "Edit profil"}">
+    <div class="topbar mob-only">${backBtn(mode === "edit" && a ? `detail:${a.uuid}` : "akun")}
       <span class="title">${mode === "tambah" ? "Tambah akun" : "Edit profil"}</span></div>
+    <h2 class="desk-only dialog-title">${mode === "tambah" ? "Tambah akun Muse" : "Edit profil"}</h2>
+    <div class="form-cols">
+    <div class="form-col desk-col">
     <div class="profile-head">
-      <div class="bg" ${bgImg ? `style="background-image:url(&quot;${esc(bgImg)}&quot;)"` : ""}></div>
+      <div class="bg" ${bgImg ? `style="background-image:url(&quot;${esc(bgImg)}&quot;)"`
+        : `style="background:${esc(formBgColor || "#dbe7fb")}"`}></div>
       <div class="body">
-        <span class="avatar lg" style="background:${esc(formColor)}" aria-hidden="true">
-          ${avatarImg ? `<img src="${esc(avatarImg)}" alt="" />` : esc(initial(nama || "?"))}</span>
+        <span class="avatar lg desk-av-lg" style="background:#fff" aria-hidden="true">
+          ${avatarImg ? `<img src="${esc(avatarImg)}" alt="" />` : animalSvg(animal, 79)}</span>
         <div class="row" style="justify-content:center">
           <button class="btn soft sm" data-act="pilih-gambar" data-arg="avatar">Ganti avatar</button>
           <button class="btn soft sm" data-act="pilih-gambar" data-arg="latar">Ganti latar</button>
         </div>
       </div>
     </div>
+    <div class="field"><label>Avatar</label>
+      <div class="animal-row">${AVATAR_ANIMALS.map((n) =>
+        `<button class="animal-btn ${formAnimal === n ? "on" : ""}" data-act="pilih-hewan"
+          data-arg="${n}" aria-label="Avatar ${n.toLowerCase()}" title="${n.toLowerCase()}"
+          aria-pressed="${formAnimal === n}"><span class="desk-av">${animalSvg(n)}</span>
+          <span class="animal-name">${n}</span></button>`).join("")}
+        <button class="desk-btn" data-act="pilih-gambar" data-arg="avatar">Unggah</button></div>
+      <p class="hint">Atau unggah sendiri lewat Ganti avatar di atas.</p></div>
+    <div class="field"><label>Latar</label>
+      <div class="color-row">${AVATAR_BGS.map(([n, c]) =>
+        `<button class="swatch ${formBgColor === c ? "on" : ""}" style="background:${c}"
+          data-act="pilih-latar-warna" data-arg="${c}" aria-label="Latar ${n}" title="${n}"
+          aria-pressed="${formBgColor === c}"></button>`).join("")}
+        <button class="desk-btn" data-act="pilih-gambar" data-arg="latar">Unggah</button></div>
+      <p class="hint">Biru muda, krem, sage, lilac, abu — atau unggah sendiri lewat Ganti latar.</p></div>
     <div class="field"><label for="f-nama">Nama akun</label>
       <input id="f-nama" type="text" data-keep="profil-nama" value="${esc(nama)}"
-        placeholder="mis. Nara" maxlength="60" autocomplete="off" /></div>
-    <div class="field"><label for="f-role">Peran (bebas)</label>
+        placeholder="Contoh: Akun Riset" maxlength="60" autocomplete="off" /></div>
+    <div class="field"><label for="f-role">Role (bebas)</label>
       <input id="f-role" type="text" data-keep="profil-role" value="${esc(role)}"
-        placeholder="mis. Peneliti, Penulis, Editor…" maxlength="60" autocomplete="off" /></div>
-    <div class="field"><label>Avatar hewan</label>
-      <div class="chips" style="margin:0">${AVATAR_ANIMALS.map((n) =>
-        `<button class="chip sm ${formAnimal === n ? "on" : ""}" data-act="pilih-hewan"
-          data-arg="${n}" aria-pressed="${formAnimal === n}">${ico("paw")} ${n}</button>`).join("")}</div>
-      <p class="hint">Atau unggah sendiri lewat Ganti avatar di atas.</p></div>
-    <div class="field"><label>Latar avatar</label>
-      <div class="color-row">${AVATAR_BGS.map(([n,c]) =>
-        `<button class="swatch ${formBgColor === c ? "on" : ""}" style="background:${c}"
-          data-act="pilih-latar-warna" data-arg="${c}" aria-label="Latar ${n}"
-          aria-pressed="${formBgColor === c}"></button>`).join("")}</div>
-      <p class="hint">Biru muda, krem, sage, lilac, abu — atau unggah sendiri lewat Ganti latar.</p></div>
+        placeholder="Contoh: Penulis naskah" maxlength="60" autocomplete="off" /></div>
     <div class="field"><label>Warna akun</label>
       <div class="color-row">${AVATAR_COLORS.map((c) =>
         `<button class="swatch ${formColor === c ? "on" : ""}" style="background:${c}"
           data-act="pilih-warna" data-arg="${c}" aria-label="Warna avatar ${c}"
           aria-pressed="${formColor === c}"></button>`).join("")}</div></div>
-    ${mode === "tambah" ? `<div class="card" style="margin-bottom:16px">
-      <b>Proxy (opsional)</b>
-      <p class="sub small" style="margin-top:6px">Proxy belum aktif — tahap belakang.
-      Tombol Tes dan cek IP belum tersedia, tidak ada cek koneksi palsu.</p>
-      <div class="row" style="margin-top:10px">
-        <button class="btn soft sm" disabled aria-disabled="true">Tes proxy — segera</button>
-        <button class="btn soft sm" disabled aria-disabled="true">Cek IP — segera</button></div></div>
-    <div class="card" style="margin-bottom:16px">
+    </div>
+    <div class="form-col desk-col">
+    ${mode === "tambah" ? `<div class="field"><label>Proxy (opsional, kosongkan untuk jaringan biasa)</label>
+      <div class="desk-r desk-nowrap">
+        <input class="desk-search grow" type="text" placeholder="http:// atau socks5://ip:port"
+          aria-label="Proxy" disabled />
+        <button class="desk-btn" disabled aria-disabled="true"
+          title="Proxy belum aktif — tahap belakang">Tes dan cek IP</button></div>
+      <p class="hint">Proxy belum aktif — tahap belakang. Tombol Tes dan cek IP belum
+      tersedia, tidak ada cek koneksi palsu.</p></div>
+    <div class="desk-k desk-col proxy-card">
       <b class="row" style="gap:8px">${ico("lock")} Sesi terpisah</b>
-      <p class="sub small" style="margin-top:6px">Setiap akun punya sesi login sendiri yang
-      tersimpan terenkripsi di perangkat ini. Akun lain tidak bisa melihat sesinya.</p></div>` : ""}
-    <button class="btn block" data-act="${mode === "tambah" ? "simpan-tambah" : "simpan-edit"}"
-      data-arg="${esc(a?.uuid ?? "")}" ${isBusy() ? "disabled" : ""}>
-      ${busyText() ? esc(busyText()) : mode === "tambah" ? "Login Muse" : "Simpan perubahan"}</button>
-    <button class="btn ghost block" style="margin-top:10px" data-act="nav"
-      data-arg="${mode === "edit" && a ? `detail:${a.uuid}` : "akun"}">Batal</button>
+      <p class="sub small">Setiap akun punya sesi login sendiri yang
+      tersimpan terenkripsi di perangkat ini. Akun lain tidak bisa melihat sesinya.
+      Login membuka jendela Muse resmi untuk akun ini.</p></div>` : `
+    <div class="desk-k desk-col proxy-card">
+      <b class="row" style="gap:8px">${ico("lock")} Sesi terpisah</b>
+      <p class="sub small">Perubahan profil hanya mengubah tampilan lokal akun ini.</p></div>`}
+    <span class="grow"></span>
+    <div class="dialog-actions">
+      <button class="btn ghost" data-act="nav"
+        data-arg="${mode === "edit" && a ? `detail:${a.uuid}` : "akun"}">Batal</button>
+      <button class="btn" data-act="${mode === "tambah" ? "simpan-tambah" : "simpan-edit"}"
+        data-arg="${esc(a?.uuid ?? "")}" ${isBusy() ? "disabled" : ""}>
+        ${busyText() ? esc(busyText()) : mode === "tambah" ? "Login Muse" : "Simpan perubahan"}</button>
+    </div>
+    </div></div></div>
     <input type="file" id="file-gambar" accept="image/*" hidden aria-hidden="true" />`);
 }
 
@@ -1108,31 +1361,96 @@ const thumbHtml = (f: Attachment): string =>
   f.thumb && f.thumb.startsWith("data:image/")
     ? `<img class="attach-thumb" alt="" src="${esc(f.thumb)}" />`
     : ico("paperclip");
+/* Mikrofon chat: Web Speech API bila WebView menyediakannya. */
+interface MicRec { lang: string; interimResults: boolean; continuous: boolean;
+  start(): void; stop(): void;
+  onresult: ((e: { resultIndex: number; results: ArrayLike<
+    { isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
+  onend: (() => void) | null }
+const micCtor = (): (new () => MicRec) | null => {
+  const w = window as unknown as Record<string, unknown>;
+  const ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+  return typeof ctor === "function" ? ctor as new () => MicRec : null;
+};
+let micRec: MicRec | null = null; let micChatKey = ""; let micStopping = false;
+function stopMic(): void {
+  if (!micRec) return;
+  micStopping = true;
+  try { micRec.stop(); } catch { /* sudah berhenti */ }
+  micRec = null; micChatKey = "";
+}
+function toggleMic(chatKey: string): void {
+  if (micRec && micChatKey === chatKey) { stopMic(); render(); return; }
+  stopMic();
+  const Ctor = micCtor();
+  if (!Ctor) { toast("Mikrofon tidak tersedia di perangkat ini."); return; }
+  const rec = new Ctor();
+  rec.lang = "id-ID"; rec.interimResults = false; rec.continuous = false;
+  micRec = rec; micChatKey = chatKey; micStopping = false;
+  rec.onresult = (e) => {
+    let text = "";
+    for (let i = e.resultIndex; i < e.results.length; i++)
+      if (e.results[i].isFinal) text += e.results[i][0].transcript;
+    if (!text.trim()) return;
+    const key = `chat:${chatKey}`;
+    const next = appendTranscript(drafts.get(key) ?? "", text);
+    drafts.set(key, next);
+    draftGen.set(chatKey, (draftGen.get(chatKey) ?? 0) + 1);
+    // Samakan DOM agar render() tidak menimpa draft hasil dikte.
+    const ta = app.querySelector<HTMLTextAreaElement>(
+      `[data-keep="${CSS.escape(key)}"]`);
+    if (ta) ta.value = next;
+    persistDrafts(); render();
+  };
+  rec.onerror = (e) => {
+    const msg = micStopping ? null : speechErrorLabel(e.error);
+    if (msg) toast(msg);
+  };
+  rec.onend = () => {
+    if (micRec === rec) { micRec = null; micChatKey = ""; render(); }
+  };
+  try { rec.start(); render(); }
+  catch { micRec = null; micChatKey = "";
+    toast("Mikrofon tidak bisa dimulai. Periksa izin mikrofon lalu coba lagi.");
+    render(); }
+}
+
 function composerHtml(chatKey: string, placeholder: string, sendAct: string, sendArg: string,
                       disabled = false): string {
   const atts = attachMap.get(chatKey) ?? [];
   const queuedCount = sendQueue.get(chatKey)?.length ?? 0;
   const sending = isBusy(chatKey);
+  const listening = micRec != null && micChatKey === chatKey;
+  const micBtn = micCtor()
+    ? `<button class="icon-btn ${listening ? "mic-on" : ""}" data-act="mic"
+        data-arg="${esc(chatKey)}" aria-pressed="${listening}"
+        aria-label="${listening ? "Berhenti mendengarkan" : "Mikrofon — dikte suara"}"
+        title="${listening ? "Berhenti mendengarkan" : "Dikte suara"}"
+        ${disabled ? "disabled" : ""}>${ico("mic")}</button>`
+    : `<button class="icon-btn" disabled aria-disabled="true"
+        aria-label="Mikrofon tidak tersedia di perangkat ini"
+        title="Mikrofon tidak tersedia di perangkat ini">${ico("mic")}</button>`;
   return `<div class="composer">
     ${mentionOpenFor === chatKey ? mentionHtml(chatKey) : ""}
     ${queuedCount ? `<p class="queue-note" role="status">${queuedCount} pesan antre — terkirim berurutan setelah pesan sebelumnya. ${queuePersistOk
       ? "Antrean teks tersimpan di perangkat ini."
       : "Penyimpanan HP penuh: antrean hanya ada di sesi ini dan hilang bila aplikasi ditutup."}</p>` : ""}
     ${unknownSend.has(chatKey) ? `<p class="queue-note" role="status">Status kirim pesan sebelumnya belum diketahui — antrean ditahan sampai tersinkron.</p>` : ""}
+    ${listening ? `<p class="queue-note" role="status">Mendengarkan… bicara sekarang, ketuk mikrofon lagi untuk berhenti. Hasil dikte masuk ke kolom tulis.</p>` : ""}
     ${atts.length ? `<div class="attach-chips">${atts.map((f, i) =>
       `<span class="attach-chip">${thumbHtml(f)} <span class="ellipsis">${esc(f.name)}</span> ${fmtSize(f.size)}
         <button data-act="hapus-lampiran" data-arg="${esc(chatKey)}" data-idx="${i}"
           aria-label="Hapus lampiran ${esc(f.name)}">${ico("x")}</button></span>`).join("")}</div>` : ""}
     <div class="box">
-      <button class="icon-btn" data-act="buka-lampirkan" data-arg="${esc(chatKey)}"
-        aria-label="Lampirkan" ${disabled ? "disabled" : ""}>${ico("paperclip")}</button>
-      <button class="icon-btn" disabled aria-disabled="true"
-        aria-label="Mikrofon — segera" title="Mikrofon — segera">${ico("mic")}</button>
+      <button class="icon-btn attach-btn" data-act="buka-lampirkan" data-arg="${esc(chatKey)}"
+        aria-label="Lampirkan" ${disabled ? "disabled" : ""}>${ico("paperclip")}<span class="desk-only">Lampirkan</span></button>
+      ${micBtn}
       <textarea data-keep="chat:${esc(chatKey)}" rows="1" placeholder="${esc(placeholder)}"
         aria-label="Tulis pesan" ${disabled ? "disabled" : ""}>${esc(drafts.get(`chat:${chatKey}`) ?? "")}</textarea>
       <button class="send-btn" data-act="${sendAct}" data-arg="${esc(sendArg)}"
         aria-label="${sending ? "Antrekan pesan" : "Kirim pesan"}"
-        ${disabled ? "disabled" : ""}>${ico("send")}</button>
+        ${disabled ? "disabled" : ""}><span class="desk-only">Kirim</span><span class="mob-only">${ico("send")}</span></button>
     </div></div>`;
 }
 // Picker @ hanya mengatur chip "Ke" (sumber kebenaran routing);
@@ -1165,7 +1483,16 @@ function chatPribadiHtml(uuid: string): string {
   const stopMsg = working[working.length - 1];
   const today0 = new Date(); today0.setHours(0,0,0,0);
   const todayN = msgs.filter((m) => (m.createdAtMs ?? 0) >= today0.getTime()).length;
-  return `<main class="chat-page"><div class="chat-layout"><div class="chat-col">
+  const todayMsgs = msgs.filter((m) => (m.createdAtMs ?? 0) >= today0.getTime() && m.role !== "user").slice(-4);
+  return `<main class="chat-page"><div class="chat-layout">
+    <div class="desk-chat-col desk-only">
+      <button class="desk-btn on">Chat utama</button>
+      <div class="desk-r"><b class="grow">Obrolan samping</b>
+        <button class="desk-btn desk-plus" disabled aria-disabled="true"
+          aria-label="Obrolan baru" title="Obrolan samping — segera">+</button></div>
+      <p class="desk-m">Belum ada obrolan samping.</p>
+    </div>
+    <div class="chat-col">
     <div class="chat-head">${backBtn(`detail:${uuid}`)}${avatarHtml(a, "sm")}
       <div class="grow"><b class="ellipsis" style="display:block">${esc(a.alias)}</b>
       <span class="muted small">${esc([a.role, st.label].filter(Boolean).join(" \u00b7 "))}</span></div>
@@ -1178,21 +1505,30 @@ function chatPribadiHtml(uuid: string): string {
           retryArg: uuid, chatKey, loginUuid: uuid })
         : emptyHtml("message", "Belum ada pesan", `Mulai obrolan dengan ${a.alias}.`)}
     </div>
-    ${composerHtml(chatKey, "Tulis pesan", "kirim-direct", uuid)}
-    </div><aside class="chat-side" aria-label="Panel akun">
-      ${avatarHtml(a, "lg")}
-      <b>${esc(a.alias)}</b>
-      <p class="muted small">${esc([st.label, a.role].filter(Boolean).join(" · "))}</p>
-      <div class="chips" style="justify-content:center">
-        <span class="chip sm on">Aktivitas</span><span class="chip sm">Keamanan</span>
-        <span class="chip sm">Identitas</span><span class="chip sm">Pesan</span></div>
-      <p class="muted small">Aktivitas hari ini: ${todayN} pesan</p>
-      <p class="muted small">Identitas: ${esc(a.accountEmail ?? "belum diketahui")}</p>
-      <p class="muted small">Pesan tersimpan: ${msgs.length}</p>
-      <p class="muted small">Sesi terpisah, terenkripsi di perangkat ini.</p>
-      <button class="btn soft block" data-act="edit-akun" data-arg="${esc(uuid)}">Edit</button>
-      <button class="btn ghost block" data-act="logout-akun" data-arg="${esc(uuid)}">Logout</button>
-      <button class="btn danger block" data-act="hapus-akun" data-arg="${esc(uuid)}">Hapus</button>
+    ${composerHtml(chatKey, "Tulis pesan...", "kirim-direct", uuid)}
+    </div><aside class="chat-side desk-profile" aria-label="Panel akun">
+      ${deskAvatarHtml(a, "desk-av-lg")}
+      <h2>${esc(a.alias)}</h2>
+      <span class="desk-m"><span class="dot ${st.cls} desk-dot" aria-hidden="true"></span> ${esc([st.label, a.role].filter(Boolean).join(" · "))}</span>
+      <div class="desk-r desk-icon-row">
+        <button class="desk-btn on" aria-label="Aktivitas" title="Aktivitas">${refIco("aktivitas", 18)}</button>
+        <button class="desk-btn" data-act="nav" data-arg="keamanan" aria-label="Keamanan" title="Keamanan">${refIco("keamanan", 18)}</button>
+        <button class="desk-btn" data-act="detail-akun" data-arg="${esc(uuid)}" aria-label="Identitas" title="Identitas">${refIco("pengaturan", 18)}</button>
+        <button class="desk-btn" aria-label="Pesan" title="Pesan">${refIco("chat", 18)}</button>
+      </div>
+      <h3 class="desk-self-start">Hari ini</h3>
+      ${todayMsgs.length ? todayMsgs.map((m) => `<div class="desk-r desk-nowrap recent-row desk-self-stretch">
+          <span class="desk-av desk-av-sm" aria-hidden="true">${refIco(WORKING.has(m.status) ? "jam" : "cek", 18)}</span>
+          <div class="grow"><b class="ellipsis desk-block">${esc(cleanContent(m.content ?? "").split("\n")[0] || workingLabel(m.status, m.stageLabel))}</b>
+          <div class="desk-m">${esc(WORKING.has(m.status) ? "Sedang dikerjakan" : "Selesai")}<br />${esc(fmtTime(m.createdAtMs))}</div></div></div>`).join("")
+        : `<p class="desk-m desk-self-start">Belum ada aktivitas hari ini. ${todayN} pesan hari ini.</p>`}
+      <p class="desk-m desk-self-start">Identitas: ${esc(a.accountEmail ?? "belum diketahui")} · ${msgs.length} pesan tersimpan. Sesi terpisah, terenkripsi di perangkat ini.</p>
+      <span class="grow"></span>
+      <div class="desk-r">
+        <button class="desk-btn" data-act="edit-akun" data-arg="${esc(uuid)}">Edit</button>
+        <button class="desk-btn" data-act="logout-akun" data-arg="${esc(uuid)}">Logout</button>
+        <button class="desk-btn" data-act="hapus-akun" data-arg="${esc(uuid)}">Hapus</button>
+      </div>
     </aside></div>
   </main>`;
 }
@@ -1216,7 +1552,21 @@ function chatGrupHtml(id: string): string {
     `<button class="chip sm ${uuid === target ? "on" : ""}"
       data-act="mention-chip" data-arg="${esc(id)}" data-uuid="${esc(uuid)}"
       aria-pressed="${uuid === target}">${esc(text)}</button>`;
-  return `<main class="chat-page">
+  const rondeN = g.messages.filter((m) => m.role === "user").length;
+  return `<main class="chat-page"><div class="chat-layout">
+    <div class="desk-chat-col desk-only">
+      <h3>Anggota</h3>
+      ${members.map((a) => `<button class="desk-btn desk-r desk-nowrap ${target === a.uuid ? "on" : ""}"
+        data-act="mention-chip" data-arg="${esc(id)}" data-uuid="${esc(a.uuid)}"
+        aria-pressed="${target === a.uuid}">${deskAvatarHtml(a, "desk-av-xs")}@${esc(a.alias)}</button>`).join("")}
+      <button class="desk-btn" data-act="buka-tambah-anggota" data-arg="${esc(id)}">+ Tambah anggota</button>
+      <button class="desk-btn ${target === ALL_TARGET ? "on" : ""}" data-act="mention-chip"
+        data-arg="${esc(id)}" data-uuid="${ALL_TARGET}" aria-pressed="${target === ALL_TARGET}">@Semua</button>
+      <button class="desk-btn ${target === AUTO_TARGET ? "on" : ""}" data-act="mention-chip"
+        data-arg="${esc(id)}" data-uuid="${AUTO_TARGET}" aria-pressed="${target === AUTO_TARGET}">@Otomatis</button>
+      <p class="desk-m">${esc(modeHint(g.workflowMode, target, eligibleMembers(g).length))}</p>
+    </div>
+    <div class="chat-col">
     <div class="chat-head">${backBtn("grup")}
       <span class="stack-avatars">${members.slice(0, 3).map((a) => avatarHtml(a, "sm")).join("")}</span>
       <div class="grow"><b class="ellipsis" style="display:block">${esc(g.name)}</b>
@@ -1251,7 +1601,24 @@ function chatGrupHtml(id: string): string {
             eligibleMembers(g).length))}${
             working ? " Mode dikunci selama ronde berjalan." : ""}</p>
         </div>
-        ${composerHtml(chatKey, "Tulis pesan\u2026", "kirim-grup", id)}`}
+        ${composerHtml(chatKey, "Tulis pesan, pakai @", "kirim-grup", id)}`}
+    </div>
+    <aside class="chat-side desk-profile desk-mode-panel" aria-label="Mode grup">
+      <h3 class="desk-self-start">Mode grup</h3>
+      ${GRUP_MODES.map((m) => `<button class="desk-btn ${g.workflowMode === m.id ? "on" : ""}"
+        data-act="grup-mode-chat" data-arg="${esc(id)}" data-mode="${m.id}"
+        aria-pressed="${g.workflowMode === m.id}" ${modeBusy ? "disabled" : ""}>${m.short}</button>`).join("")}
+      <button class="desk-btn desk-btn-blue" data-act="stop-grup" data-arg="${esc(id)}"
+        ${working ? "" : "disabled"}>Stop</button>
+      <h3 class="desk-self-start">Hari ini</h3>
+      ${rondeN ? Array.from({ length: Math.min(rondeN, 4) }, (_, i) => {
+        const n = rondeN - i;
+        const last = i === 0;
+        return `<div class="desk-r desk-nowrap recent-row desk-self-stretch">
+          <span class="desk-av desk-av-sm" aria-hidden="true">${refIco(last && working ? "jam" : "cek", 18)}</span>
+          <div><b>Ronde ${n}</b><div class="desk-m">${last && working ? "Sedang berjalan" : "Selesai"}</div></div></div>`;
+      }).join("") : `<p class="desk-m desk-self-start">Belum ada ronde hari ini.</p>`}
+    </aside></div>
   </main>`;
 }
 
@@ -1259,6 +1626,35 @@ function chatGrupHtml(id: string): string {
 function grupHtml(): string {
   const list = groups();
   return page(`
+    <div class="desk-chat-layout desk-only">
+      <div class="desk-chat-col">
+        <h3>Anggota</h3>
+        <p class="desk-m">${list.length ? "Pilih grup di daftar samping." : "Belum ada grup."}</p>
+        <button class="desk-btn" data-act="nav" data-arg="buatGrup">+ Tambah anggota</button>
+        <button class="desk-btn" disabled>@Semua</button>
+      </div>
+      <div class="desk-chat-center">
+        <div class="desk-chat-empty">
+          <b>${list.length ? "Pilih grup di samping" : "Belum ada grup"}</b>
+          <p class="desk-m">Obrolan beberapa akun Muse sekaligus.</p>
+          <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="buatGrup">+ Buat grup</button>
+        </div>
+        <div class="desk-composer-off" aria-hidden="true">
+          <button class="desk-btn" disabled>${refIco("lampirkan", 18)} Lampirkan</button>
+          <input placeholder="Tulis pesan, pakai @" disabled aria-label="Tulis pesan, pakai @" />
+          <button class="desk-btn desk-theme" disabled aria-label="Rekam suara">${refIco("mik", 18)}</button>
+          <button class="desk-btn desk-btn-blue" disabled>Kirim</button>
+        </div>
+      </div>
+      <div class="desk-profile desk-mode-panel">
+        <h3 class="desk-self-start">Mode grup</h3>
+        ${GRUP_MODES.map((m) => `<button class="desk-btn" disabled>${m.short}</button>`).join("")}
+        <button class="desk-btn desk-btn-blue" disabled>Stop</button>
+        <h3 class="desk-self-start">Hari ini</h3>
+        <p class="desk-m desk-self-start">Belum ada ronde hari ini.</p>
+      </div>
+    </div>
+    <div class="mob-only">
     <h1>Grup</h1><p class="sub">Obrolan beberapa akun Muse sekaligus.</p>
     <div style="margin-top:18px">
     ${list.length === 0
@@ -1277,37 +1673,60 @@ function grupHtml(): string {
             ${last ? `<span class="muted small">${esc(fmtTime(last.createdAtMs))}</span>` : ""}</button>`;
         }).join("")}</div>`}
     </div>
-    <p style="margin-top:16px"><button class="btn block" data-act="nav" data-arg="buatGrup">${ico("plus")} Buat grup</button></p>`,
+    <p style="margin-top:16px"><button class="btn block" data-act="nav" data-arg="buatGrup">${ico("plus")} Buat grup</button></p></div>`,
     "grup");
 }
 function buatGrupHtml(): string {
   if (accounts().length === 0) return page(`
-    <div class="topbar">${backBtn("grup")}<span class="title">Buat grup</span></div>
-    ${emptyHtml("user", "Belum ada akun", "Grup butuh anggota. Tambahkan akun Muse dulu.",
-      `<p style="margin-top:14px"><button class="btn" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button></p>`)}`);
+    <div class="dialog-card dialog-sm" role="dialog" aria-label="Buat grup">
+    <div class="topbar mob-only">${backBtn("grup")}<span class="title">Buat grup</span></div>
+    <h2 class="desk-only dialog-title">Buat grup</h2>
+    <div class="field"><label for="g-nama-kosong">Nama grup</label>
+      <input id="g-nama-kosong" type="text" placeholder="Contoh: Tim Konten" disabled /></div>
+    <div class="field"><label>Anggota</label>
+      <div class="member-tiles">
+        <button class="member-tile" data-act="nav" data-arg="tambahAkun">
+          <span class="member-plus" aria-hidden="true">+</span><b>Tambah</b>
+          <span class="desk-m">Tambah akun dulu</span></button>
+      </div>
+      <p class="hint">Grup butuh anggota. Tambahkan akun Muse dulu.</p></div>
+    <div class="field"><label>Mode</label>
+      <div class="desk-r">${GRUP_MODES.map((m) =>
+        `<button class="desk-btn" disabled>${m.short}</button>`).join("")}</div></div>
+    <div class="dialog-actions">
+      <button class="btn ghost" data-act="nav" data-arg="grup">Batal</button>
+      <button class="btn" data-act="nav" data-arg="tambahAkun">Tambah akun</button>
+    </div></div>`);
   return page(`
-    <div class="topbar">${backBtn("grup")}<span class="title">Buat grup</span></div>
+    <div class="dialog-card dialog-sm" role="dialog" aria-label="Buat grup">
+    <div class="topbar mob-only">${backBtn("grup")}<span class="title">Buat grup</span></div>
+    <h2 class="desk-only dialog-title">Buat grup</h2>
     <div class="field"><label for="g-nama">Nama grup</label>
       <input id="g-nama" type="text" data-keep="grup-nama" value="${esc(drafts.get("grup-nama") ?? "")}"
-        placeholder="mis. Tim Riset" maxlength="32" autocomplete="off" /></div>
+        placeholder="Contoh: Tim Konten" maxlength="32" autocomplete="off" /></div>
     <div class="field"><label>Anggota (${grupSelected.size} dipilih)</label>
-      <div class="stack">${accounts().map((a) => {
+      <div class="member-tiles">${accounts().map((a) => {
         const on = grupSelected.has(a.uuid);
-        return `<button class="check-row" data-act="grup-anggota" data-arg="${esc(a.uuid)}"
-          aria-pressed="${on}">${avatarHtml(a, "sm")}
-          <span class="grow"><b class="ellipsis" style="display:block">${esc(a.alias)}</b>
-          <span class="muted small">${esc(a.role ?? statusOf(a).label)}</span></span>
+        return `<button class="member-tile ${on ? "on" : ""}" data-act="grup-anggota" data-arg="${esc(a.uuid)}"
+          aria-pressed="${on}">${deskAvatarHtml(a, "desk-av-md")}
+          <b class="ellipsis">${esc(a.alias)}</b>
           <span class="tick ${on ? "on" : ""}" aria-hidden="true">${on ? ico("check") : ""}</span></button>`;
-      }).join("")}</div></div>
-    <div class="field"><label>Mode kerja</label>
-      <div class="stack">${GRUP_MODES.map((m) => `
-        <button class="radio-row" data-act="grup-mode" data-arg="${m.id}" aria-pressed="${grupMode === m.id}">
-          <span class="tick round ${grupMode === m.id ? "on" : ""}" aria-hidden="true">${grupMode === m.id ? ico("check") : ""}</span>
-          <span class="grow"><b>${esc(m.label)}</b>
-          <span class="muted small" style="display:block">${esc(m.desc)}</span></span></button>`).join("")}
+      }).join("")}
+        <button class="member-tile" data-act="nav" data-arg="tambahAkun">
+          <span class="member-plus" aria-hidden="true">+</span><b>Tambah</b>
+          <span class="desk-m">Akun baru</span></button>
       </div></div>
-    <button class="btn block" data-act="simpan-grup" ${isBusy() ? "disabled" : ""}>
-      ${busyText() ? esc(busyText()) : "Buat grup"}</button>`);
+    <div class="field"><label>Mode</label>
+      <div class="desk-r">${GRUP_MODES.map((m) =>
+        `<button class="desk-btn ${grupMode === m.id ? "on" : ""}" data-act="grup-mode"
+          data-arg="${m.id}" aria-pressed="${grupMode === m.id}"
+          title="${esc(m.desc)}">${m.short}</button>`).join("")}</div>
+      <p class="hint">${esc(GRUP_MODES.find((m) => m.id === grupMode)?.desc ?? "")}</p></div>
+    <div class="dialog-actions">
+      <button class="btn ghost" data-act="nav" data-arg="grup">Batal</button>
+      <button class="btn" data-act="simpan-grup" ${isBusy() ? "disabled" : ""}>
+        ${busyText() ? esc(busyText()) : "Buat grup"}</button>
+    </div></div>`);
 }
 
 /* ---------- Tugas ---------- */
@@ -1319,7 +1738,7 @@ const TASK_STATUS: Record<string, { label: string; cls: string }> = {
 };
 function tugasHtml(): string {
   interface Item { cls: string; title: string; sub: string; at: number;
-    act: string; arg: string; badge: string; badgeCls: string }
+    act: string; arg: string; badge: string }
   const items: Item[] = [];
   for (const g of groups()) {
     for (const t of g.taskCards ?? []) {
@@ -1327,51 +1746,69 @@ function tugasHtml(): string {
       items.push({ cls: activityClass(t.status), title: t.title,
         sub: [g.name, t.currentOwnerName ? cleanSystemLabel(t.currentOwnerName, "Anggota grup") : ""]
           .filter(Boolean).join(" · "), at: t.updatedAtMs ?? 0,
-        act: "chat-grup", arg: g.id, badge: st.label, badgeCls: st.cls });
+        act: "chat-grup", arg: g.id, badge: st.label });
     }
     for (const m of g.messages) {
       if (m.status === "waiting_approval")
         items.push({ cls: "persetujuan", title: "Menunggu persetujuanmu",
           sub: g.name, at: m.createdAtMs ?? 0, act: "chat-grup", arg: g.id,
-          badge: "Persetujuan", badgeCls: "warn" });
+          badge: "menunggu persetujuan" });
       else if (WORKING.has(m.status))
         items.push({ cls: "aktif", title: workingLabel(m.status, m.stageLabel),
           sub: g.name, at: m.createdAtMs ?? 0, act: "chat-grup", arg: g.id,
-          badge: "Aktif", badgeCls: "warn" });
+          badge: "aktif" });
+      else if (m.role !== "user" && m.status === "done" && cleanContent(m.content ?? ""))
+        items.push({ cls: "selesai",
+          title: cleanContent(m.content).split("\n")[0].slice(0, 80),
+          sub: g.name, at: m.createdAtMs ?? 0, act: "chat-grup", arg: g.id,
+          badge: "selesai" });
     }
   }
   for (const a of accounts()) for (const m of directMsgs(a.uuid)) {
     if (m.status === "waiting_approval")
       items.push({ cls: "persetujuan", title: "Menunggu persetujuanmu",
         sub: a.alias, at: m.createdAtMs ?? 0, act: "chat-akun", arg: a.uuid,
-        badge: "Persetujuan", badgeCls: "warn" });
+        badge: "menunggu persetujuan" });
     else if (WORKING.has(m.status))
       items.push({ cls: "aktif", title: workingLabel(m.status, m.stageLabel),
         sub: a.alias, at: m.createdAtMs ?? 0, act: "chat-akun", arg: a.uuid,
-        badge: "Aktif", badgeCls: "warn" });
+        badge: "aktif" });
+    else if (m.role !== "user" && m.status === "done" && cleanContent(m.content ?? ""))
+      items.push({ cls: "selesai",
+        title: cleanContent(m.content).split("\n")[0].slice(0, 80),
+        sub: a.alias, at: m.createdAtMs ?? 0, act: "chat-akun", arg: a.uuid,
+        badge: "selesai" });
   }
-  items.sort((x,y) => y.at - x.at);
-  const list = items.filter((i) => i.cls === tugasTab);
-  const tab = (id: typeof tugasTab, label: string) =>
-    `<button class="chip ${tugasTab === id ? "on" : ""}" data-act="tugas-tab" data-arg="${id}"
-      aria-pressed="${tugasTab === id}">${label} (${items.filter((i) => i.cls === id).length})</button>`;
+  items.sort((x, y) => y.at - x.at);
+  const aktifN = items.filter((i) => i.cls !== "selesai").length;
+  const selesaiN = items.filter((i) => i.cls === "selesai").length;
+  const list = items.filter((i) => tugasTab === "semua" ||
+    (tugasTab === "aktif" ? i.cls !== "selesai" : i.cls === "selesai")).slice(0, 30);
+  const tab = (id: typeof tugasTab, label: string, n: number) =>
+    `<button class="desk-btn ${tugasTab === id ? "on" : ""}" data-act="tugas-tab" data-arg="${id}"
+      aria-pressed="${tugasTab === id}">${label} (${n})</button>`;
   return page(`
-    <h1>Aktivitas</h1><p class="sub">Tugas dan permintaan dari semua akun dan grup.</p>
-    <div class="chips">${tab("aktif","Aktif")}${tab("persetujuan","Menunggu persetujuan")}${tab("selesai","Selesai")}</div>
+    <h1 class="mob-only">Aktivitas</h1>
+    <p class="sub mob-only">Tugas dan permintaan dari semua akun dan grup.</p>
+    <div class="desk-r desk-page-col">
+      ${tab("semua", "Semua", items.length)}${tab("aktif", "Aktif", aktifN)}${tab("selesai", "Selesai", selesaiN)}
+    </div>
+    <div class="desk-col" style="margin-top:12px">
     ${list.length === 0
-      ? emptyHtml("list", "Tidak ada di sini",
-          tugasTab === "persetujuan" ? "Tidak ada yang menunggu persetujuanmu."
-          : tugasTab === "aktif" ? "Tidak ada tugas aktif saat ini."
-          : "Tugas yang selesai akan muncul di sini.")
-      : `<div class="stack">${list.map((i) =>
-          `<button class="list-item" data-act="${i.act}" data-arg="${esc(i.arg)}">
-            <span class="grow"><span class="name" style="display:block">${esc(i.title)}</span>
-            <span class="muted small" style="display:block">${esc(i.sub)}</span>
-            <span class="muted small">${esc(fmtDate(i.at))} ${esc(fmtTime(i.at))}</span></span>
-            <span class="badge ${i.badgeCls}">${esc(i.badge)}</span></button>`).join("")}</div>`}`,
-    "tugas");
+      ? `<div class="desk-k"><div class="desk-r desk-nowrap recent-row">
+          <span class="desk-av desk-av-sm" aria-hidden="true">${refIco("aktivitas", 18)}</span>
+          <div><b>Tidak ada di sini</b>
+          <div class="desk-m">${tugasTab === "selesai"
+            ? "Tugas yang selesai akan muncul di sini."
+            : "Tidak ada tugas aktif saat ini."}</div></div></div></div>`
+      : list.map((i) => `<button class="desk-k activity-row" data-act="${i.act}" data-arg="${esc(i.arg)}">
+          <span class="desk-r desk-nowrap recent-row">
+            <span class="desk-av desk-av-sm" aria-hidden="true">${refIco(i.cls === "selesai" ? "cek" : "jam", 18)}</span>
+            <span class="grow"><b class="ellipsis desk-block">${esc(i.title)}</b>
+            <span class="desk-m desk-block">${esc(i.sub)} · ${esc(i.badge)}<br />${esc(fmtTime(i.at))}</span></span>
+          </span></button>`).join("")}
+    </div>`, "tugas");
 }
-
 
 /* ---------- Broadcast ---------- */
 function broadcastHtml(): string {
@@ -1381,39 +1818,53 @@ function broadcastHtml(): string {
     const a = accountBy(uuid); if (!a || !run) return "";
     const msgs = directMsgs(uuid).filter((m) => (m.createdAtMs ?? 0) >= run.at - 5000);
     const reply = [...msgs].reverse().find((m) => m.role !== "user");
-    const body = !reply ? `<p class="muted small">Menunggu jawaban…</p>`
+    const status = !reply ? "Menunggu jawaban"
+      : reply.status === "waiting_approval" ? "Menunggu persetujuan"
+      : WORKING.has(reply.status) ? "Sedang mengetik"
+      : reply.status === "error" || reply.status === "needs_auth" ? "Gagal" : "Selesai";
+    const body = !reply ? `<p class="desk-m">Menunggu jawaban…</p>`
       : WORKING.has(reply.status) && !cleanContent(reply.content ?? "")
-        ? `<p class="work-label" role="status">${esc(workingLabel(reply.status, reply.stageLabel))}</p>`
+        ? `<p class="work-label" role="status">••• ${esc(workingLabel(reply.status, reply.stageLabel))}</p>`
       : reply.status === "error" || reply.status === "needs_auth"
         ? `<p class="small" style="color:var(--danger)">${esc(errorText(chatErrorCode(reply.error ?? "", false)))}</p>`
       : `<div class="msg-text md">${renderMarkdown(parseMuseOptions(cleanContent(reply.content ?? "")).text)}</div>`;
-    return `<section class="card broadcast-col"><div class="row">${avatarHtml(a,"sm")}
-      <b class="grow ellipsis">${esc(a.alias)}</b>
-      <span class="badge">${reply ? esc(reply.status === "waiting_approval" ? "Persetujuan" : WORKING.has(reply.status) ? "Berjalan" : reply.status === "error" ? "Gagal" : "Selesai") : "Menunggu"}</span></div>
-      <div style="margin-top:10px">${body}</div>
-      <button class="btn soft sm" style="margin-top:10px" data-act="chat-akun" data-arg="${esc(uuid)}">Buka chat</button></section>`;
+    return `<section class="desk-k desk-col broadcast-col">
+      <h3>${esc(a.alias)}</h3><p class="desk-m">${esc(status)}</p>
+      <div class="grow">${body}</div>
+      <button class="desk-btn" data-act="chat-akun" data-arg="${esc(uuid)}">Buka chat</button></section>`;
   };
+  const selectedN = [...broadcastSelected]
+    .filter((u) => list.some((a) => a.uuid === u)).length;
   return page(`
-    <h1>Broadcast</h1><p class="sub">Satu prompt ke beberapa akun, jawaban berdampingan.</p>
-    ${list.length === 0 ? emptyHtml("megaphone", "Belum ada akun terhubung",
-        "Login minimal satu akun cadangan untuk broadcast.",
-        `<p style="margin-top:14px"><button class="btn" data-act="nav" data-arg="tambahAkun">${ico("plus")} Tambah akun</button></p>`)
-    : `<div class="field" style="margin-top:16px"><label>Pilih akun (${broadcastSelected.size} dipilih)</label>
-      <div class="stack">${list.map((a) => {
-        const on = broadcastSelected.has(a.uuid);
-        return `<button class="check-row" data-act="broadcast-akun" data-arg="${esc(a.uuid)}" aria-pressed="${on}">
-          ${avatarHtml(a,"sm")}<span class="grow"><b class="ellipsis" style="display:block">${esc(a.alias)}</b>
-          <span class="muted small">${esc([a.role, quotaLabel(a)].filter(Boolean).join(" · "))}</span></span>
-          <span class="tick ${on ? "on" : ""}" aria-hidden="true">${on ? ico("check") : ""}</span></button>`;
-      }).join("")}</div></div>
-    <div class="field"><label for="bc-prompt">Prompt</label>
-      <textarea id="bc-prompt" data-keep="broadcast-prompt" rows="3"
-        placeholder="Tulis satu prompt untuk semua akun terpilih">${esc(drafts.get("broadcast-prompt") ?? "")}</textarea></div>
-    <button class="btn block" data-act="kirim-broadcast" ${isBusy("broadcast") ? "disabled" : ""}>
-      ${isBusy("broadcast") ? esc(busyText("broadcast")) : "Kirim broadcast"}</button>
-    ${run ? `<h2>Jawaban</h2><p class="sub small">Prompt: ${esc(run.prompt)}</p>
-      <div class="broadcast-grid">${run.uuids.map(col).join("")}</div>` : ""}`}`,
-    "grup");
+    <h1 class="mob-only">Broadcast</h1>
+    <p class="sub mob-only">Satu prompt ke beberapa akun, jawaban berdampingan.</p>
+    <div class="desk-col">
+      <div class="desk-r" role="group" aria-label="Pilih akun">
+        ${list.length ? list.map((a) => {
+          const on = broadcastSelected.has(a.uuid);
+          return `<button class="desk-btn ${on ? "on" : ""}" data-act="broadcast-akun"
+            data-arg="${esc(a.uuid)}" aria-pressed="${on}">${on ? "✓ " : ""}${esc(a.alias)}</button>`;
+        }).join("") : `<span class="desk-m">Belum ada akun terhubung — login minimal satu akun cadangan untuk broadcast.</span>
+          <button class="desk-btn" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>`}
+      </div>
+      <div class="desk-r desk-nowrap">
+        <input class="desk-search grow" type="text" data-keep="broadcast-prompt"
+          placeholder="Tulis satu prompt untuk semua akun terpilih" aria-label="Prompt"
+          value="${esc(drafts.get("broadcast-prompt") ?? "")}" />
+        <button class="desk-btn desk-btn-blue" data-act="kirim-broadcast"
+          ${isBusy("broadcast") || !list.length ? "disabled" : ""}>
+          ${isBusy("broadcast") ? esc(busyText("broadcast")) : `Kirim ke ${selectedN} akun`}</button>
+      </div>
+      ${run ? `<p class="desk-m">Prompt: ${esc(run.prompt)}</p>
+        <div class="broadcast-grid">${run.uuids.map(col).join("")}</div>`
+      : `<div class="broadcast-grid">
+          <section class="desk-k desk-col broadcast-col"><h3>Jawaban akun</h3>
+            <p class="desk-m">Belum ada broadcast terkirim.</p>
+            <p>Jawaban tiap akun akan tampil berdampingan di sini.</p></section>
+          <section class="desk-k desk-col broadcast-col"><h3>Jawaban akun</h3>
+            <p class="desk-m">Menunggu prompt</p><p>•••</p></section>
+        </div>`}
+    </div>`, "grup");
 }
 
 /* ---------- Skill ---------- */
@@ -1424,39 +1875,62 @@ function skillHtml(): string {
   const records = skillRecords().filter((r) =>
     !q || r.repo.toLowerCase().includes(q) || r.skill.toLowerCase().includes(q));
   return page(`
-    <h1>Skill</h1><p class="sub">Pasang skill per repo GitHub lewat chat akun tujuan.
+    <h1 class="mob-only">Skill</h1>
+    <p class="sub mob-only">Pasang skill per repo GitHub lewat chat akun tujuan.
     Skill dari GitHub dibuat orang lain — baca isi repo sebelum memasang.</p>
-    <div style="margin:16px 0"><input class="search" type="search" placeholder="Cari skill atau repo…"
-      data-keep="skill-cari" value="${esc(skillCari)}" aria-label="Cari skill" /></div>
-    ${list.length === 0 ? emptyHtml("grid", "Belum ada akun terhubung",
-        "Login akun cadangan dulu untuk memasang skill lewat chatnya.")
-    : `<div class="field"><label>Akun tujuan</label>
-      <div class="chips" style="margin:0">${list.map((a) =>
-        `<button class="chip sm ${target?.uuid === a.uuid ? "on" : ""}" data-act="skill-akun"
-          data-arg="${esc(a.uuid)}" aria-pressed="${target?.uuid === a.uuid}">${esc(a.alias)}</button>`).join("")}</div></div>
-    <div class="field"><label for="sk-repo">Link repo GitHub</label>
-      <input id="sk-repo" type="text" data-keep="skill-repo" autocomplete="off"
-        placeholder="https://github.com/pemilik/repo" value="${esc(drafts.get("skill-repo") ?? "")}" /></div>
-    <div class="field"><label for="sk-nama">Nama skill</label>
-      <input id="sk-nama" type="text" data-keep="skill-nama" autocomplete="off"
-        placeholder="mis. ponytail" value="${esc(drafts.get("skill-nama") ?? "")}" /></div>
-    <button class="btn block" data-act="pasang-skill" ${isBusy("skill") ? "disabled" : ""}>
-      ${isBusy("skill") ? esc(busyText("skill")) : "Pasang skill ini"}</button>
-    <p class="sub small" style="margin-top:8px">Tombol ini membuka chat akun tujuan dan
-      mengirim link repo + “pasang skill ini”. Status di bawah adalah catatan lokal
-      permintaan, bukan bukti skill terpasang di server.</p>`}
-    <h2>Catatan skill</h2>
-    ${records.length === 0 ? emptyHtml("grid", "Belum ada catatan skill",
-        q ? "Tidak ada yang cocok dengan pencarian." : "Skill yang kamu minta pasang akan tercatat di sini.")
-    : `<div class="stack">${records.map((r, i) => {
-        const a = accountBy(r.uuid);
-        return `<div class="list-item">${a ? avatarHtml(a,"sm") : ""}
-          <span class="grow"><span class="name ellipsis" style="display:block">${esc(r.skill)}</span>
-          <span class="muted small ellipsis" style="display:block">${esc(r.repo)} · ${esc(a?.alias ?? "akun terhapus")} · ${esc(fmtDate(r.at))}</span></span>
-          <span class="badge ${r.status === "Diminta hapus" ? "warn" : "ok"}">${esc(r.status)}</span>
-          ${r.status !== "Diminta hapus" ? `<button class="btn danger sm" data-act="hapus-skill" data-arg="${i}">Hapus</button>` : ""}
-        </div>`; }).join("")}</div>`}`,
-    "tugas");
+    <div class="desk-col">
+      <input class="desk-search" type="search" placeholder="Cari repo atau skill"
+        data-keep="skill-cari" value="${esc(skillCari)}" aria-label="Cari repo atau skill" />
+      <div class="desk-r"><span>Pasang ke</span>
+        ${list.length ? list.map((a) =>
+          `<button class="desk-btn ${target?.uuid === a.uuid ? "on" : ""}" data-act="skill-akun"
+            data-arg="${esc(a.uuid)}" aria-pressed="${target?.uuid === a.uuid}">${esc(a.alias)}</button>`).join("")
+          : `<span class="desk-m">belum ada akun terhubung</span>
+             <button class="desk-btn" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>`}
+      </div>
+      <div class="skill-grid">
+        <section class="desk-k desk-col skill-form">
+          <h3>Pasang skill dari GitHub</h3>
+          <p class="desk-m">Skill dari GitHub dibuat orang lain — baca isi repo sebelum memasang.</p>
+          <input class="desk-search" type="text" data-keep="skill-repo" autocomplete="off"
+            placeholder="https://github.com/pemilik/repo" aria-label="Link repo GitHub"
+            value="${esc(drafts.get("skill-repo") ?? "")}" />
+          <input class="desk-search" type="text" data-keep="skill-nama" autocomplete="off"
+            placeholder="Nama skill, mis. ponytail" aria-label="Nama skill"
+            value="${esc(drafts.get("skill-nama") ?? "")}" />
+          <button class="desk-btn desk-btn-blue" data-act="pasang-skill"
+            ${isBusy("skill") || !list.length ? "disabled" : ""}>
+            ${isBusy("skill") ? esc(busyText("skill")) : "Pasang skill ini"}</button>
+          <p class="desk-m">Tombol ini membuka chat akun tujuan dan mengirim link repo +
+            “pasang skill ini”. Status di bawah adalah catatan lokal permintaan,
+            bukan bukti skill terpasang di server.</p>
+        </section>
+        ${records.slice(0, 5).map((r) => `<section class="desk-k desk-col">
+          <h3 class="ellipsis">${esc(r.skill)}</h3>
+          <p class="desk-m ellipsis">${esc(r.repo)}<br />${esc(r.status)}</p>
+          <span class="grow"></span>
+          <button class="desk-btn desk-btn-blue" data-act="pasang-skill"
+            ${isBusy("skill") || !list.length ? "disabled" : ""}>Pasang skill ini</button>
+        </section>`).join("")}
+      </div>
+      <h3>Status terpasang</h3>
+      ${records.length === 0
+        ? `<div class="desk-k desk-r desk-nowrap">
+            <span class="desk-av" aria-hidden="true">${animalSvg("Kucing")}</span>
+            <div class="grow"><b>Belum ada catatan skill</b>
+            <div class="desk-m">${q ? "Tidak ada yang cocok dengan pencarian."
+              : "Skill yang kamu minta pasang akan tercatat di sini."}</div></div></div>`
+        : records.map((r, i) => {
+            const a = accountBy(r.uuid);
+            return `<div class="desk-k desk-r desk-nowrap">
+              ${a ? deskAvatarHtml(a) : `<span class="desk-av" aria-hidden="true">${animalSvg("Kucing")}</span>`}
+              <div class="grow"><b class="ellipsis desk-block">${esc(a?.alias ?? "akun terhapus")}</b>
+              <div class="desk-m ellipsis">${esc(r.repo)} · ${esc(r.skill)} · ${esc(r.status)} · ${esc(fmtDate(r.at))}</div></div>
+              ${r.status !== "Diminta hapus"
+                ? `<button class="desk-btn desk-danger" data-act="hapus-skill" data-arg="${i}">Hapus</button>` : ""}
+            </div>`;
+          }).join("")}
+    </div>`, "tugas");
 }
 
 /* ---------- Pengaturan / Keamanan / Tentang ---------- */
@@ -1466,9 +1940,10 @@ const menuRow = (icon: IconName, name: string, sub: string, act: string, arg = "
      <span class="menu-ico" aria-hidden="true">${ico(icon)}</span>
      <span class="grow"><span class="name" style="display:block">${esc(name)}</span>
      <span class="muted small">${esc(sub)}</span></span>${extra || `<span class="chev" aria-hidden="true">${ico("chevron")}</span>`}</button>`;
-const switchHtml = (on: boolean, act: string, label: string): string =>
-  `<span class="switch ${on ? "on" : ""}" role="switch" aria-checked="${on}" aria-label="${esc(label)}"
-     data-act="${act}" tabindex="0"><i></i></span>`;
+const switchHtml = (on: boolean, act: string, label: string, disabled = false): string =>
+  `<span class="switch ${on ? "on" : ""} ${disabled ? "off-disabled" : ""}" role="switch"
+     aria-checked="${on}" aria-label="${esc(label)}" aria-disabled="${disabled}"
+     data-act="${act}" tabindex="${disabled ? -1 : 0}"><i></i></span>`;
 
 function pengaturanHtml(): string {
   const notif = snap?.settings?.replyNotificationEnabled ?? true;
@@ -1477,122 +1952,301 @@ function pengaturanHtml(): string {
   const temaLabel = tema === "terang" ? "Terang" : tema === "gelap" ? "Gelap" : "Sistem";
   const kunciOn = lock?.pinSet ?? false;
   const bioAvail = lock?.biometricStatus === "available";
+  const val = (t: string): string => `<span class="desk-val">${esc(t)}</span>`;
+  const history = backupStatus?.history ?? [];
   return page(`
-    <h1>Pengaturan</h1>
-    <div style="margin-top:18px">
-    <div class="menu-group">
-      ${menuRow("globe", "Bahasa", "Indonesia", "noop", "", `<span class="badge">Aktif</span>`)}
-      ${menuRow("user", "Nama pengguna", userName() || "Belum diatur — sapaan generik", "buka-nama")}
-      ${menuRow("moon", "Tema", temaLabel, "buka-tema")}
+    <h1 class="mob-only">Pengaturan</h1>
+    <div class="settings-grid">
+      ${menuRow("user", "Nama pengguna", userName() || "Belum diatur — sapaan generik", "buka-nama", "", val("Ubah"))}
+      ${menuRow("moon", "Tema", "Terang, gelap, atau sistem", "buka-tema", "", val(temaLabel))}
+      ${menuRow("globe", "Bahasa", "Bahasa aplikasi", "noop", "", val("Indonesia"))}
       <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("bell")}</span>
         <span class="grow"><span class="name" style="display:block">Notifikasi</span>
-        <span class="muted small">Beri tahu saat ada balasan. Izin sistem HP terpisah:
-        bila ditolak di pengaturan perangkat, notifikasi tidak tampil walau saklar ini aktif.</span></span>
+        <span class="muted small">Pesan dan persetujuan</span></span>
         ${switchHtml(notif, "toggle-notif", "Notifikasi balasan")}</div>
+      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("lock")}</span>
+        <span class="grow"><span class="name" style="display:block">Kunci PIN</span>
+        <span class="muted small">${kunciOn ? "Aktif — PIN diminta saat aplikasi dibuka" : "Opsional"}</span></span>
+        ${switchHtml(kunciOn, "toggle-kunci", "Kunci aplikasi")}</div>
+      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("fingerprint")}</span>
+        <span class="grow"><span class="name" style="display:block">Biometrik</span>
+        <span class="muted small">${bioAvail ? "Buka kunci tanpa mengetik PIN" : "Tidak tersedia di perangkat ini"}</span></span>
+        ${switchHtml(lock?.biometricEnabled ?? false, "toggle-bio", "Sidik jari atau wajah", !kunciOn || !bioAvail)}</div>
+      ${menuRow("backup", "Backup", "File terenkripsi", "buka-backup", "", val("Buat"))}
+      ${menuRow("refresh", "Restore", "Dari file backup", "buka-pulihkan", "", val("Pilih file"))}
+      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("checkcheck")}</span>
+        <span class="grow"><span class="name" style="display:block">Auto setujui</span>
+        <span class="muted small">Tindakan jalan tanpa bertanya</span></span>
+        ${switchHtml(autoApprove, "toggle-auto-approve", "Setujui otomatis")}</div>
+      ${menuRow("shield", "Privasi", "Data ada di perangkat ini", "nav", "keamanan", val("Lihat"))}
+      ${menuRow("globe", "Proxy", "Jaringan per akun · belum aktif", "noop", "", val("Kelola"))}
+      ${menuRow("info", "Tentang", `Muse Hub · versi ${APP_VERSION}`, "nav", "tentang", val("Info"))}
       ${notif ? menuRow("bell", "Kirim notifikasi uji",
         "Meminta izin sistem bila belum diberikan, lalu menampilkan notifikasi uji",
-        "uji-notif") : ""}
-      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("checkcheck")}</span>
-        <span class="grow"><span class="name" style="display:block">Setujui otomatis</span>
-        <span class="muted small">Permintaan persetujuan biasa dari Muse disetujui
-        tanpa bertanya dulu. Permintaan yang ditandai berbahaya tetap
-        meminta persetujuanmu. Matikan bila ingin memeriksa sendiri.</span></span>
-        ${switchHtml(autoApprove, "toggle-auto-approve", "Setujui otomatis")}</div>
+        "uji-notif", "", val("Kirim")) : ""}
+      ${kunciOn ? menuRow("key", "Kunci sekarang", "Kunci aplikasi saat ini juga",
+        "kunci-sekarang", "", val("Kunci")) : ""}
     </div>
-    <div class="menu-group">
-      <div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("lock")}</span>
-        <span class="grow"><span class="name" style="display:block">Kunci aplikasi</span>
-        <span class="muted small">${kunciOn ? "Aktif — PIN diminta saat aplikasi dibuka" : "Mati — aplikasi langsung terbuka"}</span></span>
-        ${switchHtml(kunciOn, "toggle-kunci", "Kunci aplikasi")}</div>
-      ${kunciOn && bioAvail ? `<div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("fingerprint")}</span>
-        <span class="grow"><span class="name" style="display:block">Sidik jari / wajah</span>
-        <span class="muted small">Buka kunci tanpa mengetik PIN</span></span>
-        ${switchHtml(lock?.biometricEnabled ?? false, "toggle-bio", "Sidik jari atau wajah")}</div>` : ""}
-      ${kunciOn ? menuRow("key", "Kunci sekarang", "Kunci aplikasi saat ini juga", "kunci-sekarang") : ""}
-      ${menuRow("backup", "Backup terenkripsi", "Simpan salinan data (tanpa sesi login)", "buka-backup")}
-      ${menuRow("refresh", "Restore backup", "Pulihkan dari berkas backup terenkripsi", "buka-pulihkan")}
-      ${menuRow("list", "Riwayat cadangan", "Belum diketahui — riwayat backup belum dicatat aplikasi", "noop", "", `<span class="badge">Segera</span>`)}
-      ${menuRow("globe", "Proxy", "Belum aktif — tahap belakang", "noop", "", `<span class="badge">Segera</span>`)}
-      ${menuRow("shield", "Privasi dan keamanan", "Data tersimpan terenkripsi di perangkat ini", "nav", "keamanan")}
-    </div>
-    <div class="menu-group">
-      ${menuRow("info", "Tentang aplikasi", `Versi ${APP_VERSION}`, "nav", "tentang")}
-    </div>
-    <p class="muted small" style="padding:0 4px">Sesi login dan riwayat tetap tersimpan terenkripsi
+    <section class="desk-k desk-col riwayat-card" aria-label="Riwayat cadangan">
+      <h3>Riwayat cadangan</h3>
+      ${history.length ? `<div class="recent-grid">${history.slice(-4).reverse().map((h) => `
+        <div class="desk-r desk-nowrap recent-row">
+          <span class="desk-av desk-av-sm" aria-hidden="true">${refIco(h.ok ? "cek" : "jam", 18)}</span>
+          <div class="grow"><b>Backup otomatis</b>
+          <div class="desk-m">${esc(h.detail)}<br />${esc(secTimeLabel(h.at))}</div></div></div>`).join("")}</div>`
+      : `<div class="recent-grid">
+          <div class="desk-r desk-nowrap recent-row">
+            <span class="desk-av desk-av-sm" aria-hidden="true">${refIco("cek", 18)}</span>
+            <div><b>Backup otomatis</b>
+            <div class="desk-m">${backupStatus ? "Belum pernah berjalan" : "Status belum terbaca"}<br />Lihat di Keamanan</div></div></div>
+          <div class="desk-r desk-nowrap recent-row">
+            <span class="desk-av desk-av-sm" aria-hidden="true">${refIco("cek", 18)}</span>
+            <div><b>Backup manual</b>
+            <div class="desk-m">File terenkripsi<br />Buat dari tombol Backup di atas</div></div></div>
+        </div>`}
+      <button class="desk-btn desk-self-start" data-act="nav" data-arg="keamanan">Buka Keamanan</button>
+    </section>
+    <p class="muted small">Sesi login dan riwayat tetap tersimpan terenkripsi
       di perangkat ini, baik kunci aplikasi aktif maupun tidak. Kunci aplikasi hanya menambah lapisan
-      PIN/sidik jari saat membuka Muse Hub.</p>
-    </div>`, "pengaturan");
+      PIN/sidik jari saat membuka Muse Hub.</p>`, "pengaturan");
+}
+
+/* Status keamanan dari backend. Invoke gagal = toast + status error
+   di panel, saklar tidak berubah pura-pura, UI tidak macet (timeout). */
+async function secInvoke<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+  try {
+    const r = await withBusy(label, fn, { key: "keamanan", timeoutMs: 20_000 });
+    secError = ""; return r;
+  } catch (e) {
+    secError = `${label} gagal. ${errText(e)}`;
+    toast(secError); render(); return null;
+  }
+}
+async function loadSecStatus(announce = false): Promise<void> {
+  if (secLoading) return;
+  secLoading = true; render();
+  const jobs: [string, () => Promise<void>][] = [
+    ["Computer use", async () => {
+      cuStatus = await withTimeout(invoke<ComputerUseStatus>("computer_use_status"), 15_000); }],
+    ["Ekstensi browser", async () => {
+      extStatus = await withTimeout(invoke<ExtensionBridgeStatus>("extension_bridge_status"), 15_000); }],
+    ["Remote", async () => {
+      remoteStatus = await withTimeout(invoke<RemoteAccessStatus>("remote_access_status"), 15_000); }],
+    ["Backup otomatis", async () => {
+      backupStatus = await withTimeout(invoke<BackupAutoStatus>("backup_auto_status"), 15_000); }],
+  ];
+  const failed: string[] = [];
+  await Promise.all(jobs.map(async ([name, fn]) => {
+    try { await fn(); } catch { failed.push(name); }
+  }));
+  secLoading = false;
+  secError = failed.length
+    ? `Status ${failed.join(", ")} belum bisa dibaca dari backend. Saklarnya nonaktif sampai status terbaca — coba muat ulang.`
+    : "";
+  if (announce && secError) toast(secError);
+  render();
 }
 
 function secRowsHtml(): string {
-  const p = secPrefs();
-  const srow = (icon: IconName, name: string, sub: string, on: boolean, act: string) =>
+  const busy = isBusy("keamanan") || secLoading;
+  const srow = (icon: IconName, name: string, sub: string,
+                st: { enabled: boolean } | null, act: string) =>
     `<div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico(icon)}</span>
       <span class="grow"><span class="name" style="display:block">${esc(name)}</span>
-      <span class="muted small">${esc(sub)}</span></span>
-      ${switchHtml(on, act, name)}</div>`;
-  return [
-    srow("globe", "Remote", p.remote
-      ? "Saklar fondasi aktif — akses jauh belum tersedia, belum ada yang bisa masuk."
-      : "Mati. Akses dari jauh belum tersedia.", p.remote, "toggle-remote"),
-    srow("grid", "Ekstensi browser", p.ekstensi
-      ? "Saklar fondasi aktif — ekstensi belum tersedia, izin seminimal mungkin nanti."
-      : "Mati. Ekstensi browser buatan sendiri belum tersedia.", p.ekstensi, "toggle-ekstensi"),
-    srow("monitor", "Computer use", p.computerUse
-      ? "Fondasi aktif — pengendalian komputer belum tersedia. Setiap aksi nanti wajib persetujuanmu."
-      : "Mati. Buatan sendiri, setiap aksi wajib persetujuanmu.", p.computerUse, "toggle-computer"),
-    srow("backup", "Backup otomatis", p.backupAuto
-      ? `Jadwal ${p.backupJadwal} tersimpan — backup otomatis belum berjalan, pakai Backup terenkripsi manual.`
-      : "Mati. Backup terenkripsi manual tersedia di Pengaturan.", p.backupAuto, "toggle-backup-auto"),
-    `<div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico("clock")}</span>
-      <span class="grow"><span class="name" style="display:block">Jadwal backup otomatis</span>
-      <span class="muted small">${esc(p.backupJadwal)}</span></span>
-      <button class="chip sm ${p.backupJadwal === "harian" ? "on" : ""}" data-act="jadwal-backup" data-arg="harian">Harian</button>
-      <button class="chip sm ${p.backupJadwal === "mingguan" ? "on" : ""}" data-act="jadwal-backup" data-arg="mingguan">Mingguan</button></div>`,
-  ].join("");
+      <span class="muted small">${esc(secLoading && !st ? "Memuat status dari backend…" : sub)}</span></span>
+      ${switchHtml(st?.enabled ?? false, act, name, busy || !st)}</div>`;
+  const detail = (inner: string) => `<div class="sec-detail">${inner}</div>`;
+  const retry = `<button class="btn soft sm" data-act="sec-muat-ulang"
+    ${busy ? "disabled" : ""}>Muat ulang status</button>`;
+  // Token penuh hanya dari backend (memori saja): tampil sekali di
+  // panelnya dengan tombol salin; tidak disimpan ke draft/log.
+  const tokenRow = (kind: string, token?: string | null, hint?: string | null): string =>
+    token ? `<div class="sec-item token-row"><span class="grow">
+        <b>Token ${kind}</b>
+        <span class="muted small token-val" style="display:block;overflow-wrap:anywhere">${esc(token)}</span></span>
+        <button class="btn soft sm" data-act="salin-token" data-arg="${kind}">Salin token</button></div>`
+      : hint ? `<p class="muted small">Token ${kind}: ${esc(hint)} (token penuh belum tersedia)</p>` : "";
+
+  const cu = cuStatus;
+  const cuDetail = !cu ? detail(retry) : detail(`
+    ${cu.platformSupported ? "" : `<p class="banner warn">Platform ini tidak didukung
+      untuk eksekusi computer use. Permintaan tetap bisa diantrekan dan diputuskan,
+      tetapi keputusan dicatat sebagai tidak didukung, bukan dijalankan.</p>`}
+    <p class="muted small"><b>Antrean menunggu persetujuan (${cu.pending.length})</b></p>
+    ${cu.pending.length === 0
+      ? `<p class="muted small">Tidak ada aksi menunggu. Aksi tidak pernah berjalan tanpa persetujuanmu.</p>`
+      : `<div class="sec-list">${cu.pending.map((a) => `
+        <div class="sec-item"><span class="grow"><b>${esc(computerKindLabel(a.kind))}</b>
+          <span class="muted small" style="display:block;overflow-wrap:anywhere">${esc(a.detail)}</span>
+          <span class="muted small">${esc(secTimeLabel(a.createdAt))}</span></span>
+          <button class="btn sm" data-act="cu-setujui" data-arg="${esc(a.id)}"
+            ${busy ? "disabled" : ""}>Setujui</button>
+          <button class="btn danger sm" data-act="cu-tolak" data-arg="${esc(a.id)}"
+            ${busy ? "disabled" : ""}>Tolak</button></div>`).join("")}</div>`}
+    <p class="muted small" style="margin-top:14px"><b>Uji minta aksi</b> — hanya masuk
+      antrean di atas, tidak dieksekusi sebelum kamu menyetujuinya.</p>
+    <div class="sec-form" role="group" aria-label="Jenis aksi">
+      ${["open_app", "type_text", "click"].map((k) =>
+        `<button class="chip sm ${cuKind === k ? "on" : ""}" data-act="cu-jenis"
+          data-arg="${k}" aria-pressed="${cuKind === k}">${esc(computerKindLabel(k))}</button>`).join("")}
+    </div>
+    <div class="sec-form">
+      <input class="sec-input" type="text" data-keep="sec-cu-detail" maxlength="500"
+        aria-label="Detail aksi" autocomplete="off"
+        placeholder="${cuKind === "open_app" ? "mis. Notepad" : cuKind === "type_text" ? "Teks yang akan diketik" : "mis. tombol Simpan"}"
+        value="${esc(drafts.get("sec-cu-detail") ?? "")}" ${cu.enabled ? "" : "disabled"} />
+      <button class="btn soft sm" data-act="cu-minta"
+        ${busy || !cu.enabled ? "disabled" : ""}>Minta aksi (masuk antrean)</button>
+    </div>
+    ${cu.enabled ? "" : `<p class="muted small">Nyalakan Computer use dulu untuk meminta aksi.</p>`}
+    <div class="sec-form" style="margin-top:14px">
+      <button class="btn danger sm" data-act="cu-kill" ${busy ? "disabled" : ""}>
+        Kill switch — matikan &amp; kosongkan antrean</button>
+    </div>
+    <p class="muted small" style="margin-top:14px"><b>Audit log terakhir</b></p>
+    ${cu.audit.length === 0
+      ? `<p class="muted small">Belum ada keputusan tercatat.</p>`
+      : `<div class="sec-list">${cu.audit.slice(-10).reverse().map((a) => `
+        <div class="sec-item"><span class="grow"><b>${esc(computerKindLabel(a.kind))}</b>
+          <span class="muted small" style="display:block;overflow-wrap:anywhere">${esc(a.detail)}</span>
+          <span class="muted small">${esc(secTimeLabel(a.at))}</span></span>
+          <span class="badge">${esc(cleanSystemLabel(a.decision, "tercatat"))}</span></div>`).join("")}</div>`}`);
+
+  const ext = extStatus;
+  const extDetail = !ext ? detail(retry) : detail(`
+    <p class="muted small">Bridge hanya mendengarkan di loopback (perangkat ini sendiri).
+      Status: ${ext.listening ? `mendengarkan${ext.port ? ` di port ${ext.port}` : ""}` : "tidak mendengarkan"}.</p>
+    ${tokenRow("ekstensi", ext.token, ext.tokenHint)}
+    <p class="muted small">Ekstensi belum terpasang, muat folder extension/ manual di
+      browser kamu. Izinnya minimal dan tidak menyinkronkan cookie.</p>`);
+
+  const rem = remoteStatus;
+  const remDetail = !rem ? detail(retry) : detail(`
+    <p class="muted small">${rem.listening
+      ? `Mendengarkan di ${esc(rem.address ?? "alamat belum diketahui")} — loopback/LAN saja, bukan internet publik. Token dan persetujuan diperiksa backend.`
+      : "Tidak mendengarkan. Remote hanya membuka loopback/LAN, bukan internet publik."}</p>
+    ${tokenRow("remote", rem.token, rem.tokenHint)}
+    <p class="banner warn">Nyalakan hanya di jaringan yang dipercaya. Siapa pun di
+      jaringan itu bisa mencoba menghubungi alamat di atas.</p>`);
+
+  const bak = backupStatus;
+  const bakDetail = !bak ? detail(retry) : detail(`
+    <div class="sec-form" role="group" aria-label="Jadwal backup otomatis">
+      ${(["harian", "mingguan"] as const).map((j) =>
+        `<button class="chip sm ${normalizeBackupJadwal(bak.jadwal) === j ? "on" : ""}"
+          data-act="jadwal-backup" data-arg="${j}" aria-pressed="${normalizeBackupJadwal(bak.jadwal) === j}"
+          ${busy ? "disabled" : ""}>${backupJadwalLabel(j)}</button>`).join("")}
+    </div>
+    <p class="muted small">Terakhir berjalan: ${esc(secTimeLabel(bak.lastRunAt, "belum pernah"))}
+      · Berikutnya: ${esc(secTimeLabel(bak.nextRunAt, bak.enabled ? "belum dijadwalkan" : "mati"))}</p>
+    <p class="muted small"><b>Riwayat</b></p>
+    ${bak.history.length === 0
+      ? `<p class="muted small">Belum pernah berjalan — riwayat masih kosong.</p>`
+      : `<div class="sec-list">${bak.history.slice(-10).reverse().map((h) => `
+        <div class="sec-item"><span class="grow">
+          <span style="display:block;overflow-wrap:anywhere">${esc(h.detail)}</span>
+          <span class="muted small">${esc(secTimeLabel(h.at))}</span></span>
+          <span class="badge ${h.ok ? "ok" : "err"}">${h.ok ? "Berhasil" : "Gagal"}</span></div>`).join("")}</div>`}
+    <p class="muted small">Backup terenkripsi manual tetap tersedia di Pengaturan.</p>`);
+
+  return `<div class="sec-groups">
+    ${secError ? `<div class="banner err" role="alert">${esc(secError)}</div>` : ""}
+    <div class="menu-group">
+      ${srow("monitor", "Computer use", computerStatusLabel(cu), cu, "toggle-computer")}
+      ${cuDetail}
+    </div>
+    <div class="menu-group">
+      ${srow("grid", "Ekstensi browser", bridgeStatusLabel(ext), ext, "toggle-ekstensi")}
+      ${extDetail}
+    </div>
+    <div class="menu-group">
+      ${srow("globe", "Remote", remoteStatusLabel(rem), rem, "toggle-remote")}
+      ${remDetail}
+    </div>
+    <div class="menu-group">
+      ${srow("backup", "Backup otomatis", bak
+        ? (bak.enabled ? `Aktif, jadwal ${backupJadwalLabel(bak.jadwal).toLowerCase()}.`
+                       : "Mati. Backup terenkripsi manual tersedia di Pengaturan.")
+        : "Status belum terbaca dari backend.", bak, "toggle-backup-auto")}
+      ${bakDetail}
+    </div></div>`;
 }
 function keamananHtml(): string {
   // Status izin sistem tidak bisa dibaca jujur dari WebView; jangan
   // mengarang "Diizinkan" dari Notification.permission.
   const notifStatus = "Diatur di perangkat";
+  const busy = isBusy("keamanan") || secLoading;
   const row = (icon: IconName, name: string, sub: string, status: string): string =>
     `<div class="menu-row"><span class="menu-ico" aria-hidden="true">${ico(icon)}</span>
       <span class="grow"><span class="name" style="display:block">${esc(name)}</span>
       <span class="muted small">${esc(sub)}</span></span>
       <span class="badge">${esc(status)}</span></div>`;
+  const card = (name: string, sub: string, right: string): string =>
+    `<div class="desk-k desk-r desk-nowrap sec-card">
+      <div class="grow"><b>${name}</b><div class="desk-m">${esc(sub)}</div></div>${right}</div>`;
+  const jadwal = backupStatus ? normalizeBackupJadwal(backupStatus.jadwal) : null;
   return page(`
-    <div class="topbar">${backBtn("pengaturan")}<span class="title">Privasi dan keamanan</span></div>
-    <section class="hero-card" style="margin-top:0">
-      <div style="font-size:22px;font-weight:750">Datamu tetap di perangkat ini</div>
-      <p class="lbl" style="margin-top:8px;line-height:1.55">Sesi login dan riwayat tersimpan
-        terenkripsi di perangkat ini. Pesan yang kamu kirim diteruskan ke Muse.</p>
+    <div class="mob-only">
+      <div class="topbar">${backBtn("pengaturan")}<span class="title">Privasi dan keamanan</span></div>
+      <section class="hero-card" style="margin-top:0">
+        <div style="font-size:22px;font-weight:750">Datamu tetap di perangkat ini</div>
+        <p class="lbl" style="margin-top:8px;line-height:1.55">Sesi login dan riwayat tersimpan
+          terenkripsi di perangkat ini. Pesan yang kamu kirim diteruskan ke Muse.</p>
+      </section>
+      <h2>Yang tidak ada di Muse Hub</h2>
+      <div class="menu-group">
+        ${row("chart", "Telemetri", "Tidak ada pelacakan pemakaian", "Tidak ada")}
+        ${row("cloud", "Sinkronisasi cloud penulis", "Data tidak disalin ke server penulis", "Tidak ada")}
+        ${row("monitor", "Akses dari jauh", "Diatur di bawah, mati secara bawaan",
+          remoteStatus ? (remoteStatus.enabled ? "Aktif" : "Mati") : "Belum terbaca")}
+      </div>
+      <h2>Izin aplikasi</h2>
+      <div class="menu-group">
+        ${row("globe", "Internet", "Untuk meneruskan pesan ke Muse", online ? "Terhubung" : "Tidak terhubung")}
+        ${row("camera", "Kamera & mikrofon", "Foto lampiran dan dikte suara di chat, hanya saat kamu memakainya",
+          micCtor() ? "Diminta saat dipakai" : "Mikrofon tidak tersedia di perangkat ini")}
+        ${row("bell", "Notifikasi", "Periksa di Pengaturan perangkat > Aplikasi > Muse Hub > Notifikasi", notifStatus)}
+        ${row("fingerprint", "Sidik jari / wajah", "Untuk membuka kunci aplikasi",
+          lock?.biometricStatus === "available" ? "Tersedia" : "Tidak tersedia")}
+        ${row("monitor", "Screenshot", "Tangkapan layar diizinkan di aplikasi ini. " +
+          "Isi chat bisa ikut tertangkap — hati-hati saat membagikannya", "Diizinkan")}
+      </div>
+      <h2>Fitur sensitif (semua mati secara bawaan)</h2>
+    </div>
+    <div class="sec-grid desk-only">
+      ${card("Data lokal", "Akun dan chat di perangkat ini",
+        `<button class="desk-btn" data-act="noop" title="Data lokal tersimpan terenkripsi di perangkat ini">Lihat</button>`)}
+      ${card("Remote", "Akses dari jauh",
+        switchHtml(remoteStatus?.enabled ?? false, "toggle-remote", "Remote", busy || !remoteStatus))}
+      ${card("Izin aplikasi", "Hanya yang dibutuhkan",
+        `<button class="desk-btn" data-act="noop" title="Izin diatur di pengaturan perangkat">Kelola</button>`)}
+      ${card("Ekstensi browser", "Buatan sendiri, izin minimal",
+        switchHtml(extStatus?.enabled ?? false, "toggle-ekstensi", "Ekstensi browser", busy || !extStatus))}
+      ${card("Backup otomatis", "Terenkripsi, jalan sendiri",
+        switchHtml(backupStatus?.enabled ?? false, "toggle-backup-auto", "Backup otomatis", busy || !backupStatus))}
+      ${card("Jadwal backup", "Ketuk untuk mengganti",
+        `<button class="desk-btn" data-act="jadwal-backup"
+          data-arg="${jadwal === "harian" ? "mingguan" : "harian"}"
+          ${busy || !backupStatus ? "disabled" : ""}>${jadwal ? backupJadwalLabel(jadwal) : "Belum terbaca"}</button>`)}
+      ${card("Computer use", "Aksi di komputer ini, wajib persetujuan",
+        switchHtml(cuStatus?.enabled ?? false, "toggle-computer", "Computer use", busy || !cuStatus))}
+      ${card("Telemetri", "Tidak ada pelacakan pemakaian",
+        `<span class="desk-val">Tidak ada</span>`)}
+    </div>
+    <section class="desk-k desk-col ketentuan" aria-label="Ketentuan privasi dan keamanan">
+      <h3>Ketentuan privasi dan keamanan (draf)</h3>
+      <div class="ketentuan-grid">
+        <p>1. Akun, chat, dan pengaturan disimpan di perangkat ini.</p>
+        <p>2. Remote mati secara bawaan. Nyalakan hanya di jaringan yang kamu percaya.</p>
+        <p>3. File backup dienkripsi. Simpan kata sandinya baik-baik.</p>
+        <p>4. Pesan chat dan cek IP tetap lewat internet ke layanan terkait.</p>
+        <p>5. Skill dari GitHub dibuat orang lain. Baca isi repo sebelum memasang.</p>
+        <p>6. Ekstensi browser mati secara bawaan, izinnya seminimal mungkin.</p>
+        <p>7. Computer use mati secara bawaan; setiap aksi wajib persetujuanmu dan tercatat di audit log.</p>
+      </div>
     </section>
-    <h2>Yang tidak ada di Muse Hub</h2>
-    <div class="menu-group">
-      ${row("chart", "Telemetri", "Tidak ada pelacakan pemakaian", "Tidak ada")}
-      ${row("cloud", "Sinkronisasi cloud penulis", "Data tidak disalin ke server penulis", "Tidak ada")}
-      ${row("monitor", "Akses dari jauh", "Fondasi di bawah, mati secara bawaan", "Mati")}
-    </div>
-    <h2>Izin aplikasi</h2>
-    <div class="menu-group">
-      ${row("globe", "Internet", "Untuk meneruskan pesan ke Muse", online ? "Terhubung" : "Tidak terhubung")}
-      ${row("camera", "Kamera & mikrofon", "Hanya saat kamu melampirkan foto", "Diminta saat dipakai")}
-      ${row("bell", "Notifikasi", "Periksa di Pengaturan perangkat > Aplikasi > Muse Hub > Notifikasi", notifStatus)}
-      ${row("fingerprint", "Sidik jari / wajah", "Untuk membuka kunci aplikasi",
-        lock?.biometricStatus === "available" ? "Tersedia" : "Tidak tersedia")}
-      ${row("monitor", "Screenshot", "Tangkapan layar diizinkan di aplikasi ini. " +
-        "Isi chat bisa ikut tertangkap — hati-hati saat membagikannya", "Diizinkan")}
-    </div>
-    <h2>Fondasi (semua mati secara bawaan)</h2>
-    <div class="menu-group">${secRowsHtml()}</div>
-    <h2>Ketentuan privasi dan keamanan (draf)</h2>
-    <section class="card"><ol style="margin:0;padding-left:20px;line-height:1.7">
-      <li>Akun, chat, dan pengaturan disimpan di perangkat ini.</li>
-      <li>Remote mati secara bawaan. Nyalakan hanya di jaringan yang dipercaya.</li>
-      <li>File backup dienkripsi. Simpan kata sandinya baik-baik.</li>
-      <li>Pesan chat dan cek IP tetap lewat internet ke layanan terkait.</li>
-      <li>Skill dari GitHub dibuat orang lain. Baca isi repo sebelum memasang.</li>
-      <li>Ekstensi browser mati secara bawaan.</li></ol></section>`);
+    <h2 class="desk-only">Panel fitur sensitif</h2>
+    ${secRowsHtml()}`);
 }
 function tentangHtml(): string {
   return page(`
@@ -1965,7 +2619,10 @@ document.addEventListener("change", (e) => {
 });
 
 /* ---------- aksi ---------- */
-function go(s: Screen): void { screen = s; mentionOpenFor = ""; render(); window.scrollTo(0, 0); }
+function go(s: Screen): void {
+  stopMic(); screen = s; mentionOpenFor = ""; render(); window.scrollTo(0, 0);
+  if (s.name === "keamanan") void loadSecStatus(true);
+}
 function navTo(arg: string): void {
   if (arg.startsWith("detail:")) return go({ name: "detailAkun", uuid: arg.slice(7) });
   if (arg === "tambahAkun") {
@@ -2271,11 +2928,13 @@ document.addEventListener("click", (e) => {
   if (!el) return;
   const act = el.dataset.act!; const arg = el.dataset.arg ?? "";
   if (act === "overlay") { if (e.target === el) { closeSheet(); render(); } return; }
+  if (el.getAttribute("aria-disabled") === "true") return;
   void handle(act, arg, el);
 });
 document.addEventListener("keydown", (e) => {
   const el = e.target as HTMLElement;
-  if ((e.key === "Enter" || e.key === " ") && el.getAttribute("role") === "switch") {
+  if ((e.key === "Enter" || e.key === " ") && el.getAttribute("role") === "switch" &&
+      el.getAttribute("aria-disabled") !== "true") {
     e.preventDefault(); void handle(el.dataset.act!, "", el);
   }
   if (e.key === "Enter" && !e.shiftKey && el.tagName === "TEXTAREA" && el.dataset.keep?.startsWith("chat:")) {
@@ -2292,6 +2951,7 @@ document.addEventListener("input", (e) => {
   drafts.set(keep, el.value);
   if (keep === "akun-cari") { akunCari = el.value; render(); }
   if (keep === "skill-cari") { skillCari = el.value; render(); }
+  if (keep === "grup-cari") { grupCari = el.value; render(); }
   if (keep.startsWith("chat:")) {
     const chatKey = keep.slice(5);
     draftGen.set(chatKey, (draftGen.get(chatKey) ?? 0) + 1);
@@ -2310,6 +2970,17 @@ document.addEventListener("input", (e) => {
 async function handle(act: string, arg: string, el: HTMLElement): Promise<void> {
   switch (act) {
     case "noop": return;
+    case "muat-ulang":
+      await refresh().catch(() => toast("Muat ulang gagal. Periksa koneksi lalu coba lagi."));
+      if (screen.name === "keamanan") void loadSecStatus(true);
+      render(); return;
+    case "salin-token": {
+      const token = arg === "remote" ? remoteStatus?.token : extStatus?.token;
+      if (!token) { toast("Token belum tersedia dari backend."); return; }
+      try { await navigator.clipboard.writeText(token); toast("Token disalin."); }
+      catch { toast("Token tidak bisa disalin otomatis. Salin manual dari panel."); }
+      return;
+    }
     case "nav": navTo(arg); return;
     case "boot-retry": void boot(); return;
     case "mulai":
@@ -2383,31 +3054,94 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       } else toast("Permintaan hapus gagal terkirim.");
       render(); return;
     }
+    case "mic": toggleMic(arg); return;
+    case "sec-muat-ulang": await loadSecStatus(true); return;
+    case "cu-jenis": cuKind = arg; render(); return;
+    case "cu-minta": {
+      const detail = (drafts.get("sec-cu-detail") ?? "").trim();
+      const err = computerDetailError(cuKind, detail);
+      if (err) { toast(err); return; }
+      const r = await secInvoke("Meminta aksi computer use", () =>
+        invoke<ComputerUseStatus>("computer_use_request",
+          { kind: cuKind, detail }));
+      if (r) { cuStatus = r; drafts.set("sec-cu-detail", "");
+        toast("Aksi masuk antrean — belum dieksekusi, menunggu persetujuanmu."); }
+      render(); return;
+    }
+    case "cu-setujui": case "cu-tolak": {
+      const approve = act === "cu-setujui";
+      const r = await secInvoke(approve ? "Menyetujui aksi" : "Menolak aksi", () =>
+        invoke<ComputerUseStatus>("computer_use_resolve", { id: arg, approve }));
+      if (r) { cuStatus = r;
+        toast(approve
+          ? (r.platformSupported ? "Aksi disetujui — backend menjalankannya, hasilnya tercatat di audit log."
+                                 : "Aksi disetujui, tetapi platform ini tidak didukung — dicatat, tidak dijalankan.")
+          : "Aksi ditolak."); }
+      render(); return;
+    }
+    case "cu-kill": {
+      const r = await secInvoke("Kill switch computer use", () =>
+        invoke<ComputerUseStatus>("computer_use_kill"));
+      if (r) { cuStatus = r;
+        toast("Computer use mati dan antrean dikosongkan."); }
+      render(); return;
+    }
     case "toggle-remote": case "toggle-ekstensi":
     case "toggle-computer": case "toggle-backup-auto": {
-      const key = act === "toggle-remote" ? "remote"
-        : act === "toggle-ekstensi" ? "ekstensi"
-        : act === "toggle-computer" ? "computerUse" : "backupAuto";
-      const prefs = secPrefs();
-      const label = key === "remote" ? "Remote" : key === "ekstensi"
-        ? "Ekstensi browser" : key === "computerUse" ? "Computer use"
-        : "Backup otomatis";
-      if (prefs[key]) { prefs[key] = false; saveSecPrefs(prefs);
-        toast(`${label} mati.`); render(); return; }
-      // Menyalakan fondasi wajib persetujuan eksplisit; fiturnya
-      // sendiri belum tersedia dan dinyatakan begitu.
-      sheet = { kind: "konfirmasi", judul: `Aktifkan fondasi ${label}?`,
-        isi: key === "computerUse"
-          ? "Computer use buatan sendiri. Fondasi ini belum bisa mengendalikan komputer; nanti setiap aksi wajib persetujuanmu satu per satu."
-          : `Fondasi ${label} belum tersedia sebagai fitur berjalan. Saklar ini hanya menyimpan pilihanmu di perangkat ini.`,
+      if (isBusy("keamanan") || secLoading) return;
+      const cur = act === "toggle-remote" ? remoteStatus
+        : act === "toggle-ekstensi" ? extStatus
+        : act === "toggle-computer" ? cuStatus : backupStatus;
+      if (!cur) { toast("Status belum terbaca dari backend. Muat ulang status dulu."); return; }
+      const label = act === "toggle-remote" ? "Remote"
+        : act === "toggle-ekstensi" ? "Ekstensi browser"
+        : act === "toggle-computer" ? "Computer use" : "Backup otomatis";
+      const apply = async (enabled: boolean): Promise<boolean> => {
+        let ok = false;
+        if (act === "toggle-computer") {
+          const r = await secInvoke(`${enabled ? "Menyalakan" : "Mematikan"} computer use`, () =>
+            invoke<ComputerUseStatus>("computer_use_set_enabled", { enabled }));
+          if (r) { cuStatus = r; ok = true; }
+        } else if (act === "toggle-ekstensi") {
+          const r = await secInvoke(`${enabled ? "Menyalakan" : "Mematikan"} ekstensi browser`, () =>
+            invoke<ExtensionBridgeStatus>("extension_bridge_set_enabled", { enabled }));
+          if (r) { extStatus = r; ok = true; }
+        } else if (act === "toggle-remote") {
+          const r = await secInvoke(`${enabled ? "Menyalakan" : "Mematikan"} remote`, () =>
+            invoke<RemoteAccessStatus>("remote_access_set_enabled", { enabled }));
+          if (r) { remoteStatus = r; ok = true; }
+        } else {
+          const jadwal = normalizeBackupJadwal(backupStatus?.jadwal ?? "harian");
+          const r = await secInvoke(`${enabled ? "Menyalakan" : "Mematikan"} backup otomatis`, () =>
+            invoke<BackupAutoStatus>("backup_auto_set", { enabled, jadwal }));
+          if (r) { backupStatus = r; ok = true; }
+        }
+        render(); return ok;
+      };
+      if (cur.enabled) { if (await apply(false)) toast(`${label} mati.`);
+        render(); return; }
+      // Menyalakan fitur sensitif wajib persetujuan eksplisit.
+      sheet = { kind: "konfirmasi", judul: `Aktifkan ${label}?`,
+        isi: act === "toggle-computer"
+          ? "Computer use buatan sendiri. Setiap aksi tetap wajib persetujuanmu satu per satu sebelum dieksekusi, dan Kill switch bisa mematikannya kapan saja."
+          : act === "toggle-remote"
+          ? "Remote hanya membuka loopback/LAN dengan token dan persetujuan backend, bukan internet publik. Nyalakan hanya di jaringan yang dipercaya."
+          : act === "toggle-ekstensi"
+          ? "Bridge ekstensi hanya mendengarkan di loopback perangkat ini, izin minimal, tanpa sinkronisasi cookie. Ekstensi belum terpasang — muat folder extension/ manual."
+          : "Backup otomatis berjalan sesuai jadwal yang dipilih. Riwayatnya tampil di panel ini.",
         tombol: "Setujui dan aktifkan",
-        aksi: () => { const v = secPrefs(); v[key] = true; saveSecPrefs(v);
-          closeSheet(); toast(`Fondasi ${label} aktif — fiturnya belum tersedia.`); render(); } };
+        aksi: () => { closeSheet();
+          void apply(true).then((ok) => { if (ok) toast(`${label} aktif.`); }); } };
       render(); return;
     }
     case "jadwal-backup": {
-      const prefs = secPrefs(); prefs.backupJadwal = arg; saveSecPrefs(prefs);
-      toast(`Jadwal backup otomatis: ${arg} (belum berjalan otomatis).`);
+      if (!backupStatus || isBusy("keamanan")) return;
+      const jadwal = normalizeBackupJadwal(arg);
+      const r = await secInvoke("Mengatur jadwal backup otomatis", () =>
+        invoke<BackupAutoStatus>("backup_auto_set",
+          { enabled: backupStatus!.enabled, jadwal }));
+      if (r) { backupStatus = r;
+        toast(`Jadwal backup otomatis: ${backupJadwalLabel(jadwal).toLowerCase()}.`); }
       render(); return;
     }
     case "buka-tambah-anggota":

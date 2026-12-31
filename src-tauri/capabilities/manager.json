@@ -91,6 +91,17 @@
     "allow-open-muse-network-url",
     "allow-set-user-avatar",
     "allow-read-clipboard-image",
-    "allow-convert-heic-to-jpeg"
+    "allow-convert-heic-to-jpeg",
+    "allow-computer-use-status",
+    "allow-computer-use-set-enabled",
+    "allow-computer-use-request",
+    "allow-computer-use-resolve",
+    "allow-computer-use-kill",
+    "allow-extension-bridge-status",
+    "allow-extension-bridge-set-enabled",
+    "allow-remote-access-status",
+    "allow-remote-access-set-enabled",
+    "allow-backup-auto-status",
+    "allow-backup-auto-set"
   ]
 }

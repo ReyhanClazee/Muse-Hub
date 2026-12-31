@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>Muse Hub Bridge</title>
+<style>
+  body { font-family: system-ui, sans-serif; width: 260px; margin: 12px; }
+  label { display: block; margin-top: 10px; font-size: 12px; }
+  input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 2px; }
+  button { margin-top: 12px; width: 100%; padding: 8px; }
+  #status { margin-top: 10px; font-size: 13px; }
+</style>
+</head>
+<body>
+  <strong>Muse Hub Bridge</strong>
+  <label>Port bridge (dari Muse Hub)
+    <input id="port" type="number" min="1" max="65535" placeholder="mis. 51234">
+  </label>
+  <label>Token bridge
+    <input id="token" type="password" autocomplete="off" placeholder="tempel token">
+  </label>
+  <button id="cek">Cek koneksi</button>
+  <div id="status">Status: mati (belum dicek)</div>
+  <script src="popup.js"></script>
+</body>
+</html>

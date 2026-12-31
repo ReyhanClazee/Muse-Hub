@@ -718,3 +718,95 @@ export function activityClass(status: string):
   if (status === "done" || status === "completed") return "selesai";
   return "aktif";
 }
+
+/* ---------- Tahap 3: keamanan backend + mikrofon ---------- */
+// Label & validasi murni untuk panel Keamanan; status nyata selalu
+// dari backend, fungsi ini tidak mengarang keadaan.
+export const COMPUTER_KINDS = ["open_app", "type_text", "click"] as const;
+export function computerKindLabel(kind: string): string {
+  switch (kind) {
+    case "open_app": return "Buka aplikasi";
+    case "type_text": return "Ketik teks";
+    case "click": return "Klik";
+    default: return "Aksi lain";
+  }
+}
+// Null = boleh masuk antrean; selain itu pesan jujur. Detail dibatasi
+// agar antrean persetujuan tetap terbaca manusia.
+export function computerDetailError(kind: string, detail: string): string | null {
+  if (!(COMPUTER_KINDS as readonly string[]).includes(kind))
+    return "Jenis aksi tidak dikenal.";
+  const d = (detail ?? "").trim();
+  if (!d) return "Detail aksi wajib diisi.";
+  if (d.length > 500) return "Detail aksi maksimal 500 karakter.";
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(d))
+    return "Detail aksi mengandung karakter kontrol yang tidak diizinkan.";
+  return null;
+}
+export function computerStatusLabel(
+  s: { enabled: boolean; platformSupported: boolean; pending: readonly unknown[] } | null,
+): string {
+  if (!s) return "Status belum terbaca dari backend.";
+  if (!s.platformSupported)
+    return "Platform ini tidak didukung untuk eksekusi computer use. Aksi yang disetujui hanya dicatat sebagai tidak didukung.";
+  return s.enabled
+    ? `Aktif. ${s.pending.length} aksi menunggu persetujuanmu; tidak ada aksi berjalan tanpa persetujuan.`
+    : "Mati. Nyalakan untuk menerima permintaan aksi yang wajib kamu setujui satu per satu.";
+}
+export function bridgeStatusLabel(
+  s: { enabled: boolean; listening: boolean; port: number | null } | null,
+): string {
+  if (!s) return "Status belum terbaca dari backend.";
+  if (!s.enabled) return "Mati. Bridge loopback tidak mendengarkan koneksi apa pun.";
+  return s.listening
+    ? `Aktif dan mendengarkan di loopback${s.port ? ` port ${s.port}` : ""}.`
+    : "Saklar aktif, tetapi bridge belum mendengarkan. Periksa lagi statusnya.";
+}
+export function remoteStatusLabel(
+  s: { enabled: boolean; listening: boolean; address: string | null } | null,
+): string {
+  if (!s) return "Status belum terbaca dari backend.";
+  if (!s.enabled) return "Mati. Tidak ada akses dari jauh yang dibuka.";
+  return s.listening
+    ? `Aktif di ${s.address ?? "alamat belum diketahui"} (loopback/LAN saja, bukan internet publik).`
+    : "Saklar aktif, tetapi remote belum mendengarkan. Periksa lagi statusnya.";
+}
+export const normalizeBackupJadwal = (v: string): "harian" | "mingguan" =>
+  v === "mingguan" ? "mingguan" : "harian";
+export const backupJadwalLabel = (v: string): string =>
+  normalizeBackupJadwal(v) === "mingguan" ? "Mingguan" : "Harian";
+// Waktu backend bisa ISO atau epoch (detik/milidetik) sebagai string.
+export function secTimeLabel(raw?: string | null, empty = "belum diketahui"): string {
+  const s = (raw ?? "").trim();
+  if (!s) return empty;
+  const ms = /^\d+$/.test(s)
+    ? Number(s) * (s.length <= 10 ? 1000 : 1)
+    : Date.parse(s);
+  if (!Number.isFinite(ms) || ms <= 0) return s.slice(0, 40);
+  return new Date(ms).toLocaleString("id-ID",
+    { day: "numeric", month: "short", year: "numeric",
+      hour: "2-digit", minute: "2-digit" });
+}
+// Hasil dikte ditempel ke draft yang ada, tidak menimpanya.
+export function appendTranscript(draft: string, transcript: string): string {
+  const t = (transcript ?? "").trim().replace(/\s+/g, " ");
+  if (!t) return draft;
+  const d = draft ?? "";
+  return d.trim() ? `${d.replace(/\s+$/, "")} ${t}` : t;
+}
+// Null = tidak perlu toast (pengguna sendiri yang berhenti).
+export function speechErrorLabel(code: string): string | null {
+  switch (code) {
+    case "aborted": return null;
+    case "not-allowed": case "service-not-allowed":
+      return "Izin mikrofon ditolak. Izinkan mikrofon untuk Muse Hub di pengaturan perangkat, lalu coba lagi.";
+    case "audio-capture":
+      return "Mikrofon tidak ditemukan atau sedang dipakai aplikasi lain.";
+    case "no-speech":
+      return "Tidak ada suara terdengar. Coba lagi lebih dekat ke mikrofon.";
+    case "network":
+      return "Dikte suara gagal karena jaringan. Periksa koneksi lalu coba lagi.";
+    default:
+      return "Dikte suara gagal. Coba lagi.";
+  }
+}

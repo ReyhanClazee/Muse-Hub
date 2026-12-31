@@ -82,6 +82,17 @@ const APP_COMMANDS: &[&str] = &[
   "reset_group_thread_binding",
   "open_external_url",
   "window_control",
+  "computer_use_status",
+  "computer_use_set_enabled",
+  "computer_use_request",
+  "computer_use_resolve",
+  "computer_use_kill",
+  "extension_bridge_status",
+  "extension_bridge_set_enabled",
+  "remote_access_status",
+  "remote_access_set_enabled",
+  "backup_auto_status",
+  "backup_auto_set",
 ];
 
 fn main() {

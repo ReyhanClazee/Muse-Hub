@@ -6,37 +6,21 @@
 
 **Semua akun Muse, satu tempat.**
 
-Aplikasi Android dan Windows untuk mengelola beberapa akun Muse dalam satu tempat:
+Aplikasi Android untuk mengelola beberapa akun Muse dalam satu tempat:
 chat pribadi per akun, grup multi-akun, dan sesi login yang terpisah serta
 terenkripsi di perangkat.
 
-![Platform](https://img.shields.io/badge/platform-Android%20(arm64)%20%2B%20Windows%20(x64)-3DDC84)
-![Versi](https://img.shields.io/badge/versi-0.9.30-blue)
+![Platform](https://img.shields.io/badge/platform-Android%20(arm64)-3DDC84)
+![Versi](https://img.shields.io/badge/versi-0.9.31-blue)
 ![Lisensi](https://img.shields.io/badge/lisensi-Apache--2.0-blue)
 ![Status](https://img.shields.io/badge/status-pengembangan%20aktif-orange)
 
 </div>
 
-> **Status saat ini:** pengembangan aktif. Versi 0.9.30 menghadirkan desktop Windows Tahap 2 sebagai Pre-release, sementara Android tetap tersedia melalui rilis v0.9.28. Installer Windows belum code-signed dan belum diuji install di perangkat pengembang, jadi gunakan akun cadangan terlebih dahulu dan jangan langsung memakai akun utama.
-
-## Unduh
-
-- **Windows (x64), versi 0.9.30 (Pre-release):** [installer Muse Hub untuk Windows](https://github.com/ReyhanClazee/Muse-Hub/releases/tag/v0.9.30)
-- **Android (arm64), versi 0.9.28:** [rilis Android Muse Hub](https://github.com/ReyhanClazee/Muse-Hub/releases/tag/v0.9.28)
-
-> Installer Windows belum code-signed, sehingga Windows SmartScreen dapat menampilkan peringatan. Tes terlebih dahulu dengan akun cadangan, jangan langsung memakai akun utama. Pengembang belum menguji install versi desktop ini di perangkatnya sendiri.
-
-## Desktop Windows (Tahap 2)
-
-Versi desktop Windows 0.9.30 membawa pengalaman Muse Hub ke layar yang lebih lebar:
-
-- **Tambah akun** dengan sesi login yang terpisah untuk setiap akun.
-- **Grup multi-akun dengan 4 mode** untuk mengatur cara akun-akun menjawab.
-- **Broadcast** untuk mengirim satu pesan ke beberapa akun sekaligus.
-- **Aktivitas** untuk memantau proses yang sedang berjalan.
-- **Beranda dengan persentase token yang jujur**, menampilkan sisa kuota apa adanya tanpa angka karangan.
-- **Skill melalui chat** untuk memakai kemampuan tambahan langsung dari percakapan.
-- **Keamanan yang secara bawaan mati** dan hanya aktif bila pengguna menyalakannya sendiri.
+> **Status saat ini:** pengembangan aktif, belum rilis publik. APK yang ada
+> adalah build debug untuk pengujian. Beberapa alur (isolasi dua akun,
+> grup tiga mode, lampiran, notifikasi, backup–pulihkan) masih menunggu
+> bukti uji di perangkat sungguhan sebelum dinyatakan beres.
 
 ## Fitur
 

@@ -13,6 +13,9 @@ import {
   queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
   parseMuseOptions, renderMarkdown, escapeHtml, berandaSummary,
   parseGithubRepo, skillInstallMessage, skillRemoveMessage, activityClass,
+  computerKindLabel, computerDetailError, computerStatusLabel,
+  bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
+  backupJadwalLabel, secTimeLabel, appendTranscript, speechErrorLabel,
 } from "../src/chat_logic.ts";
 
 // Nama mention/pengirim utuh, bukan fragmen "p".
@@ -390,8 +393,21 @@ const cssSrc = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8
 assert.match(mainSrc, /desktopShellHtml\(html\)/);
 assert.match(mainSrc, /<h1>Halo<\/h1>/);
 assert.doesNotMatch(mainSrc, /Halo, Rehan|Halo, Reyhan/);
-for (const label of ["Akun Terhubung", "Proxy", "Catatan"])
-  assert.ok(mainSrc.includes(label + ' <span class="badge">Segera</span>'), label);
+// Rombak visual persis acuan: Kontak/Proxy/Catatan tanpa badge Segera,
+// tema aria persis, versi 0.9.31, token salin dari status backend.
+for (const label of ["Kontak", "Proxy", "Catatan", "Perintah", "Masuk",
+  "Tema terang", "Tema gelap", "Ikuti sistem", "Muat ulang",
+  "Statistik pemakaian", "Minggu ini", "Chat utama", "Obrolan samping",
+  "Mode grup", "Kirim ke", "Pasang ke", "Status terpasang",
+  "Ketentuan privasi dan keamanan (draf)", "Riwayat cadangan",
+  "Tambah akun Muse", "Salin token"])
+  assert.ok(mainSrc.includes(label), label);
+assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.31"/);
+assert.match(mainSrc, /desktopActiveKey/);
+assert.match(cssSrc, /blur\(22px\) saturate\(180%\)/);
+assert.match(cssSrc, /#2f6ae6/);
+assert.match(cssSrc, /#16b364/);
 assert.match(mainSrc, /rail\("broadcast"/);
 assert.match(mainSrc, /rail\("skill"/);
 assert.match(mainSrc, /Proxy belum aktif/);
@@ -417,11 +433,68 @@ assert.equal(skillRemoveMessage("ponytail", "ponytail"),
 assert.equal(activityClass("waiting_approval"), "persetujuan");
 assert.equal(activityClass("done"), "selesai");
 assert.equal(activityClass("streaming"), "aktif");
-assert.match(mainSrc, /Total token: belum diketahui/);
+assert.match(mainSrc, /Token punya/);
 assert.match(mainSrc, /Diminta hapus/);
-assert.match(mainSrc, /computerUse: false/);
+assert.match(mainSrc, /let cuStatus: ComputerUseStatus \| null = null/);
 assert.match(cssSrc, /@media \(min-width:900px\)/);
-assert.match(cssSrc, /\.desk-top,\.desk-rail,\.desk-side\{display:none\}/);
+assert.match(cssSrc, /\.desk-top,\.desk-rail,\.desk-side,\.desk-head\{display:none\}/);
 assert.match(cssSrc, /#2563eb/);
+
+// Tahap 3: label/validasi keamanan jujur, kontrak backend persis.
+assert.equal(computerKindLabel("open_app"), "Buka aplikasi");
+assert.equal(computerKindLabel("type_text"), "Ketik teks");
+assert.equal(computerKindLabel("click"), "Klik");
+assert.equal(computerKindLabel("asing"), "Aksi lain");
+assert.equal(computerDetailError("open_app", "Notepad"), null);
+assert.match(computerDetailError("open_app", "  "), /wajib diisi/);
+assert.match(computerDetailError("shell", "rm"), /tidak dikenal/);
+assert.match(computerDetailError("click", "x".repeat(501)), /500/);
+assert.match(computerDetailError("type_text", "a\u0001b"), /karakter kontrol/);
+assert.match(computerStatusLabel(null), /belum terbaca/);
+assert.match(computerStatusLabel(
+  { enabled: true, platformSupported: false, pending: [] }), /tidak didukung/);
+assert.match(computerStatusLabel(
+  { enabled: true, platformSupported: true, pending: [{}] }), /1 aksi menunggu/);
+assert.match(computerStatusLabel(
+  { enabled: false, platformSupported: true, pending: [] }), /^Mati/);
+assert.match(bridgeStatusLabel(
+  { enabled: true, listening: true, port: 4317 }), /loopback port 4317/);
+assert.match(bridgeStatusLabel(
+  { enabled: true, listening: false, port: null }), /belum mendengarkan/);
+assert.match(remoteStatusLabel(
+  { enabled: true, listening: true, address: "127.0.0.1:4318" }),
+  /127\.0\.0\.1:4318.*bukan internet publik/);
+assert.equal(normalizeBackupJadwal("mingguan"), "mingguan");
+assert.equal(normalizeBackupJadwal("acak"), "harian");
+assert.equal(backupJadwalLabel("mingguan"), "Mingguan");
+assert.equal(secTimeLabel(null, "belum pernah"), "belum pernah");
+assert.equal(secTimeLabel(""), "belum diketahui");
+assert.match(secTimeLabel("2026-12-31T10:00:00"), /2026/);
+assert.match(secTimeLabel(String(now)), /2023/);
+assert.match(secTimeLabel(String(now / 1000)), /2023/);
+assert.equal(appendTranscript("", " halo  dunia "), "halo dunia");
+assert.equal(appendTranscript("sudah ada", "lanjutan"), "sudah ada lanjutan");
+assert.equal(appendTranscript("tetap", "  "), "tetap");
+assert.equal(speechErrorLabel("aborted"), null);
+assert.match(speechErrorLabel("not-allowed"), /Izin mikrofon ditolak/);
+assert.match(speechErrorLabel("no-speech"), /Tidak ada suara/);
+for (const cmd of ["computer_use_status", "computer_use_set_enabled",
+    "computer_use_request", "computer_use_resolve", "computer_use_kill",
+    "extension_bridge_status", "extension_bridge_set_enabled",
+    "remote_access_status", "remote_access_set_enabled",
+    "backup_auto_status", "backup_auto_set"])
+  assert.ok(mainSrc.includes(`"${cmd}"`), cmd);
+assert.match(mainSrc, /muat folder extension\/ manual/);
+assert.match(mainSrc, /tanpa sinkronisasi cookie/);
+assert.match(mainSrc, /Kill switch/);
+assert.match(mainSrc, /Audit log terakhir/);
+assert.match(mainSrc, /Minta aksi \(masuk antrean\)/);
+assert.match(mainSrc, /Belum pernah berjalan/);
+assert.match(mainSrc, /webkitSpeechRecognition/);
+assert.match(mainSrc, /Mikrofon tidak tersedia di perangkat ini/);
+assert.match(mainSrc, /Mendengarkan…/);
+assert.doesNotMatch(mainSrc, /secPrefs|Fondasi .* aktif — fiturnya belum tersedia/);
+assert.match(cssSrc, /\.sec-detail/);
+assert.match(cssSrc, /\.icon-btn\.mic-on/);
 
 console.log("test-chat-logic: semua lolos");
