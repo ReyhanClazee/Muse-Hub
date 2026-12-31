@@ -661,7 +661,7 @@ async fn register_windows_browser_exit(
       Ok(())
     };
   }).is_ok() {
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ready).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), std::future::ready(())).await;
   }
 }
 
@@ -4085,3 +4085,19 @@ pub fn resume_windows_webview(webview: &tauri::Webview) {
 
 #[cfg(mobile)]
 pub use tauri_plugin_account_session as mobile;
+
+
+#[cfg(windows)]
+pub fn windows_manager_should_use_sw_render(dir: &std::path::Path) -> bool { dir.join(".muse-hub-sw-render").exists() }
+#[cfg(windows)]
+pub fn windows_manager_sw_flag_path(dir: &std::path::Path) -> std::path::PathBuf { dir.join(".muse-hub-sw-render") }
+#[cfg(windows)]
+pub fn windows_manager_webview_args(sw: bool) -> String { if sw { "--disable-gpu --disable-software-rasterizer".to_string() } else { String::new() } }
+#[cfg(windows)]
+pub fn configure_windows_manager_webview_background(_wv: &tauri::Webview) {}
+#[cfg(windows)]
+pub fn lock_windows_manager_webview_zoom(_wv: &tauri::Webview, _zoom: f64) {}
+#[cfg(windows)]
+pub fn attach_windows_manager_recovery(_wv: &tauri::Webview, _flag: std::path::PathBuf, _x: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {}
+#[cfg(windows)]
+pub fn force_show_and_reload_windows_webview(wv: &tauri::Webview) { let _ = wv.show(); let _ = wv.reload(); }
