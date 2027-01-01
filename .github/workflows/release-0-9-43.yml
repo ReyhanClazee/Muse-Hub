@@ -19,6 +19,8 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view v0.9.43 >/dev/null 2>&1; then echo "Release v0.9.43 sudah ada, berhenti."; exit 1; fi
+          target=$(git rev-parse 'f5bddfb^{commit}')
+          echo "TARGET=$target"
           gh run download 53205625307 --name muse-hub-windows-installer --dir /tmp/installer
           ls -la /tmp/installer
           installer=$(find /tmp/installer -type f -name '*0.9.43*setup.exe' | head -n 1)
@@ -28,7 +30,7 @@ jobs:
           size=$(stat -c%s "$installer")
           sha=$(sha256sum "$installer" | cut -d' ' -f1)
           echo "INSTALLER=$(basename "$installer") SIZE=$size SHA256=$sha"
-          git archive --format=zip --prefix=muse-hub-0.9.43/ -o /tmp/muse-hub-0.9.43-source.zip f5bddfb
+          git archive --format=zip --prefix=muse-hub-0.9.43/ -o /tmp/muse-hub-0.9.43-source.zip "$target"
           cat > /tmp/notes.md <<'EOF'
           ## Muse Hub 0.9.43 — Pre-release
 
@@ -45,13 +47,11 @@ jobs:
           - Siapkan **akun cadangan**: jangan jadikan satu akun sebagai satu-satunya akses, dan buat akun di browser dulu sebelum menghubungkannya di aplikasi.
 
           ### Unduhan
-          - Installer Windows (NSIS) di bawah, plus source code `muse-hub-0.9.43-source.zip` (juga tersedia Source code zip/tar.gz otomatis dari GitHub).
+          - Installer Windows (NSIS) di bawah, plus source code muse-hub-0.9.43-source.zip (juga tersedia Source code zip/tar.gz otomatis dari GitHub).
           EOF
-          {
-            echo "- Installer: `$(basename "$installer")`"
-            echo "- Ukuran installer: $size byte"
-            echo "- SHA-256 installer: `$sha`"
-          } >> /tmp/notes.md
+          echo "- Installer: $(basename "$installer")" >> /tmp/notes.md
+          echo "- Ukuran installer: $size byte" >> /tmp/notes.md
+          echo "- SHA-256 installer: $sha" >> /tmp/notes.md
           cat /tmp/notes.md
-          gh release create v0.9.43 "$installer" /tmp/muse-hub-0.9.43-source.zip --prerelease --target f5bddfb --title "Muse Hub 0.9.43" --notes-file /tmp/notes.md
+          gh release create v0.9.43 "$installer" /tmp/muse-hub-0.9.43-source.zip --prerelease --target "$target" --title "Muse Hub 0.9.43" --notes-file /tmp/notes.md
           gh release view v0.9.43
