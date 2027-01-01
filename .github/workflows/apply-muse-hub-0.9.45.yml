@@ -34,6 +34,7 @@ jobs:
           PY
           rm -rf /tmp/extract && mkdir -p /tmp/extract
           unzip -q "$ZIP" -d /tmp/extract
+          chmod -R u+rwX /tmp/extract
           echo '--- extracted top level ---'
           ls -la /tmp/extract
           SRC=/tmp/extract
