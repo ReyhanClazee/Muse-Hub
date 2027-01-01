@@ -14,7 +14,7 @@ import {
   TERMINAL_STATUSES, cleanSystemLabel, sanitizeNotice,
   safeBackgroundUrl, isUnknownProven, dropFirstFingerprint,
   queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
-  parseMuseOptions, renderMarkdown, berandaSummary, parseGithubRepo,
+  parseMuseOptions, renderMarkdown, stripMarkdown, berandaSummary, parseGithubRepo,
   activityClass,
   computerKindLabel, computerDetailError, computerStatusLabel,
   bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
@@ -28,7 +28,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.38";
+const APP_VERSION = "0.9.39";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -361,6 +361,8 @@ const ERR_MSG: Record<string, string> = {
   "MH-LOGIN-07": "Profil akun ini masih dibersihkan sesudah logout. Tunggu sebentar lalu coba lagi.",
   "MH-LOGIN-08": "Akun tidak ditemukan di penyimpanan lokal.",
   "MH-LOGIN-09": "Folder profil akun tidak bisa dibuat. Periksa ruang penyimpanan lalu coba lagi.",
+  "MH-LOGIN-10": "Halaman Muse sudah terbuka tetapi status login tidak terdeteksi. Chat bawaan ditampilkan; ketuk Coba lagi untuk membuka login lagi.",
+  "MH-LOGIN-11": "Pemeriksaan status login Muse gagal berulang. Chat bawaan ditampilkan; ketuk Coba lagi untuk membuka login lagi.",
 };
 const errText = (e: unknown): string => {
   const c = errorCode(e);
@@ -484,10 +486,18 @@ async function openLogin(uuid: string): Promise<boolean> {
       }
       return s;
     }, { key: `akun:${uuid}`, timeoutMs: 35_000 });
-    loginErrors.delete(uuid);
-    toast(wasLoggedOut
-      ? "Selesaikan login Muse di jendela yang terbuka."
-      : "Jendela Muse terbuka.");
+    if (accountBy(uuid)?.authState === "authenticated") {
+      // Sesi terbukti (cookie/probe/URL): chat bawaan, webview
+      // login disembunyikan backend. Bukan "jendela web terbuka".
+      loginErrors.delete(uuid);
+      pendingLoginUuid = "";
+      screen = { name: "chatPribadi", uuid };
+      toast("Terhubung — chat bawaan Muse Hub terbuka.");
+    } else if (!loginErrors.has(uuid)) {
+      toast(wasLoggedOut
+        ? "Selesaikan login Muse di jendela yang terbuka."
+        : "Jendela Muse terbuka.");
+    }
     render();
     return true;
   } catch (e) {
@@ -669,6 +679,8 @@ const offlineBanner = (): string => online ? "" :
 // toast berulang tiap render), bisa ditutup, isi baru tampil lagi.
 function noticeHtml(): string {
   const raw = snap?.notice ?? "";
+  // Eskalasi MH-LOGIN-10/11 sudah jadi banner err + Coba lagi.
+  if (/^MH-LOGIN-1[01]\b/.test(raw.trim())) return "";
   const clean = sanitizeNotice(raw);
   if (!clean || dismissedNotice === raw) return "";
   return `<div class="banner info" role="status"><span class="grow">${esc(clean)}</span>
@@ -1091,7 +1103,7 @@ function berandaHtml(): string {
         const acc = senderAccount(m);
         return `<div class="desk-r desk-nowrap recent-row">
           ${acc ? deskAvatarHtml(acc, "desk-av-sm") : `<span class="desk-av desk-av-sm" aria-hidden="true">${refIco("cek", 18)}</span>`}
-          <div class="grow"><b class="ellipsis desk-block">${esc(cleanContent(m.content ?? "").split("\n")[0] || workingLabel(m.status, m.stageLabel))}</b>
+          <div class="grow"><b class="ellipsis desk-block">${esc(stripMarkdown(cleanContent(m.content ?? "").split("\n")[0]) || workingLabel(m.status, m.stageLabel))}</b>
           <div class="desk-m">${esc(where)} · ${esc(m.status === "waiting_approval" ? "menunggu persetujuan" : WORKING.has(m.status) ? "aktif" : "selesai")}<br />${esc(fmtTime(m.createdAtMs))}</div></div></div>`;
       }).join("")}</div>`
       : `<div class="desk-r desk-nowrap recent-row">
@@ -1811,7 +1823,7 @@ function chatPribadiHtml(uuid: string): string {
       <h3 class="desk-self-start">Hari ini</h3>
       ${todayMsgs.length ? todayMsgs.map((m) => `<div class="desk-r desk-nowrap recent-row desk-self-stretch">
           <span class="desk-av desk-av-sm" aria-hidden="true">${refIco(WORKING.has(m.status) ? "jam" : "cek", 18)}</span>
-          <div class="grow"><b class="ellipsis desk-block">${esc(cleanContent(m.content ?? "").split("\n")[0] || workingLabel(m.status, m.stageLabel))}</b>
+          <div class="grow"><b class="ellipsis desk-block">${esc(stripMarkdown(cleanContent(m.content ?? "").split("\n")[0]) || workingLabel(m.status, m.stageLabel))}</b>
           <div class="desk-m">${esc(WORKING.has(m.status) ? "Sedang dikerjakan" : "Selesai")}<br />${esc(fmtTime(m.createdAtMs))}</div></div></div>`).join("")
         : `<p class="desk-m desk-self-start">Belum ada aktivitas hari ini. ${todayN} pesan hari ini.</p>`}
       <p class="desk-m desk-self-start">Identitas: ${esc(a.accountEmail ?? "belum diketahui")} · ${msgs.length} pesan tersimpan. Sesi terpisah, terenkripsi di perangkat ini.</p>
@@ -3067,10 +3079,25 @@ function applySnapshot(next: Snapshot): boolean {
     }) };
   }
   snap = next;
+  // 0.9.39: eskalasi backend (probe/URL/cookie gagal) tampil
+  // sebagai banner berkode + Coba lagi di chat bawaan, bukan
+  // web nempel/putih kosong diam.
+  for (const ae of next.accountErrors ?? []) {
+    if (/^MH-LOGIN-1[01]\b/.test((ae.message ?? "").trim())) {
+      loginErrors.set(ae.uuid, errText(ae.message));
+      if (pendingLoginUuid === ae.uuid ||
+          (screen.name === "detailAkun" && screen.uuid === ae.uuid) ||
+          (screen.name === "chatPribadi" && screen.uuid === ae.uuid)) {
+        pendingLoginUuid = "";
+        screen = { name: "chatPribadi", uuid: ae.uuid };
+      }
+    }
+  }
   for (const a of next.accounts ?? []) {
     const before = prevAuth.get(a.uuid);
     if (before && before !== "authenticated" && a.authState === "authenticated" &&
         (pendingLoginUuid === a.uuid || before !== "unknown")) {
+      loginErrors.delete(a.uuid);
       toast(`Login berhasil — ${a.alias} terhubung.`);
       if (pendingLoginUuid === a.uuid) {
         pendingLoginUuid = "";

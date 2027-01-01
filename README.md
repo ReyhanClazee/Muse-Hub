@@ -11,7 +11,7 @@ chat pribadi per akun, grup multi-akun, dan sesi login yang terpisah serta
 terenkripsi di perangkat.
 
 ![Platform](https://img.shields.io/badge/platform-Android%20(arm64)-3DDC84)
-![Versi](https://img.shields.io/badge/versi-0.9.38-blue)
+![Versi](https://img.shields.io/badge/versi-0.9.39-blue)
 ![Lisensi](https://img.shields.io/badge/lisensi-Apache--2.0-blue)
 ![Status](https://img.shields.io/badge/status-pengembangan%20aktif-orange)
 
@@ -139,9 +139,3 @@ dilisensikan di bawah **Apache License 2.0**. Teks lisensi lengkap ada di
 [NOTICE](NOTICE). Nama, logo, dan sponsor penulis asli tidak dipakai.
 
 Muse Hub bukan produk resmi Meta dan tidak berafiliasi dengan Meta.
-
-## Muse Hub 0.9.38 (pre-release)
-
-- Chat bawaan, hilangkan web nempel, status Terhubung.
-- Push isi ZIP apa adanya ke main; docs/ dan .github/workflows/ dipertahankan, tanpa cherry-pick perbaikan lama (compile Windows sudah di sumber).
-- Installer Windows belum code-signed dan runtime Windows belum terbukti; uji dengan akun cadangan.

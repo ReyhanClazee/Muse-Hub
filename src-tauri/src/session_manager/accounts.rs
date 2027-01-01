@@ -100,7 +100,7 @@ impl SessionManager {
         auth_updated_at_ms: 0,
         cookie_expires_at_ms: None,
         cookie_session_only: false,
-        lightweight_chat: false,
+        lightweight_chat: provider_id.is_muse(),
         video_quota_cooldown_until_ms: None,
         video_quota_cooldown_kind: None,
         video_quota_cooldown_reason: None,

@@ -923,6 +923,11 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
   .composer .box{border-radius:16px;padding:4px}
   .composer textarea{min-height:34px;padding:7px 10px;font-size:13px;border-radius:10px}
   .composer .send-btn{min-height:34px;padding:0 11px;border-radius:10px;font-size:13px}
+  /* 0.9.39: Lampirkan seukuran composer (dulu 50px oval gede). */
+  .composer .attach-btn{height:34px;min-height:34px;padding:0 10px;gap:5px;
+    border-radius:10px;font-size:13px}
+  .composer .icon-btn:not(.attach-btn){height:34px;min-height:34px;width:34px;
+    padding:0;border-radius:10px}
   .desk-profile{width:238px;padding:11px;gap:8px}
   .settings-grid{gap:8px}
   .settings-grid .menu-row{padding:8px 10px;min-height:48px}

@@ -619,6 +619,16 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       checkedAt: 0,
       inflight: false
     };
+    // 0.9.39: mutilasi lama — authCheck tak pernah ditempel ke
+    // window, jadi probe selalu membaca ac=null dan macet loading;
+    // pageErrors/isPrimaryHost/PROVIDER_EMAIL_RE/BAD_NAME_RE tak
+    // terdefinisi (throw, fetch-hook + capture identitas mati).
+    window.__musehubAuthCheck = authCheck;
+    const pageErrors = window.__musehubPageErrors || (window.__musehubPageErrors = []);
+    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
+    const PROVIDER_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
+    const BAD_NAME_RE = /^(?:muse|meta|support|help|admin|user|account|settings|login|sign in|log in)$/i;
+    if (!Array.isArray(window.__musehubProfileActions)) window.__musehubProfileActions = [];
     const pushPageErr = (kind, raw) => {
       try {
         const s = String(raw || '').replace(/\s+/g, ' ').trim().slice(0, 320);
@@ -682,6 +692,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       if (!isGoodEmail(raw)) return;
       const clean = raw.trim().toLowerCase();
       if (!window.__musehubApiEmail || (PROVIDER_EMAIL_RE.test(window.__musehubApiEmail) && !PROVIDER_EMAIL_RE.test(clean))) {
+        window.__musehubApiEmail = clean;
       }
     };
     const recordApiName = (raw) => {
@@ -690,6 +701,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       if (clean.length < 2 || clean.length > 60) return;
       if (/^https?:\/\//i.test(clean) || /^\d+$/.test(clean) || BAD_NAME_RE.test(clean)) return;
       if (!window.__musehubApiName) {
+        window.__musehubApiName = clean;
       }
     };
     const setQuota = (text, pct) => {
@@ -813,6 +825,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             let mp;
             while ((mp = reProf.exec(src)) !== null) {
               if (!window.__musehubProfileActions.includes(mp[1]) && window.__musehubProfileActions.length < 5) {
+                window.__musehubProfileActions.push(mp[1]);
               }
             }
           }
@@ -922,8 +935,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       const tpGlobal = globalThis.TURBOPACK;
       if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return;
       try {
-        if (!window.__musehubTp) {
-        }
+        const tp = window.__musehubTp || (tpGlobal && !Array.isArray(tpGlobal) ? tpGlobal : null);
         if (!tp) return;
         if (!window.__musehubSubModId && !window.__musehubPreloadModId && !window.__musehubScriptsScanned) {
           const scripts = Array.from(document.querySelectorAll('script[src*="/_next/static/"]'));
@@ -939,6 +951,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         if (!window.__musehubSubModId && window.__musehubPreloadModId && typeof tp.A === 'function') {
         }
         if (window.__musehubSubModId && typeof tp.i === 'function') {
+          const mod = tp.i(window.__musehubSubModId);
           const fn = mod && (mod.f || mod.default || Object.values(mod).find((x) => typeof x === 'function'));
           if (typeof fn === 'function') {
             const res = await fn({ includeAgreement: true });
@@ -960,6 +973,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             }
           }
         }
+        const aid = window.__musehubSubActionId || '';
         if (callServerFn && aid) {
           const res = await callServerFn(aid, [{ includeAgreement: true }]);
           inspectNode(res, 0, true);
@@ -1000,10 +1014,10 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           if (!window.__musehubApiEmail) {
             const tpGlobal = globalThis.TURBOPACK;
             if (tpGlobal && !Array.isArray(tpGlobal) && typeof tpGlobal.push === 'function') {
-              if (!window.__musehubTp) {
-              }
+              const tp = window.__musehubTp || tpGlobal;
               if (tp && window.__musehubPreloadModId && typeof tp.A === 'function') {
                 try {
+                  const preMod = typeof tp.i === 'function' ? tp.i(window.__musehubPreloadModId) : null;
                   if (preMod && typeof preMod.preloadHatchSettingsData === 'function') {
                     const preRes = await Promise.resolve(preMod.preloadHatchSettingsData()).catch(() => null);
                     if (preRes) inspectNode(preRes, 0, true);
@@ -1224,6 +1238,8 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                     const urlCid = reqUrlObj.searchParams.get('conversationId') || '';
                     const pathMatch = (location.pathname || '').match(/\/chat\/([^/?#]+)/);
                     const fallbackCid = urlCid || (pathMatch ? pathMatch[1] : '');
+                    const handled = window.__musehubHandledApprovals || (window.__musehubHandledApprovals = new Set());
+                    const textDanger = /card_fill|cardfill|secret|credential|oauth_revoke|account_delete/i.test(JSON.stringify(parsed).slice(0, 4000));
                     const scanVal = (node, convCtx, dispCtx, depth) => {
                       if (!node || depth > 12) return;
                       if (typeof node === 'string') {
@@ -1317,9 +1333,9 @@ __MUSEHUB_AUTO_APPROVE_WATCHER__
       if (!el || el.type === 'file' || typeof el.value !== 'string') return;
       const v = el.value.trim();
       if (/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(v)) {
-        try { sessionStorage.setItem('__musehub_typed_identity__', window.__musehubTypedIdentity); } catch (_) {}
+        window.__musehubTypedIdentity = v; try { sessionStorage.setItem('__musehub_typed_identity__', v); } catch (_) {}
       } else if (/^\+?\d[\d\s-]{6,16}$/.test(v) && (el.type === 'tel' || /手机|phone|tel/i.test(el.placeholder || el.name || ''))) {
-        try { sessionStorage.setItem('__musehub_typed_phone__', window.__musehubTypedPhone); } catch (_) {}
+        window.__musehubTypedPhone = v; try { sessionStorage.setItem('__musehub_typed_phone__', v); } catch (_) {}
       }
     };
     document.addEventListener('input', (e) => capture(e.target), true);
@@ -1441,11 +1457,15 @@ __MUSEHUB_AUTO_APPROVE_WATCHER__
             }
           }
           const now = Date.now();
+          const net = window.__musehubNet || null;
           if (net && Array.isArray(net.entries)) {
+            // 0.9.39: kondisi termutilasi (!e.done &&) membuat
+            // SELURUH init JS syntax-error dan tidak pernah jalan
+            // di webview — authCheck/verifySession/fetch-hook mati.
             const activePost = net.entries.some((e) =>
               e &&
               e.method === 'POST' &&
-              !e.done &&
+              !e.done
             );
             if (activePost) return true;
           }
@@ -1672,26 +1692,19 @@ pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
         const hasDirectControl = hasVisibleInteractive('input:not([type="hidden"]), textarea, [contenteditable="true"], button, [role="button"], iframe');
         domReady = (hasContentText && hasLayoutOrContent) || hasDirectControl;
       }
-    }
+    // 0.9.39: kurung tutup berlebih di sini membuat DOM_PAINT_READY
+    // syntax-error (paint tidak pernah ready, area putih kosong).
 
     if (!domReady) {
       return false;
     }
 
     if (!window.__musehubReadySince) {
-      if (typeof requestAnimationFrame === 'function') {
-        const step = () => {
-          if ((window.__musehubReadyFrames || 0) < 3) {
-            requestAnimationFrame(step);
-          }
-        };
-        requestAnimationFrame(step);
-      }
+      window.__musehubReadySince = Date.now();
       return false;
     }
-
-    if (document.visibilityState === 'hidden') {
-    }
+    if (Date.now() - window.__musehubReadySince < 120) return false;
+    return true;
   } catch (_) {
     return false;
   }
@@ -1703,7 +1716,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     document.querySelectorAll('input').forEach((el) => {
       const v = (el.value || '').trim();
       if (/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(v)) {
-        try { sessionStorage.setItem('__musehub_typed_identity__', window.__musehubTypedIdentity); } catch (_) {}
+        window.__musehubTypedIdentity = v; try { sessionStorage.setItem('__musehub_typed_identity__', v); } catch (_) {}
       }
     });
     try {
@@ -1719,6 +1732,14 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const providerMeta = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
     const pendingHotkey = (typeof window.__musehubPendingHotkey === 'number')
       ? window.__musehubPendingHotkey : null;
+    // 0.9.39: ekor probe juga termutilasi — providerMail/
+    // displayName/nfName/badNameRe tak terdefinisi sehingga probe
+    // selalu throw di halaman chat (composer ada) dan catch
+    // mengembalikan auth:false diam. Itu akar Windows 0.9.38.
+    const providerMail = providerMeta;
+    const badNameRe = /^(?:muse|meta|support|help|admin|user|account|settings|login|sign in|log in)$/i;
+    let nfName = '';
+    let displayName = String(window.__musehubApiName || '').trim();
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
     const isPrimary =
@@ -1853,6 +1874,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           return makeLoggedOut(false);
         } else {
           if (typeof window.__musehubVerifySession === 'function') {
+            try { window.__musehubVerifySession(false); } catch (_) {}
           }
           return makeLoading();
         }
@@ -1895,6 +1917,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         /(?:^|\n)\s*(?:退出|Log out)\s*(?:\n|$)/i.test(getBodyText()) &&
         !/订阅|使用量|用量|Subscription|Usage|Billing/i.test(getBodyText());
       if (typeof window.__musehubVerifySession === 'function') {
+        try { window.__musehubVerifySession(false); } catch (_) {}
       }
       if (isErrorScreen || isDegradedMuseSettings) {
         if (!ac || ac.inflight || !ac.checkedAt) {
@@ -2236,6 +2259,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const extractAvatar = () => {
       const avatarNow = Date.now();
       if (window.__musehubAvatarData && avatarNow - (window.__musehubAvatarCheckedAt || 0) < 120000) {
+        return window.__musehubAvatarData;
       }
       const selectors = [
         '[data-hatch-media-owner="avatar-layer"]',
@@ -2282,6 +2306,9 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
         if (target) break;
       }
+      // 0.9.39: tanpa avatar target=null — dulu deref ini
+      // menjatuhkan seluruh probe (auth tidak pernah terdeteksi).
+      if (!target) return '';
       const rawSrcKey = target.currentSrc || target.src || target.poster || '';
       const srcKey = rawSrcKey ? ('v3:' + rawSrcKey) : '';
       if (srcKey && window.__musehubAvatarKey === srcKey && window.__musehubAvatarData) {
@@ -2323,10 +2350,12 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const extractQuota = () => {
       if (isPrimary) {
         if (typeof window.__musehubRefreshBackendQuota === 'function') {
+          try { window.__musehubRefreshBackendQuota(false); } catch (_) {}
         }
       }
 
       if (window.__musehubQuotaDetail && window.__musehubQuotaDetail.planLabel) {
+        const d = window.__musehubQuotaDetail;
         const rem = typeof d.planUsedPercent === 'number' ? Math.max(0, 100 - d.planUsedPercent) : null;
         return { text: d.planValue || d.planLabel, pct: rem, detail: d };
       }
@@ -2343,6 +2372,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
 
 
       if (window.__musehubQuota && window.__musehubQuota.text && window.__musehubQuota.text !== '剩余额度 100%') {
+        return { text: window.__musehubQuota.text, pct: window.__musehubQuota.pct ?? null, detail: null };
       }
       return { text: 'Menyinkronkan kuota…', pct: null, detail: null };
     };
@@ -2351,6 +2381,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const quota = extractQuota();
     if (isPrimary) {
       if (!window.__musehubApiEmail && typeof window.__musehubRefreshIdentity === 'function') {
+        try { window.__musehubRefreshIdentity(); } catch (_) {}
       }
       if (
         window.__musehubAutoApprove === true &&
@@ -2372,6 +2403,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       window.__musehubCachedEmailOrigin === location.origin &&
       emailNow - (window.__musehubEmailScanAt || 0) < 120000
     ) {
+      foundEmail = window.__musehubCachedProbeEmail;
     } else {
       const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
       const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
@@ -2464,8 +2496,12 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
       foundEmail = validEmails.find((e) => !providerMail.test(e)) || validEmails[0] || '';
       if (foundEmail) {
+        window.__musehubCachedProbeEmail = foundEmail;
+        window.__musehubCachedEmailOrigin = location.origin;
+        window.__musehubEmailScanAt = emailNow;
       }
     }
+    if (!displayName && nfName) displayName = nfName;
     const videoLimitHit = (location.hostname || '').endsWith('muse.ai') &&
       /你已达到每周视频生成数量上限|立即升级即可创建更多视频|reached your weekly video generation limit|weekly video generation limit/i.test(getBodyText());
     return JSON.stringify({
@@ -2483,8 +2519,10 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       pendingHotkey,
       videoLimitHit
     });
-  } catch (_) {
-    return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', typed: '', email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey: null });
+  } catch (e) {
+    // 0.9.39: kegagalan probe tidak diam — backend mengeskalasi
+    // probeError berulang jadi banner MH-LOGIN-11 + Coba lagi.
+    return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', probeError: String((e && e.message) || e || 'probe gagal').slice(0, 200), typed: '', email: '', displayName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey: null });
   }
 })()"#;
 

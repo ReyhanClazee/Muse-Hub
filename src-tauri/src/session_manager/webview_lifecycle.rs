@@ -688,7 +688,9 @@ impl SessionManager {
         .is_some_and(|acc| acc.lightweight_chat && acc.auth_state != AuthState::Authenticated)
     };
     if needs_lw_probe {
-      let _ = self.refresh_lightweight_account_status(app, key.clone(), false).await;
+      // Lapisan cookie sebelum membuka webview: sesi vault/profile
+      // yang masih hidup langsung chat bawaan, tanpa web nempel.
+      self.try_cookie_auth(app, key.clone()).await;
     }
 
     #[cfg(desktop)]
@@ -3839,6 +3841,9 @@ impl SessionManager {
       let mut consecutive_auth_ticks: u32 = 0;
       let mut consecutive_logged_out: u8 = 0;
       let mut consecutive_page_error: u8 = 0;
+      let mut consecutive_unknown: u32 = 0;
+      let mut cookie_checked_unknown = false;
+      let mut escalated_unknown = false;
       let mut stale_session_reset_done = false;
       let mut has_confirmed_auth = false;
       let mut meta_center_probed = false;
@@ -3934,9 +3939,28 @@ impl SessionManager {
           }
           break;
         };
-        let Some(probe) = Self::eval_identity_probe(&main_wv).await else {
-          next_delay_ms = Some(if tick_count < 6 { 800 } else { 6500 });
-          continue;
+        // 0.9.39: probe timeout/eval gagal = unknown bersuara,
+        // bukan continue diam selamanya. Masuk cabang unknown di
+        // bawah: cek URL + cookie, lalu eskalasi berkode.
+        let probe = match Self::eval_identity_probe(&main_wv).await {
+          Some(probe) => probe,
+          None => DesktopProbeResult {
+            is_auth: false,
+            logged_out: false,
+            stale_session: false,
+            page_error: String::new(),
+            page_diag: String::new(),
+            probe_error: "probe timeout/eval gagal".to_string(),
+            typed: String::new(),
+            email: String::new(),
+            display_name: String::new(),
+            avatar: String::new(),
+            quota_text: String::new(),
+            quota_pct: None,
+            quota_detail: None,
+            pending_hotkey: None,
+            video_limit_hit: false,
+          },
         };
 
         if let Some(idx) = probe.pending_hotkey {
@@ -3994,6 +4018,9 @@ impl SessionManager {
 
         if probe.is_auth {
           has_confirmed_auth = true;
+          consecutive_unknown = 0;
+          cookie_checked_unknown = false;
+          escalated_unknown = false;
           consecutive_auth_ticks = consecutive_auth_ticks.saturating_add(1);
           consecutive_logged_out = 0;
           consecutive_page_error = 0;
@@ -4079,6 +4106,9 @@ impl SessionManager {
             6_500
           });
         } else if probe.logged_out {
+          consecutive_unknown = 0;
+          cookie_checked_unknown = false;
+          escalated_unknown = false;
           consecutive_auth_ticks = 0;
           meta_center_probed = false;
           consecutive_page_error = 0;
@@ -4110,6 +4140,7 @@ impl SessionManager {
             next_delay_ms = Some(1500);
           }
         } else if !probe.page_error.is_empty() {
+          consecutive_unknown = 0;
           consecutive_auth_ticks = 0;
           consecutive_logged_out = 0;
           consecutive_page_error = consecutive_page_error.saturating_add(1);
@@ -4125,13 +4156,162 @@ impl SessionManager {
             next_delay_ms = Some(400);
           }
         } else {
+          // 0.9.39 deteksi berlapis, tidak bergantung satu probe:
+          // (1) URL webview sudah halaman aplikasi Muse (bukan
+          // login) = bukti sesi; (2) cookie profile/vault -> API
+          // status; (3) probe. Gagal semua berulang = banner
+          // berkode + webview disembunyikan, bukan web nempel diam.
           consecutive_auth_ticks = 0;
           consecutive_logged_out = 0;
           consecutive_page_error = 0;
-          next_delay_ms = Some(if tick_count < 6 { 500 } else { 6500 });
+          consecutive_unknown = consecutive_unknown.saturating_add(1);
+          let app_like_url = main_wv
+            .url()
+            .map(|u| Self::muse_app_url(&u))
+            .unwrap_or(false);
+          let probe_failed = !probe.probe_error.is_empty();
+          if key.provider_id.is_muse()
+            && app_like_url
+            && consecutive_unknown >= 3
+            && !cookie_checked_unknown
+          {
+            cookie_checked_unknown = true;
+            let mgr_cookie = Arc::clone(&mgr);
+            let app_cookie = app.clone();
+            let key_cookie = key.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_cookie.try_cookie_auth(&app_cookie, key_cookie).await;
+            });
+          }
+          if !escalated_unknown
+            && ((app_like_url && consecutive_unknown >= 7)
+              || (probe_failed && consecutive_unknown >= 5))
+          {
+            escalated_unknown = true;
+            let code = if probe_failed { "MH-LOGIN-11" } else { "MH-LOGIN-10" };
+            mgr
+              .escalate_probe_failure(&app, &key, view_instance_id, code)
+              .await;
+          }
+          next_delay_ms = Some(if app_like_url || probe_failed {
+            1500
+          } else if tick_count < 6 {
+            500
+          } else {
+            6500
+          });
         }
       }
     });
+  }
+
+  /// URL halaman aplikasi Muse (sudah lewat login), bukan halaman
+  /// login/auth. Lapisan bukti sesi selain probe DOM.
+  pub(super) fn muse_app_url(url: &Url) -> bool {
+    if url.scheme() != "https" {
+      return false;
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host != "muse.ai" && !host.ends_with(".muse.ai") {
+      return false;
+    }
+    let path = url.path().to_ascii_lowercase();
+    !matches!(
+      path.split('/').nth(1).unwrap_or(""),
+      "login" | "signin" | "signup" | "auth" | "sso" | "verify-phone" | "blocked"
+    )
+  }
+
+  /// Lapisan cookie: header cookie profile/vault -> API status.
+  /// Ok = sesi terbukti hidup, naikkan auth + chat bawaan (layout
+  /// menyembunyikan webview). Cookie kosong/gagal = tanpa ubah
+  /// status (tidak menurunkan akun yang mungkin sedang login web).
+  pub(super) async fn try_cookie_auth(self: &Arc<Self>, app: &AppHandle, key: AccountKey) {
+    let Ok(cookie_header) = self.read_protocol_cookie_header_for_key(app, &key).await else {
+      return;
+    };
+    if cookie_header.trim().is_empty() {
+      return;
+    }
+    if let crate::protocol_client::ProtocolOutcome::Ok(st) =
+      crate::protocol_muse::fetch_account_status(&cookie_header).await
+    {
+      let _ = self
+        .apply_detected_metadata(
+          app,
+          key,
+          0,
+          None,
+          None,
+          None,
+          st.quota_text,
+          st.quota_percent,
+          st.quota_detail,
+        )
+        .await;
+    }
+  }
+
+  /// Probe/URL/cookie gagal berulang: banner berkode ke frontend
+  /// (accountErrors + notice) dan webview foreground disembunyikan
+  /// agar chat bawaan + tombol Coba lagi yang tampil, bukan web
+  /// nempel/putih kosong diam. Watcher tetap jalan; auth yang
+  /// terdeteksi belakangan membersihkan error ini.
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(super) async fn escalate_probe_failure(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    view_instance_id: u64,
+    code: &str,
+  ) {
+    let message = if code == "MH-LOGIN-11" {
+      "MH-LOGIN-11 Pemeriksaan status login Muse gagal berulang. Chat bawaan ditampilkan; ketuk Coba lagi untuk membuka login lagi."
+    } else {
+      "MH-LOGIN-10 Halaman Muse sudah terbuka tetapi status login tidak terdeteksi. Chat bawaan ditampilkan; ketuk Coba lagi untuk membuka login lagi."
+    };
+    let snap_opt = {
+      let mut locked = self.inner.lock().await;
+      let already_auth = locked.store.accounts.iter().any(|a| {
+        a.provider_id == key.provider_id
+          && a.uuid == key.uuid
+          && a.auth_state == AuthState::Authenticated
+      });
+      if already_auth {
+        return;
+      }
+      locked
+        .account_page_errors
+        .insert(key.clone(), message.to_string());
+      locked.notice = Some(message.to_string());
+      #[cfg(desktop)]
+      {
+        let is_foreground = locked
+          .active_slot
+          .as_ref()
+          .is_some_and(|slot| &slot.account_key == key);
+        if is_foreground {
+          locked.active_slot = None;
+          self.active_view_id.store(0, Ordering::SeqCst);
+          if let Some(label) = locked
+            .warm_pool
+            .get(key)
+            .map(|e| e.webview_label.clone())
+          {
+            locked.invalidate_webview_layout_cache(&label);
+            if let Some(wv) = app.get_webview(&label) {
+              let _ = wv.hide();
+            }
+          }
+        }
+        let _ = view_instance_id;
+        Self::apply_desktop_layout_locked(app, &locked);
+      }
+      Some(Self::snapshot_from_locked(&locked))
+    };
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+    }
   }
 
   #[cfg(desktop)]
@@ -4159,6 +4339,12 @@ impl SessionManager {
     let stale_session = val.get("staleSession").and_then(|v| v.as_bool()).unwrap_or(false);
     let page_error = val
       .get("pageError")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .trim()
+      .to_string();
+    let probe_error = val
+      .get("probeError")
       .and_then(|v| v.as_str())
       .unwrap_or("")
       .trim()
@@ -4223,6 +4409,7 @@ impl SessionManager {
       stale_session,
       page_error,
       page_diag,
+      probe_error,
       typed,
       email,
       display_name,
@@ -4236,7 +4423,16 @@ impl SessionManager {
   }
 
   pub(super) fn is_view_instance_valid(locked: &InnerState, key: &AccountKey, view_instance_id: u64) -> bool {
-    
+    // 0.9.39: vid 0 = pemanggil backend tepercaya (cookie/protokol,
+    // bukan webview). Dulu selalu ditolak di desktop sehingga jalur
+    // cookie refresh_lightweight tidak pernah bisa menaikkan auth.
+    if view_instance_id == 0 {
+      return locked
+        .store
+        .accounts
+        .iter()
+        .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid);
+    }
     #[cfg(desktop)]
     {
       locked
@@ -4561,14 +4757,16 @@ impl SessionManager {
     let mut became_authenticated = false;
     let mut alias_updated = None;
 
+    // 0.9.39: login terbukti -> chat bawaan selalu, walau auth
+    // sudah Authenticated dari snapshot lama dan lightweight
+    // masih false. Mode native menyembunyikan webview foreground
+    // (layout) tanpa menutup sesi/profile.
+    if key.provider_id.is_muse() && !target.lightweight_chat {
+      target.lightweight_chat = true;
+      changed = true;
+    }
     if target.auth_state != AuthState::Authenticated {
       target.auth_state = AuthState::Authenticated;
-      // 0.9.38: login terbukti -> chat bawaan Muse Hub, webview
-      // hanya untuk login. Mode native menyembunyikan webview
-      // foreground (layout) tanpa menutup sesi/profile.
-      if key.provider_id.is_muse() {
-        target.lightweight_chat = true;
-      }
       if !suppressed_by_recent_sync || target.auth_updated_at_ms == 0 {
         target.auth_updated_at_ms = now_ms();
       }
@@ -4743,12 +4941,15 @@ impl SessionManager {
       )
     };
 
+    // Layout selalu diterapkan ulang: lightweight bisa baru berubah
+    // walau auth sudah Authenticated (snapshot lama), webview harus
+    // langsung sembunyi total termasuk sidebar web.
+    #[cfg(desktop)]
+    {
+      let locked = self.inner.lock().await;
+      Self::apply_desktop_layout_locked(app, &locked);
+    }
     if became_authenticated {
-      #[cfg(desktop)]
-      {
-        let locked = self.inner.lock().await;
-        Self::apply_desktop_layout_locked(app, &locked);
-      }
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
       let pdir = {
         let locked = self.inner.lock().await;

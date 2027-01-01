@@ -631,6 +631,22 @@ function mdEmphasis(s: string): string {
 }
 // Subset markdown pesan assistant: heading, daftar, kutipan, garis,
 // pagar kode, paragraf. Tabel tampil sebagai teks biasa.
+// Judul ringkas panel kanan/beranda: markdown dilucuti, bukan
+// "**teks**" mentah. Teks tetap di-escape pemanggil.
+export function stripMarkdown(text: string): string {
+  return (text ?? "")
+    .replace(/```[a-zA-Z0-9_-]*\n?/g, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .trim();
+}
 export function renderMarkdown(text: string): string {
   const lines = escapeHtml((text ?? "").replace(/\r\n/g, "\n")).split("\n");
   const out: string[] = [];

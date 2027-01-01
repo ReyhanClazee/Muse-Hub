@@ -2020,6 +2020,86 @@
   }
 
   #[test]
+  fn muse_app_url_layered_detection() {
+    // Lapisan URL: halaman aplikasi = bukti sesi, login bukan.
+    for (raw, want) in [
+      ("https://muse.ai/", true),
+      ("https://muse.ai/chat/abc", true),
+      ("https://www.muse.ai/network", true),
+      ("https://muse.ai/login", false),
+      ("https://muse.ai/auth/callback", false),
+      ("https://muse.ai/blocked", false),
+      ("https://accountscenter.meta.com/", false),
+      ("http://muse.ai/", false),
+    ] {
+      assert_eq!(
+        SessionManager::muse_app_url(&Url::parse(raw).unwrap()),
+        want,
+        "{raw}"
+      );
+    }
+    #[cfg(desktop)]
+    {
+      // Probe/init tidak boleh kembali termutilasi.
+      assert!(IDENTITY_PROBE_JS.contains("const providerMail = providerMeta"));
+      assert!(IDENTITY_PROBE_JS.contains("probeError"));
+      assert!(LOGIN_CAPTURE_INIT_JS.contains("window.__musehubAuthCheck = authCheck"));
+      assert!(!LOGIN_CAPTURE_INIT_JS.contains("!e.done &&\n            );"));
+      assert!(DOM_PAINT_READY_JS.contains("__musehubReadySince = Date.now()"));
+    }
+  }
+
+  #[tokio::test]
+  async fn cookie_vid_zero_and_lightweight_when_already_authenticated() {
+    // Snapshot lama: auth Authenticated tapi lightweight false.
+    // Jalur cookie (vid 0 tepercaya) wajib bisa menerapkan metadata
+    // dan menyalakan chat bawaan walau tidak ada transisi auth.
+    let (temp_dir, store_path) = test_store();
+    let mut acc = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-000000000939",
+      "Akun Uji 939",
+    );
+    acc.auth_state = AuthState::Authenticated;
+    acc.lightweight_chat = false;
+    let key = AccountKey {
+      provider_id: acc.provider_id.clone(),
+      uuid: acc.uuid.clone(),
+    };
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![acc],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      direct_chats: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&store_path, &initial).unwrap();
+    let mgr = test_mgr(&temp_dir);
+    let mut locked = mgr.inner.lock().await;
+    assert!(SessionManager::is_view_instance_valid(&locked, &key, 0));
+    let (snap, became_auth, _, _, _) = SessionManager::apply_detected_metadata_locked(
+      &mut locked,
+      &key,
+      0,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+    );
+    assert!(!became_auth);
+    let snap = snap.expect("lightweight berubah wajib emit snapshot");
+    assert!(snap.accounts[0].lightweight_chat);
+    assert!(SessionManager::uses_native_direct_stage(&snap.accounts[0]));
+    drop(locked);
+  }
+
+  #[test]
   fn protocol_auto_approve_excludes_negative_always_and_matches_chinese_single() {
     #[cfg(not(desktop))]
     use crate::storage::DirectApprovalOption;

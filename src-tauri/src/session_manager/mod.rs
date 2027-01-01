@@ -1167,8 +1167,16 @@ impl SessionManager {
     {
     }
     for acc in &mut loaded.store.accounts {
-      
-      
+      // 0.9.39: snapshot lama (install timpa) bisa menyimpan
+      // lightweight_chat=false; di desktop chat bawaan adalah
+      // default, webview login hanya tampil eksplisit saat login
+      // atau URL jaringan yang diminta (jalur itu mematikan lagi
+      // sementara). Tanpa ini web Muse nempel menutupi chat.
+      #[cfg(desktop)]
+      if acc.provider_id.is_muse() && !acc.lightweight_chat {
+        acc.lightweight_chat = true;
+        startup_store_dirty = true;
+      }
     }
     if startup_store_dirty && loaded.storage.error().is_none() {
       if let Err(error) = loaded.storage.save(&mut loaded.store, MessageWrites::Unchanged) {
@@ -3856,6 +3864,7 @@ struct DesktopProbeResult {
   stale_session: bool,
   page_error: String,
   page_diag: String,
+  probe_error: String,
   typed: String,
   email: String,
   display_name: String,

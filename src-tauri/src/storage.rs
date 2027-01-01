@@ -1268,12 +1268,14 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      // 0.9.39: chat bawaan adalah default akun Muse; webview
+      // hanya untuk login eksplisit / URL jaringan yang diminta.
       let lightweight_chat = {
         item_obj
           .get("lightweightChat")
           .or_else(|| item_obj.get("lightweight_chat"))
           .and_then(|v| v.as_bool())
-          .unwrap_or(false)
+          .unwrap_or(true)
       };
       if cookie_expires_at_ms.is_some() {
         cookie_session_only = false;

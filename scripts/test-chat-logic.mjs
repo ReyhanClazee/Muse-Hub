@@ -11,7 +11,7 @@ import {
   TERMINAL_STATUSES, hasCjk, cleanSystemLabel, sanitizeNotice,
   safeBackgroundUrl, isUnknownProven, dropFirstFingerprint,
   queuedSendStaleReason, imageTooLarge, quotaNeedsSync,
-  parseMuseOptions, renderMarkdown, escapeHtml, berandaSummary,
+  parseMuseOptions, renderMarkdown, stripMarkdown, escapeHtml, berandaSummary,
   parseGithubRepo, activityClass,
   computerKindLabel, computerDetailError, computerStatusLabel,
   bridgeStatusLabel, remoteStatusLabel, normalizeBackupJadwal,
@@ -412,7 +412,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.38"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.39"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -423,6 +423,58 @@ for (const label of ["const typed =", "const acMuse =", "const pendingHotkey ="]
   assert.ok(probeSrc.includes(label), label);
 const lifeSrc = readFileSync("src-tauri/src/session_manager/webview_lifecycle.rs", "utf8");
 assert.match(lifeSrc, /target\.lightweight_chat = true/);
+// 0.9.39: akar Windows 0.9.38 — probe/init/paint JS termutilasi
+// (syntax-error + variabel hilang) sehingga auth tidak pernah
+// terdeteksi dan web nempel. Semua JS tertanam wajib syntax-valid
+// dan probe stub halaman chat wajib auth:true, halaman login
+// wajib loggedOut, kegagalan wajib probeError bersuara.
+assert.equal(stripMarkdown("**Judul** dan `kode` [tautan](https://contoh.invalid)"),
+  "Judul dan kode tautan");
+assert.equal(stripMarkdown("## Halo **dunia**"), "Halo dunia");
+for (const label of ["MH-LOGIN-10", "MH-LOGIN-11", "stripMarkdown(cleanContent"])
+  assert.ok(mainSrc.includes(label), label);
+assert.match(cssSrc, /\.composer \.attach-btn\{height:34px/);
+for (const label of ["window.__musehubAuthCheck = authCheck",
+  "const providerMail = providerMeta", "probeError",
+  "if (!target) return ''"])
+  assert.ok(probeSrc.includes(label), label);
+for (const label of ["muse_app_url", "try_cookie_auth",
+  "escalate_probe_failure", "MH-LOGIN-10", "MH-LOGIN-11",
+  "view_instance_id == 0"])
+  assert.ok(lifeSrc.includes(label), label);
+{
+  const jsConsts = [...probeSrc.matchAll(/const (\w+)(?:: &str)? = r#"([\s\S]*?)"#;/g)];
+  assert.ok(jsConsts.length >= 6, "konstanta JS tertanam");
+  for (const [, name, js] of jsConsts)
+    assert.doesNotThrow(
+      () => new Function(js.replace(/__[A-Z_]+__/g, "null")), name);
+  const probeJs = jsConsts.find(([, n]) => n === "IDENTITY_PROBE_JS")[2];
+  const runProbe = (pathname, composer) => {
+    const el = { disabled: false, readOnly: false, tagName: "TEXTAREA",
+      value: "", getBoundingClientRect: () => ({ width: 400, height: 40 }) };
+    const g = { window: null, self: null,
+      location: { hostname: "muse.ai", pathname,
+        href: "https://muse.ai" + pathname, origin: "https://muse.ai" },
+      document: { readyState: "complete", visibilityState: "visible",
+        activeElement: null,
+        body: { innerText: "Halo data uji", innerHTML: "" },
+        querySelectorAll: (sel) =>
+          composer && sel.includes("textarea") ? [el] : [],
+        querySelector: () => null,
+        createElement: () => ({ getContext: () => null }) },
+      localStorage: { length: 0, key: () => null, getItem: () => null,
+        setItem: () => {} },
+      getComputedStyle: () => ({ display: "block", visibility: "visible" }) };
+    g.window = g; g.self = g; g.sessionStorage = g.localStorage;
+    return JSON.parse(new Function("g",
+      "with (g) { return eval(g.__probe); }")({ ...g, __probe: probeJs }));
+  };
+  assert.equal(runProbe("/", true).auth, true, "probe chat auth");
+  assert.equal(runProbe("/login", false).loggedOut, true, "probe login");
+  const loading = runProbe("/", false);
+  assert.equal(loading.auth, false);
+  assert.equal(loading.loggedOut, false, "tanpa composer = loading, bukan logout palsu");
+}
 // 0.9.36: login tunggu status eksplisit, banner Coba lagi, refresh
 // muter+aria-busy, detail akun kecil.
 for (const label of ["switchingAccount", "openLogin", "loginErrorHtml",
