@@ -255,13 +255,13 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
     allow_cold_spawn: bool,
-  ) -> (usize, usize, bool) {
+  ) -> (usize, usize, bool, Option<String>) {
     if self
       .quota_refresh_running
       .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
       .is_err()
     {
-      return (0, 0, true);
+      return (0, 0, true, None);
     }
     struct QuotaRefreshGuard(Arc<SessionManager>);
     impl Drop for QuotaRefreshGuard {
@@ -335,16 +335,22 @@ impl SessionManager {
       // 0.9.40: alasan diterjemahkan + berkode, bukan fetch_failed mentah.
       let human = |f: &str| -> String {
         let (alias, reason) = f.rsplit_once('=').unwrap_or((f, ""));
-        let why = match reason {
-          "no_cookie" => "cookie login belum terbaca (MH-KUOTA-08)",
-          "not_authenticated" => "akun belum login (MH-KUOTA-04)",
-          "invalid_data" => "respons kuota tidak terbaca (MH-KUOTA-06)",
-          "timeout" => "jaringan lambat/terputus (MH-KUOTA-07)",
-          "MH-KUOTA-04" => "sesi ditolak server, login lagi (MH-KUOTA-04)",
-          "MH-KUOTA-05" => "server menolak permintaan kuota (MH-KUOTA-05)",
-          "MH-KUOTA-06" => "respons kuota tidak terbaca (MH-KUOTA-06)",
-          "MH-KUOTA-07" => "jaringan lambat/terputus (MH-KUOTA-07)",
-          _ => "kuota belum bisa disinkronkan (MH-KUOTA-01)",
+        // 0.9.41: alasan boleh "MH-KUOTA-05 HTTP 404"; status
+        // persis ikut tampil, bukan ditelan jadi kode generik.
+        let why = if reason.starts_with("MH-KUOTA-04") {
+          format!("sesi ditolak server, login lagi ({reason})")
+        } else if reason.starts_with("MH-KUOTA-05") {
+          format!("server menolak permintaan kuota ({reason})")
+        } else {
+          match reason {
+            "no_cookie" => "cookie login belum terbaca (MH-KUOTA-08)".to_string(),
+            "not_authenticated" => "akun belum login (MH-KUOTA-04)".to_string(),
+            "invalid_data" => "respons kuota tidak terbaca (MH-KUOTA-06)".to_string(),
+            "timeout" => "jaringan lambat/terputus (MH-KUOTA-07)".to_string(),
+            "MH-KUOTA-06" => "respons kuota tidak terbaca (MH-KUOTA-06)".to_string(),
+            "MH-KUOTA-07" => "jaringan lambat/terputus (MH-KUOTA-07)".to_string(),
+            _ => "kuota belum bisa disinkronkan (MH-KUOTA-01)".to_string(),
+          }
         };
         format!("{alias}: {why}")
       };
@@ -368,7 +374,12 @@ impl SessionManager {
         self.emit_snapshot(app, &snap);
       }
     }
-    (attempted, succeeded, false)
+    // Alasan kegagalan pertama diteruskan ke pemanggil manual
+    // agar toast menampilkan kode+HTTP persis, bukan MH-KUOTA-01.
+    let first_failure = failures.first().and_then(|f| {
+      f.rsplit_once('=').map(|(_, reason)| reason.to_string())
+    });
+    (attempted, succeeded, false, first_failure)
   }
 
   pub(super) fn is_direct_thread_url(provider_id: &ProviderId, raw_url: &str) -> bool {
@@ -2413,6 +2424,7 @@ impl SessionManager {
   /// (berhasil, berubah, alasan berkode tanpa secret):
   /// ok/no_cookie/not_authenticated/invalid_data/MH-KUOTA-0x.
   /// 0.9.40: fetch_failed generik dihapus, kode spesifik diteruskan.
+  /// 0.9.41: alasan String agar "MH-KUOTA-05 HTTP 404" utuh.
   /// Cookie hasil export vault dipakai apa adanya sebagai header.
   async fn refresh_account_quota_only_inner(
     self: &Arc<Self>,
@@ -2420,9 +2432,9 @@ impl SessionManager {
     key: AccountKey,
     allow_cold_spawn: bool,
     persist_and_emit: bool,
-  ) -> (bool, bool, &'static str) {
+  ) -> (bool, bool, String) {
     if !key.provider_id.is_muse() {
-      return (false, false, "not_authenticated");
+      return (false, false, "not_authenticated".to_string());
     }
     {
       let locked = self.inner.lock().await;
@@ -2431,7 +2443,7 @@ impl SessionManager {
           && a.uuid == key.uuid
           && a.auth_state != AuthState::LoggedOut
       }) {
-        return (false, false, "not_authenticated");
+        return (false, false, "not_authenticated".to_string());
       }
     }
     let cookie_header = if allow_cold_spawn {
@@ -2441,27 +2453,26 @@ impl SessionManager {
     }
     .unwrap_or_default();
     if cookie_header.trim().is_empty() {
-      return (false, false, "no_cookie");
+      return (false, false, "no_cookie".to_string());
     }
     let (qt, qp, qd) = match crate::protocol_muse::fetch_account_status(&cookie_header).await {
       crate::protocol_client::ProtocolOutcome::Ok(st) => {
         (st.quota_text, st.quota_percent, st.quota_detail)
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
-        return (false, false, "not_authenticated");
+        return (false, false, "not_authenticated".to_string());
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(code) => {
-        // Kode spesifik dari jalur fetch (MH-KUOTA-04..07).
-        let reason: &'static str = match code.as_str() {
-          "MH-KUOTA-04" => "MH-KUOTA-04",
-          "MH-KUOTA-05" => "MH-KUOTA-05",
-          "MH-KUOTA-06" => "MH-KUOTA-06",
-          "MH-KUOTA-07" => "MH-KUOTA-07",
-          _ => "MH-KUOTA-01",
+        // Kode spesifik + HTTP persis dari jalur fetch
+        // (MH-KUOTA-04..07, mis. "MH-KUOTA-05 HTTP 404").
+        let reason = if code.starts_with("MH-KUOTA-0") {
+          code
+        } else {
+          "MH-KUOTA-01".to_string()
         };
         return (false, false, reason);
       }
-      _ => return (false, false, "MH-KUOTA-01"),
+      _ => return (false, false, "MH-KUOTA-01".to_string()),
     };
     let valid = crate::quota_sync::quota_incoming_valid(&crate::quota_sync::QuotaIncoming {
       text: qt.clone(),
@@ -2469,7 +2480,7 @@ impl SessionManager {
       detail: qd.clone(),
     });
     if !valid {
-      return (false, false, "invalid_data");
+      return (false, false, "invalid_data".to_string());
     }
     let changed = {
       let mut locked = self.inner.lock().await;
@@ -2479,7 +2490,7 @@ impl SessionManager {
       let snap = self.get_snapshot().await;
       self.emit_snapshot(app, &snap);
     }
-    (true, changed, "ok")
+    (true, changed, "ok".to_string())
   }
 
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {

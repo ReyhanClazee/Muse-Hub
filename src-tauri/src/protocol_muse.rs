@@ -28,7 +28,8 @@ const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
 
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
-static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+// 0.9.41: cache (action-id, rute) yang TERBUKTI sukses parse saja.
+static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 // Timing sinkronisasi (perbaikan 3): final yang kelewat stream harus
@@ -405,10 +406,21 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
   } else {
     node
   };
-  let u = s.get("usage")?.as_object()?;
-  let has_usage_keys = ["state", "percentUsed", "percent_used", "quotaStatus", "quota_status"]
-    .iter()
-    .any(|k| u.contains_key(*k));
+  // 0.9.41: usage boleh bersarang di "usage" atau persen langsung
+  // di node subscription (tanpa objek usage).
+  let empty_map = serde_json::Map::new();
+  let u = s
+    .get("usage")
+    .and_then(|v| v.as_object())
+    .unwrap_or_else(|| s.as_object().unwrap_or(&empty_map));
+  let has_usage_keys = [
+    "state", "percentUsed", "percent_used", "usagePercent", "usedPercent",
+    "percentRemaining", "remainingPercent", "usageRatio", "usedRatio",
+    "quotaStatus", "quota_status", "resetsAt", "resets_at",
+  ]
+  .iter()
+  .any(|k| u.contains_key(*k))
+    || (u.contains_key("used") && (u.contains_key("total") || u.contains_key("limit")));
   if !has_usage_keys {
     return None;
   }
@@ -444,12 +456,45 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     .or_else(|| u.get("quota_status"))
     .and_then(|v| v.as_str())
     .unwrap_or("");
-  // 0.9.40: persen boleh datang sebagai string angka; as_f64 saja
-  // membuangnya jadi "belum diketahui" walau server memberi persen.
+  // 0.9.40/0.9.41: persen semua bentuk nyata server: angka, string
+  // angka, string "42%"/"42,4%", persen sisa, rasio 0-1, dan
+  // pasangan used/total. Tidak menafsir ulang percentUsed <=1
+  // (ambigu 1% vs 100%) dan tidak mengarang dari label teks.
   let num = |v: Option<&Value>| -> Option<f64> {
-    v.and_then(|x| x.as_f64().or_else(|| x.as_str()?.trim().parse().ok()))
+    v.and_then(|x| {
+      x.as_f64().or_else(|| {
+        let t = x.as_str()?.trim().trim_end_matches('%').trim();
+        t.parse::<f64>()
+          .ok()
+          .or_else(|| t.replace(',', ".").parse().ok())
+      })
+    })
+    .filter(|n| n.is_finite())
   };
-  let raw_pct = num(u.get("percentUsed").or_else(|| u.get("percent_used")));
+  let pick = |keys: &[&str]| keys.iter().find_map(|k| num(u.get(*k)));
+  let raw_pct = pick(&[
+    "percentUsed", "percent_used", "usagePercent", "usage_percent",
+    "usedPercent", "used_percent", "percent_used_value",
+  ])
+  .or_else(|| {
+    pick(&[
+      "percentRemaining", "percent_remaining", "remainingPercent",
+      "remaining_percent", "percentLeft", "percent_left",
+    ])
+    .map(|r| 100.0 - r)
+  })
+  .or_else(|| {
+    pick(&["usageRatio", "usage_ratio", "usedRatio", "used_ratio", "ratio"])
+      .filter(|r| (0.0..=1.0).contains(r))
+      .map(|r| r * 100.0)
+  })
+  .or_else(|| {
+    let used = pick(&["used", "usedUnits", "used_units", "consumed", "usageUsed"]);
+    let total = pick(&["total", "limit", "quota", "totalUnits", "total_units", "quotaTotal"]);
+    used.zip(total)
+      .filter(|(_, t)| *t > 0.0)
+      .map(|(used, total)| used / total * 100.0)
+  });
   let plan_used_percent = if state_str != "UNLIMITED" {
     if let Some(p) = raw_pct.filter(|p| p.is_finite()) {
       Some(p.round().clamp(0.0, 100.0) as u8)
@@ -572,7 +617,7 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
 }
 
 fn find_muse_sub_in_value(val: &Value, depth: u8) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
-  if depth > 4 {
+  if depth > 6 {
     return None;
   }
   if let Some(found) = map_muse_subscription_value(val) {
@@ -623,80 +668,180 @@ fn parse_muse_subscription_response(body: &str) -> Option<(Option<String>, Optio
       return parse_muse_subscription_response(&unescaped);
     }
   }
+  // 0.9.41: bentuk terakhir, persen telanjang di teks RSC yang
+  // bukan JSON utuh (mis. percentUsed:42 / "percentUsed":"42%").
+  // Hanya kunci persen eksplisit, bukan angka acak di halaman.
+  for key in ["percentUsed", "percent_used", "usagePercent", "usedPercent"] {
+    let Some(pos) = body.find(key) else { continue };
+    let tail = &body[pos + key.len()..];
+    let tail = tail.trim_start_matches(['"', '\\', ' ', ':', '=']);
+    let digits: String = tail
+      .chars()
+      .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+      .collect();
+    if let Ok(p) = digits.replace(',', ".").parse::<f64>() {
+      if p.is_finite() && (0.0..=100.0).contains(&p) {
+        let used = p.round() as u8;
+        let value = format!("已使用 {used}%");
+        return Some((
+          Some(value.clone()),
+          Some(100u8.saturating_sub(used)),
+          QuotaDetail {
+            plan_label: "基础额度".to_string(),
+            plan_value: value,
+            plan_subtext: None,
+            plan_used_percent: Some(used),
+            extra_label: None,
+            extra_value: None,
+            extra_subtext: None,
+            extra_used_percent: None,
+          },
+        ));
+      }
+    }
+  }
   None
 }
 
 fn extract_muse_sub_action_id_from_script(js: &str) -> Option<String> {
+  // 0.9.41: jendela 2000 char (argumen createServerReference
+  // Turbopack bisa panjang), semua kemunculan needle dicoba, dan
+  // id = token hex pertama sesudah createServerReference( —
+  // bukan hex terdekat needle yang bisa jadi hash lain.
   let needle = "fetchSubscriptionAction";
-  let pos = js.find(needle)?;
-  let window_start = pos.saturating_sub(220);
-  let slice = &js[window_start..pos];
-  let ref_idx = slice.rfind("createServerReference").unwrap_or(0);
-  for part in slice[ref_idx..].split('"').rev() {
-    if (32..=64).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_hexdigit()) {
-      return Some(part.to_string());
+  let mut search_from = 0usize;
+  while let Some(rel) = js[search_from..].find(needle) {
+    let pos = search_from + rel;
+    search_from = pos + needle.len();
+    let window_start = pos.saturating_sub(2000);
+    let slice = &js[window_start..pos];
+    let Some(ref_idx) = slice.rfind("createServerReference") else {
+      continue;
+    };
+    let seg = &slice[ref_idx..];
+    let mut quoted = seg.split('"').skip(1).step_by(2);
+    if let Some(first) = quoted.next() {
+      if (32..=64).contains(&first.len())
+        && first.bytes().all(|b| b.is_ascii_hexdigit())
+      {
+        return Some(first.to_string());
+      }
+    }
+    for part in seg.split('"').rev() {
+      if (32..=64).contains(&part.len())
+        && part.bytes().all(|b| b.is_ascii_hexdigit())
+      {
+        return Some(part.to_string());
+      }
     }
   }
   None
 }
 
+/// Kumpulkan path chunk dari HTML (termasuk bentuk ter-escape
+/// \/_next\/static\/ di flight data), maks 64, chunk yang namanya
+/// berbau settings/subscription/account didahulukan.
+fn muse_script_paths_from_html(html: &str) -> Vec<String> {
+  let unescaped = html.replace("\\/", "/");
+  let mut paths: Vec<String> = Vec::new();
+  let mut rest = unescaped.as_str();
+  while let Some(idx) = rest.find("/_next/static/") {
+    let sub = &rest[idx..];
+    let Some(end) = sub.find(['"', '\'', ' ', '<', '>', ')', '\\']) else {
+      break;
+    };
+    let path = &sub[..end];
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    if (clean.ends_with(".js") || clean.ends_with(".mjs"))
+      && !paths.iter().any(|p| p == path)
+    {
+      paths.push(path.to_string());
+      if paths.len() >= 64 {
+        break;
+      }
+    }
+    rest = &sub[end..];
+  }
+  paths.sort_by_key(|p| {
+    let low = p.to_ascii_lowercase();
+    if ["setting", "subscri", "account", "profile", "billing"]
+      .iter()
+      .any(|k| low.contains(k))
+    {
+      0
+    } else {
+      1
+    }
+  });
+  paths
+}
+
+/// Discovery action-id + rute halaman yang benar: GET "/" mengikuti
+/// redirect, rute final (path URL sesudah redirect) adalah halaman
+/// yang memuat chunk action itu, jadi POST server-action ke rute
+/// itu, bukan memaksa root bila root ternyata mengalihkan.
 async fn discover_muse_sub_action_id(
   client: &reqwest::Client,
   cookie_header: &str,
-) -> Option<String> {
-  let html = client
+) -> Option<(String, String)> {
+  let resp = client
     .get(format!("{MUSE_ORIGIN}/"))
     .headers(muse_headers(cookie_header))
     .send()
     .await
-    .ok()?
-    .text()
-    .await
     .ok()?;
-  let mut script_paths = Vec::new();
-  let mut rest = html.as_str();
-  while let Some(idx) = rest.find("/_next/static/") {
-    let sub = &rest[idx..];
-    if let Some(end) = sub.find(['"', '\'']) {
-      let path = &sub[..end];
-      if path.ends_with(".js") && !script_paths.contains(&path.to_string()) {
-        script_paths.push(path.to_string());
-        if script_paths.len() >= 12 {
-          break;
-        }
-      }
-      rest = &sub[end..];
-    } else {
-      break;
-    }
+  let route = {
+    let path = resp.url().path().to_string();
+    if path.is_empty() { "/".to_string() } else { path }
+  };
+  let html = resp.text().await.ok()?;
+  if let Some(id) = extract_muse_sub_action_id_from_script(&html) {
+    return Some((id, route));
   }
-  for path in script_paths {
-    if let Ok(resp) = client
-      .get(format!("{MUSE_ORIGIN}{path}"))
-      .headers(muse_headers(cookie_header))
-      .send()
-      .await
-    {
-      if let Ok(js) = resp.text().await {
-        if let Some(id) = extract_muse_sub_action_id_from_script(&js) {
-          return Some(id);
-        }
+  let script_paths = muse_script_paths_from_html(&html);
+  // Batch 8 paralel: 64 chunk sekuensial bisa melewati deadline.
+  for batch in script_paths.chunks(8) {
+    let futs = batch.iter().map(|path| {
+      let client = client.clone();
+      let cookie = cookie_header.to_string();
+      let url = format!("{MUSE_ORIGIN}{path}");
+      async move {
+        let js = client
+          .get(url)
+          .headers(muse_headers(&cookie))
+          .send()
+          .await
+          .ok()?
+          .text()
+          .await
+          .ok()?;
+        extract_muse_sub_action_id_from_script(&js)
+      }
+    });
+    for found in futures_util::future::join_all(futs).await {
+      if let Some(id) = found {
+        return Some((id, route));
       }
     }
   }
   None
 }
 
-/// 0.9.40: kegagalan kuota berkode spesifik, bukan None diam yang
-/// jadi "fetch_failed" mentah di UI. MH-KUOTA-04 sesi ditolak
-/// (401/403), -05 server menolak (HTTP lain), -06 respons tidak
-/// terbaca, -07 jaringan/timeout.
+/// 0.9.40/0.9.41: kegagalan kuota berkode spesifik + status HTTP
+/// persis, bukan None diam / kode generik. MH-KUOTA-04 sesi
+/// ditolak (401/403), -05 server menolak HTTP lain (status ikut,
+/// mis. "MH-KUOTA-05 HTTP 404"), -06 respons tidak terbaca,
+/// -07 jaringan/timeout.
 async fn post_muse_sub_action(
   client: &reqwest::Client,
   cookie_header: &str,
   action_id: &str,
-) -> Result<(Option<String>, Option<u8>, QuotaDetail), &'static str> {
+  route: &str,
+) -> Result<(Option<String>, Option<u8>, QuotaDetail), String> {
   let mut h = muse_headers(cookie_header);
+  // Header server-action Next lengkap seperti browser: tanpa
+  // RSC/Next-Router-State-Tree sebagian deployment Next menjawab
+  // 404/405 untuk POST yang hanya membawa next-action.
   h.insert(
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("text/x-component"),
@@ -705,25 +850,48 @@ async fn post_muse_sub_action(
     reqwest::header::CONTENT_TYPE,
     reqwest::header::HeaderValue::from_static("text/plain;charset=UTF-8"),
   );
+  h.insert(
+    reqwest::header::HeaderName::from_static("rsc"),
+    reqwest::header::HeaderValue::from_static("1"),
+  );
+  h.insert(
+    reqwest::header::HeaderName::from_static("next-router-state-tree"),
+    reqwest::header::HeaderValue::from_static(
+      "%5B%22%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%5D%7D%2Cnull%2Cnull%2Ctrue%5D",
+    ),
+  );
   if let Ok(v) = reqwest::header::HeaderValue::from_str(action_id) {
     h.insert(reqwest::header::HeaderName::from_static("next-action"), v);
   }
+  let route = if route.starts_with('/') { route } else { "/" };
+  if let Ok(v) =
+    reqwest::header::HeaderValue::from_str(&format!("{MUSE_ORIGIN}{route}"))
+  {
+    h.insert(reqwest::header::REFERER, v);
+  }
   let resp = client
-    .post(format!("{MUSE_ORIGIN}/"))
+    .post(format!("{MUSE_ORIGIN}{route}"))
     .headers(h)
     .body("[{\"includeAgreement\":true}]")
     .send()
     .await
-    .map_err(|_| "MH-KUOTA-07")?;
+    .map_err(|_| "MH-KUOTA-07".to_string())?;
   let status = resp.status().as_u16();
   if status == 401 || status == 403 {
-    return Err("MH-KUOTA-04");
+    return Err(format!("MH-KUOTA-04 HTTP {status}"));
   }
   if !resp.status().is_success() {
-    return Err("MH-KUOTA-05");
+    return Err(format!("MH-KUOTA-05 HTTP {status}"));
   }
-  let body = resp.text().await.map_err(|_| "MH-KUOTA-07")?;
-  parse_muse_subscription_response(&body).ok_or("MH-KUOTA-06")
+  let body = resp.text().await.map_err(|_| "MH-KUOTA-07".to_string())?;
+  parse_muse_subscription_response(&body)
+    .ok_or_else(|| "MH-KUOTA-06".to_string())
+}
+
+fn cache_proven_sub_action(action_id: &str, route: &str) {
+  if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
+    *g = Some((action_id.to_string(), route.to_string()));
+  }
 }
 
 pub async fn fetch_account_status(
@@ -732,62 +900,66 @@ pub async fn fetch_account_status(
   let Ok(client) = build_protocol_http_client(15) else {
     return ProtocolOutcome::FallbackWebView("MH-KUOTA-01".to_string());
   };
-  let action_id = MUSE_SUB_ACTION_ID
+  let (action_id, route) = MUSE_SUB_ACTION_ID
     .get_or_init(|| Mutex::new(None))
     .lock()
     .ok()
     .and_then(|g| g.clone())
-    .unwrap_or_else(|| DEFAULT_MUSE_SUB_ACTION_ID.to_string());
+    .unwrap_or_else(|| (DEFAULT_MUSE_SUB_ACTION_ID.to_string(), "/".to_string()));
 
-  // Deadline internal per fase agar timeout per akun di pemanggil
-  // tidak menelan discovery di tengah jalan: post 8s, discovery 8s,
-  // retry post sekali 8s. Id hasil discovery dipersist (cache proses)
-  // segera sebelum retry, dipakai akun berikutnya.
-  let mut parsed = match tokio::time::timeout(
-    Duration::from_secs(8),
-    post_muse_sub_action(&client, cookie_header, &action_id),
-  )
-  .await
-  {
-    Ok(r) => r,
-    Err(_) => Err("MH-KUOTA-07"),
+  // Deadline per fase di bawah timeout per akun pemanggil (20 dtk):
+  // post 5s + discovery 9s + retry post 5s. Cache hanya sesudah
+  // parse terbukti sukses, bukan sekadar id hasil discovery.
+  let post = |id: String, route: String| {
+    let client = client.clone();
+    let cookie = cookie_header.to_string();
+    async move {
+      match tokio::time::timeout(
+        Duration::from_secs(5),
+        post_muse_sub_action(&client, &cookie, &id, &route),
+      )
+      .await
+      {
+        Ok(r) => r,
+        Err(_) => Err("MH-KUOTA-07".to_string()),
+      }
+    }
   };
-  // Sesi ditolak: discovery dengan cookie sama tidak akan menolong.
-  if parsed.is_err() && parsed != Err("MH-KUOTA-04") {
+  let mut used = (action_id.clone(), route.clone());
+  let mut parsed = post(action_id, route).await;
+  // Retry discovery SEKALI bila action/rute tampaknya usang:
+  // 404/405 (id/rute tidak dikenal server) atau 200 tak terbaca.
+  // Sesi ditolak (04) dan jaringan (07) tidak dibantu discovery.
+  let stale = matches!(&parsed, Err(e)
+    if e == "MH-KUOTA-06"
+      || e == "MH-KUOTA-05 HTTP 404"
+      || e == "MH-KUOTA-05 HTTP 405");
+  if stale {
     let discovered = tokio::time::timeout(
-      Duration::from_secs(8),
+      Duration::from_secs(9),
       discover_muse_sub_action_id(&client, cookie_header),
     )
     .await
     .ok()
     .flatten();
-    if let Some(fresh_id) = discovered {
-      if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
-        *g = Some(fresh_id.clone());
+    if let Some((fresh_id, fresh_route)) = discovered {
+      if fresh_id != used.0 || fresh_route != used.1 {
+        used = (fresh_id.clone(), fresh_route.clone());
+        parsed = post(fresh_id, fresh_route).await;
       }
-      parsed = match tokio::time::timeout(
-        Duration::from_secs(8),
-        post_muse_sub_action(&client, cookie_header, &fresh_id),
-      )
-      .await
-      {
-        Ok(r) => r,
-        Err(_) => Err("MH-KUOTA-07"),
-      };
     }
   }
 
-  // Respons kosong/tidak terparse adalah kegagalan sinkron, bukan
-  // sukses dengan data kosong: pemanggil mempertahankan data terakhir.
   match parsed {
     Ok((quota_text, quota_percent, quota_detail)) => {
+      cache_proven_sub_action(&used.0, &used.1);
       ProtocolOutcome::Ok(MuseAccountStatus {
         quota_text,
         quota_percent,
         quota_detail: Some(quota_detail),
       })
     }
-    Err(code) => ProtocolOutcome::FallbackWebView(code.to_string()),
+    Err(code) => ProtocolOutcome::FallbackWebView(code),
   }
 }
 
@@ -11771,6 +11943,38 @@ mod tests {
     let (_, rem3, _) = parse_muse_subscription_response(escaped).expect("ter-escape");
     assert_eq!(rem3, Some(90));
     assert!(parse_muse_subscription_response("<html>login</html>").is_none());
+    // 0.9.41: persen string %, koma desimal, sisa, rasio,
+    // used/total, persen langsung tanpa objek usage, teks telanjang.
+    let rem_of = |body: &str| {
+      parse_muse_subscription_response(body).map(|(_, rem, _)| rem)
+    };
+    assert_eq!(rem_of(r#"{"subscription":{"usage":{"percentUsed":"42%"}}}"#),
+      Some(Some(58)));
+    assert_eq!(rem_of(r#"{"subscription":{"usage":{"percentUsed":"42,4"}}}"#),
+      Some(Some(58)));
+    assert_eq!(rem_of(r#"{"subscription":{"usage":{"percentRemaining":30}}}"#),
+      Some(Some(30)));
+    assert_eq!(rem_of(r#"{"subscription":{"usage":{"usageRatio":0.25}}}"#),
+      Some(Some(75)));
+    assert_eq!(rem_of(r#"{"subscription":{"usage":{"used":30,"total":120}}}"#),
+      Some(Some(75)));
+    assert_eq!(rem_of(r#"{"subscription":{"percentUsed":10}}"#),
+      Some(Some(90)));
+    assert_eq!(rem_of("1:\"percentUsed\":42 sisa"), Some(Some(58)));
+    // Discovery: jendela >220 char + token hex pertama, dan
+    // pengumpulan chunk ter-escape maks 64 berprioritas settings.
+    let long_args = "x".repeat(600);
+    let js = format!(
+      "createServerReference)(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"{long_args}\",\"fetchSubscriptionAction\")"
+    );
+    assert_eq!(
+      extract_muse_sub_action_id_from_script(&js).as_deref(),
+      Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    let html = "\\/_next\\/static\\/chunks\\/main-1.js\" /_next/static/chunks/settings-2.js?v=3\"";
+    let paths = muse_script_paths_from_html(html);
+    assert_eq!(paths[0], "/_next/static/chunks/settings-2.js?v=3");
+    assert!(paths.iter().any(|p| p.ends_with("main-1.js")));
   }
 
   #[test]

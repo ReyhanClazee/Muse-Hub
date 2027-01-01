@@ -1325,11 +1325,11 @@ async fn trigger_quota_sync(
   mgr.ensure_unlocked()?;
   let mgr = Arc::clone(&mgr);
   let mut waited_ms = 0u64;
-  let (attempted, succeeded) = loop {
-    let (attempted, succeeded, busy) =
+  let (attempted, succeeded, first_failure) = loop {
+    let (attempted, succeeded, busy, first_failure) =
       mgr.refresh_web_accounts_quota_via_api(&app, true).await;
     if !busy {
-      break (attempted, succeeded);
+      break (attempted, succeeded, first_failure);
     }
     if waited_ms >= 30_000 {
       return Err("MH-KUOTA-03".to_string());
@@ -1345,7 +1345,13 @@ async fn trigger_quota_sync(
       succeeded,
     }),
     Outcome::Empty => Err("MH-KUOTA-02".to_string()),
-    Outcome::Failed | Outcome::Timeout => Err("MH-KUOTA-01".to_string()),
+    // 0.9.41: kegagalan total meneruskan alasan spesifik pertama
+    // (mis. "MH-KUOTA-05 HTTP 404") ke toast UI, bukan generik.
+    Outcome::Failed | Outcome::Timeout => Err(
+      first_failure
+        .filter(|r| r.starts_with("MH-KUOTA-0"))
+        .unwrap_or_else(|| "MH-KUOTA-01".to_string()),
+    ),
   }
 }
 

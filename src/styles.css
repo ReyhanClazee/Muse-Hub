@@ -550,9 +550,26 @@ h1,.sub{overflow-wrap:anywhere}
   p{margin:0}
   button:hover{filter:brightness(.95)}
   button:disabled:hover{filter:none}
-  ::-webkit-scrollbar{width:10px;height:10px}
-  ::-webkit-scrollbar-thumb{background:rgba(90,100,150,.35);border-radius:9px;
-    border:2px solid transparent;background-clip:content-box}
+  /* 0.9.41 scrollbar desktop tipis transparan: 6px, track
+     transparan, thumb hanya tampak saat container di-hover atau
+     sedang scrolling (.mh-scrolling dari JS), tetap bisa di-drag
+     saat hover. Firefox: thin + warna transparan -> hover/scroll. */
+  *{scrollbar-width:thin;scrollbar-color:transparent transparent}
+  *:hover,.mh-scrolling{scrollbar-color:rgba(90,100,150,.45) transparent}
+  html[data-theme="dark"] *:hover,html[data-theme="dark"] .mh-scrolling{
+    scrollbar-color:rgba(180,190,230,.45) transparent}
+  ::-webkit-scrollbar{width:6px;height:6px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-corner{background:transparent}
+  ::-webkit-scrollbar-thumb{background:transparent;border-radius:99px}
+  :hover::-webkit-scrollbar-thumb,
+  .mh-scrolling::-webkit-scrollbar-thumb{background:rgba(90,100,150,.45)}
+  html[data-theme="dark"] :hover::-webkit-scrollbar-thumb,
+  html[data-theme="dark"] .mh-scrolling::-webkit-scrollbar-thumb{
+    background:rgba(180,190,230,.45)}
+  ::-webkit-scrollbar-thumb:hover{background:rgba(90,100,150,.65)}
+  html[data-theme="dark"] ::-webkit-scrollbar-thumb:hover{
+    background:rgba(180,190,230,.65)}
 
   /* kerangka .w/.p */
   .desk-shell{display:flex;flex-direction:column;gap:12px;height:100dvh;

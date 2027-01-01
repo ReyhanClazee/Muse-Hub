@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  accountLabel, errorCode, errorText, quotaSyncMessage, greeting,
+  accountLabel, errorCode, errorText, quotaSyncMessage, quotaErrorLabel, greeting,
   clampPercent, quotaSummary, tickState, workingLabel, roundProgress,
   ALL_TARGET, AUTO_TARGET, groupTargetPayload, workflowLabel, attachmentError,
   modeHint, findKnownMention, stripKnownMentions, isNewerSnapshot,
@@ -412,7 +412,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.40"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.41"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -782,4 +782,34 @@ for (const label of ["MH-KUOTA-04", "MH-KUOTA-05", "MH-KUOTA-06", "MH-KUOTA-07"]
 const directSrc = readFileSync(
   "src-tauri/src/session_manager/direct_chat.rs", "utf8");
 assert.doesNotMatch(directSrc, /"fetch_failed"/);
-assert.ok(directSrc.includes("sesi ditolak server, login lagi (MH-KUOTA-04)"));
+assert.ok(directSrc.includes("sesi ditolak server, login lagi ({reason})"));
+
+// 0.9.41: kuota HTTP persis di UI, discovery luas, header Next,
+// cache id terbukti, scrollbar tipis transparan hover/scrolling.
+assert.equal(quotaErrorLabel("MH-KUOTA-05 HTTP 404"), "MH-KUOTA-05 HTTP 404");
+assert.equal(quotaErrorLabel(new Error("MH-KUOTA-05 HTTP 405")),
+  "MH-KUOTA-05 HTTP 405");
+assert.equal(quotaErrorLabel("MH-KUOTA-06"), "MH-KUOTA-06");
+assert.equal(quotaErrorLabel("apa pun"), null);
+assert.match(quotaSyncMessage(1, 0, "MH-KUOTA-05 HTTP 404"),
+  /MH-KUOTA-05 HTTP 404/);
+assert.match(mainSrc, /quotaErrorLabel\(e instanceof Error/);
+assert.match(mainSrc, /mh-scrolling/);
+assert.match(mainSrc, /passive: true/);
+assert.match(mainSrc, /quotaNeedsSync\(\[a\], Date\.now\(\)\)/);
+for (const label of ["MH-KUOTA-05 HTTP {status}", "next-router-state-tree",
+  "from_static(\"rsc\")", "saturating_sub(2000)", "paths.len() >= 64",
+  "cache_proven_sub_action", "MH-KUOTA-05 HTTP 404",
+  "MH-KUOTA-05 HTTP 405", "percentRemaining", "usageRatio"])
+  assert.ok(protoSrc.includes(label), label);
+assert.ok(directSrc.includes("server menolak permintaan kuota ({reason})"));
+const libSrc = readFileSync("src-tauri/src/lib.rs", "utf8");
+assert.ok(libSrc.includes("first_failure"));
+assert.match(cssSrc, /::-webkit-scrollbar\{width:6px;height:6px\}/);
+assert.match(cssSrc, /::-webkit-scrollbar-track\{background:transparent\}/);
+assert.match(cssSrc, /::-webkit-scrollbar-thumb\{background:transparent/);
+assert.match(cssSrc, /:hover::-webkit-scrollbar-thumb/);
+assert.match(cssSrc, /\.mh-scrolling::-webkit-scrollbar-thumb/);
+assert.match(cssSrc, /scrollbar-width:thin;scrollbar-color:transparent transparent/);
+assert.doesNotMatch(cssSrc, /::-webkit-scrollbar\{width:10px/);
+console.log("test-chat-logic 0.9.41: semua lolos");

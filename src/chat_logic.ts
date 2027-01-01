@@ -36,15 +36,25 @@ export function errorText(code: string): string {
   }
 }
 
+// Label kode kuota + status HTTP persis dari backend, mis.
+// "MH-KUOTA-05 HTTP 404". Null bila tidak ada kode kuota.
+export function quotaErrorLabel(raw: unknown): string | null {
+  const m = String(raw ?? "").match(/MH-KUOTA-\d+(?: HTTP \d{3})?/);
+  return m ? m[0] : null;
+}
+
 // Pesan hasil sinkron kuota: sukses hanya bila ada data valid masuk.
 // Tanpa akun yang dicoba (0,0) bukan kegagalan sinkron: MH-KUOTA-02.
-export function quotaSyncMessage(attempted: number, succeeded: number): string {
+export function quotaSyncMessage(
+  attempted: number, succeeded: number, detail?: unknown,
+): string {
   if (attempted <= 0)
     return "Belum ada akun terhubung untuk disinkronkan kuotanya. (MH-KUOTA-02)";
   if (succeeded >= attempted) return "Kuota disinkronkan.";
   if (succeeded > 0)
     return "Kuota sebagian disinkronkan. Sisanya memakai data terakhir.";
-  return "Kuota belum bisa disinkronkan. Data terakhir tetap ditampilkan. (MH-KUOTA-01)";
+  const label = quotaErrorLabel(detail) ?? "MH-KUOTA-01";
+  return `Kuota belum bisa disinkronkan. Data terakhir tetap ditampilkan. (${label})`;
 }
 
 export const clampPercent = (n: number): number =>

@@ -5,6 +5,7 @@ import "./styles.css";
 import { ico, type IconName } from "./icons";
 import {
   accountLabel, errorCode as chatErrorCode, errorText, quotaSyncMessage,
+  quotaErrorLabel,
   clampPercent, tickState, workingLabel, roundProgress,
   ALL_TARGET, AUTO_TARGET, groupTargetPayload, workflowLabel, attachmentError,
   MAX_ATTACHMENTS, modeHint, findKnownMention, stripKnownMentions,
@@ -28,7 +29,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.40";
+const APP_VERSION = "0.9.41";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -376,7 +377,9 @@ const ERR_MSG: Record<string, string> = {
 };
 const errText = (e: unknown): string => {
   const c = errorCode(e);
-  return `${ERR_MSG[c] ?? "Terjadi kesalahan. Coba lagi."} (${c})`;
+  // 0.9.41: status HTTP persis ikut tampil, mis. (MH-KUOTA-05 HTTP 404).
+  const label = quotaErrorLabel(e instanceof Error ? e.message : e) ?? c;
+  return `${ERR_MSG[c] ?? "Terjadi kesalahan. Coba lagi."} (${label})`;
 };
 function toast(msg: string): void {
   toastText = msg; render();
@@ -3123,8 +3126,19 @@ function scheduleRender(): void {
 }
 // User scroll manual: perbarui nempel-bawah. Sampai di bawah =
 // tombol Pesan baru hilang (dihapus langsung, tanpa render penuh).
+// 0.9.41 scrollbar desktop: thumb hanya tampak saat container
+// di-hover (CSS) atau sedang scrolling (kelas mh-scrolling,
+// hilang 800ms sesudah scroll berhenti). Pasif + capture agar
+// semua scroller kena tanpa mengganggu scroll nempel bawah.
+const scrollingTimers = new WeakMap<HTMLElement, number>();
 document.addEventListener("scroll", (e) => {
   const el = e.target as HTMLElement;
+  if (el instanceof HTMLElement) {
+    el.classList.add("mh-scrolling");
+    window.clearTimeout(scrollingTimers.get(el));
+    scrollingTimers.set(el, window.setTimeout(
+      () => el.classList.remove("mh-scrolling"), 800));
+  }
   const isChat = el.id === "chat-scroll";
   const isBroadcast = screen.name === "broadcast" &&
     el.classList?.contains("desk-scroll");
@@ -3136,7 +3150,7 @@ document.addEventListener("scroll", (e) => {
     app.querySelector(".pesan-baru")?.remove();
     lastHtml = "";
   }
-}, true);
+}, { capture: true, passive: true });
 // Bukti kirim timeout sudah diterima backend (isUnknownProven):
 // grup = pesan ber-id clientMsgId; pribadi hanya remoteId
 // "client:<clientMsgId>:…" — kesamaan isi bukan bukti.
@@ -3197,9 +3211,10 @@ function applySnapshot(next: Snapshot): boolean {
         // disembunyikan backend (mode native).
         screen = { name: "chatPribadi", uuid: a.uuid };
       }
-      // 0.9.40: login baru terbukti + kuota belum diketahui =
-      // sinkron kuota senyap sekali, tidak menunggu sinkron manual.
-      if (a.quotaPercent == null && !isBusy("kuota"))
+      // 0.9.40/0.9.41: login baru terbukti + kuota belum
+      // diketahui/basi = sinkron kuota senyap sekali, tidak
+      // menunggu sinkron manual/berkala.
+      if (quotaNeedsSync([a], Date.now()) && !isBusy("kuota"))
         void syncQuota(true);
     }
     prevAuth.set(a.uuid, a.authState);
