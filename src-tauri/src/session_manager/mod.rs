@@ -312,16 +312,15 @@ impl InnerState {
     }
   }
 
-  #[cfg(desktop)]
-  fn should_hide_webview(&self, label: &str) -> bool {
-    let mut cache = self.desktop_layout_cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.get(label) == Some(&None) {
-      false
-    } else {
-      cache.insert(label.to_string(), None);
-      true
-    }
-  }
+  // 0.9.44: should_hide_webview (gerbang cache satu-kali) dihapus.
+  // Akar bug Windows 0.9.43: hide hanya diterbitkan sekali per
+  // transisi bounds dan errornya ditelan (let _ =); bila panggilan
+  // itu hilang/gagal/ditimpa show asinkron, cache sudah None
+  // sehingga layout berikutnya (pindah Beranda/Grup, resize, fokus)
+  // tidak pernah mengulang hide — state/toast berubah, webview
+  // login tetap terlihat menutupi UI. Hide kini tanpa gerbang:
+  // park offscreen + hide + visibilitas native false setiap layout
+  // untuk webview akun yang tidak berhak tampil.
 
   #[cfg(desktop)]
   pub(crate) fn invalidate_webview_layout_cache(&self, label: &str) {
@@ -3443,6 +3442,7 @@ impl SessionManager {
           locked.invalidate_webview_layout_cache(&label);
           if let Some(wv) = app.get_webview(&label) {
             let _ = wv.hide();
+            platform::set_desktop_webview_visual_visible(&wv, false);
           }
         }
       }
@@ -3561,6 +3561,70 @@ impl SessionManager {
     native_stage: bool,
   ) -> bool {
     committed && !native_stage && login_view_key == Some(slot_key)
+  }
+
+  /// 0.9.44: sembunyikan visual webview akun TANPA syarat cache:
+  /// hide Tauri + visibilitas native false + park bounds offscreen
+  /// (ukuran dipertahankan agar halaman warm tidak reflow kecil),
+  /// lalu hide lagi sesudah set_bounds. Dipanggil setiap layout
+  /// untuk akun yang tidak foreground/extra/kerja-grup, jadi
+  /// re-raise asinkron apa pun dikoreksi layout berikutnya dan
+  /// klik Tutup/pindah halaman/pilih akun lain benar-benar
+  /// menghilangkan visual. Sesi warm/profile/cookie utuh.
+  /// Rect park offscreen murni (diuji): x selalu jauh di kanan
+  /// jendela utama (min basis 3000 + 1200), ukuran area kanan
+  /// dipertahankan min 800x600 agar halaman warm tidak menyusut.
+  pub(super) fn desktop_park_rect(
+    phys_width: u32,
+    top_phys: u32,
+    right_phys: u32,
+    height_phys: u32,
+  ) -> (i32, i32, u32, u32) {
+    (
+      (phys_width.max(3000) + 1200) as i32,
+      top_phys as i32,
+      right_phys.max(800),
+      height_phys.max(600),
+    )
+  }
+
+  /// Label webview akun yatim yang wajib di-park+hide layout:
+  /// account-* yang tidak terdaftar di warm_pool. Manager dan
+  /// label warm aktif tidak disentuh sapuan ini.
+  pub(super) fn is_orphan_account_label(label: &str, warm_labels: &HashSet<&str>) -> bool {
+    label.starts_with("account-") && !warm_labels.contains(label)
+  }
+
+  #[cfg(desktop)]
+  fn park_and_hide_account_webview(
+    app: &AppHandle,
+    locked: &InnerState,
+    label: &str,
+    park_rect: (i32, i32, u32, u32),
+  ) {
+    if let Some(wv) = app.get_webview(label) {
+      let _ = wv.hide();
+      platform::set_desktop_webview_visual_visible(&wv, false);
+      if locked.should_apply_webview_bounds(label, park_rect) {
+        let _ = wv.set_bounds(tauri::Rect {
+          position: tauri::PhysicalPosition::new(park_rect.0, park_rect.1).into(),
+          size: tauri::PhysicalSize::new(park_rect.2, park_rect.3).into(),
+        });
+      }
+      let _ = wv.hide();
+      platform::set_desktop_webview_visual_visible(&wv, false);
+    }
+  }
+
+  /// 0.9.44: tampilkan visual hanya dari jalur berhak (login
+  /// eksplisit foreground, extra yang diminta, kerja grup
+  /// offscreen/behind). Native visible true wajib: hide native
+  /// (SW_HIDE/IsVisible false) tidak dibuka oleh wv.show() saja.
+  #[cfg(desktop)]
+  fn show_account_webview_visual(wv: &tauri::Webview) {
+    platform::set_desktop_webview_visual_visible(wv, true);
+    let _ = wv.show();
+    platform::set_desktop_webview_visual_visible(wv, true);
   }
 
   #[cfg(desktop)]
@@ -3685,6 +3749,12 @@ impl SessionManager {
       }
     }
 
+    // Rect park offscreen bersama: x jauh di luar jendela utama,
+    // ukuran area kanan dipertahankan (min 800x600) agar halaman
+    // warm/kerja tidak menyusut. Pola sama park grup Windows lama.
+    let park_rect =
+      Self::desktop_park_rect(phys_size.width, top_phys, right_phys, wv_height_phys);
+
     if let Some(mgr_wv) = app.get_webview("manager") {
       if locked.should_apply_webview_bounds("manager", (0, 0, phys_size.width, phys_size.height)) {
         let _ = mgr_wv.set_bounds(tauri::Rect {
@@ -3716,14 +3786,11 @@ impl SessionManager {
           }
           // show() di luar cache bounds — bounds sama bukan
           // berarti webview sedang terlihat.
-          let _ = wv.show();
+          Self::show_account_webview_visual(&wv);
         }
       } else if keep_group_offscreen_win {
         Self::resume_warm_entry_if_needed(app, entry, auto_approve);
-        let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
-        let park_w = right_phys.max(800);
-        let park_h = wv_height_phys.max(600);
-        let rect = (offscreen_x, top_phys as i32, park_w, park_h);
+        let rect = park_rect;
         if let Some(wv) = app.get_webview(&entry.webview_label) {
           if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
             let _ = wv.set_bounds(tauri::Rect {
@@ -3732,8 +3799,9 @@ impl SessionManager {
             });
           }
           // 0.9.36: show() di luar cache bounds — bounds sama bukan
-          // berarti webview sedang terlihat.
-          let _ = wv.show();
+          // berarti webview sedang terlihat. 0.9.44 native visible
+          // true juga, park offscreen tetap tidak terlihat user.
+          Self::show_account_webview_visual(&wv);
         }
       } else if !keep_visible {
         if locked.take_reset_extra_zoom(&entry.webview_label, base_zoom) {
@@ -3741,10 +3809,42 @@ impl SessionManager {
             let _ = wv.set_zoom(base_zoom);
           }
         }
-        if locked.should_hide_webview(&entry.webview_label) {
-          if let Some(wv) = app.get_webview(&entry.webview_label) {
-            let _ = wv.hide();
+        Self::park_and_hide_account_webview(app, locked, &entry.webview_label, park_rect);
+        // Popup OAuth akun yang tidak tampil ikut disembunyikan
+        // visual (hide, bukan close: sesi/progres utuh, Login lagi
+        // menampilkan lagi). Dulu popup tidak disentuh layout.
+        if let Some(popup_label) = &entry.popup_label {
+          if let Some(pw) = app.get_webview_window(popup_label) {
+            let _ = pw.hide();
           }
+        }
+      }
+    }
+
+    // 0.9.44 sapu yatim: webview account-* yang tidak ada di
+    // warm_pool (entry terganti/tertutup gagal) dulu tidak pernah
+    // disentuh layout sehingga bisa menempel menutupi UI selamanya
+    // walau label warm yang baru sudah disembunyikan. Park+hide
+    // semua yatim + popup auth yatim setiap layout.
+    {
+      let warm_labels: HashSet<&str> = locked
+        .warm_pool
+        .values()
+        .map(|e| e.webview_label.as_str())
+        .collect();
+      for (label, _wv) in app.webviews() {
+        if Self::is_orphan_account_label(&label, &warm_labels) {
+          Self::park_and_hide_account_webview(app, locked, &label, park_rect);
+        }
+      }
+      let warm_popups: HashSet<&str> = locked
+        .warm_pool
+        .values()
+        .filter_map(|e| e.popup_label.as_deref())
+        .collect();
+      for (label, pw) in app.webview_windows() {
+        if label.starts_with("auth-popup-") && !warm_popups.contains(label.as_str()) {
+          let _ = pw.hide();
         }
       }
     }
@@ -3766,8 +3866,16 @@ impl SessionManager {
       if !active_in_extra {
         if let Some(acc_wv) = app.get_webview(&active_label) {
           if locked.modal_active || right_phys <= 1 || wv_height_phys <= 1 {
-            if locked.should_hide_webview(&active_label) {
-              let _ = acc_wv.hide();
+            Self::park_and_hide_account_webview(app, locked, &active_label, park_rect);
+            if let Some(popup_label) = locked
+              .active_slot
+              .as_ref()
+              .and_then(|s| locked.warm_pool.get(&s.account_key))
+              .and_then(|e| e.popup_label.clone())
+            {
+              if let Some(pw) = app.get_webview_window(&popup_label) {
+                let _ = pw.hide();
+              }
             }
             Self::set_right_webview_input_frozen(&acc_wv, locked.modal_active);
             if locked.modal_active && extra_rects.is_empty() {
@@ -3796,8 +3904,20 @@ impl SessionManager {
               #[cfg(target_os = "macos")]
               platform::apply_macos_webview_bottom_corners(&acc_wv, 19.0);
             }
-            let _ = acc_wv.show();
+            Self::show_account_webview_visual(&acc_wv);
             platform::raise_desktop_webview_to_front(&acc_wv);
+            // Popup OAuth yang tadi disembunyikan Tutup/pindah
+            // halaman tampil lagi hanya di jalur login eksplisit ini.
+            if let Some(popup_label) = locked
+              .active_slot
+              .as_ref()
+              .and_then(|s| locked.warm_pool.get(&s.account_key))
+              .and_then(|e| e.popup_label.clone())
+            {
+              if let Some(pw) = app.get_webview_window(&popup_label) {
+                let _ = pw.show();
+              }
+            }
             if !locked.desktop_resizing {
               Self::set_right_webview_input_frozen(&acc_wv, false);
             }
@@ -3828,7 +3948,7 @@ impl SessionManager {
                   size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
                 });
                 platform::apply_macos_webview_bottom_corners(&loading_wv, 19.0);
-                let _ = loading_wv.show();
+                Self::show_account_webview_visual(&loading_wv);
                 platform::raise_desktop_webview_to_front(&mgr_wv);
               }
             }
@@ -3854,8 +3974,13 @@ impl SessionManager {
             #[cfg(target_os = "macos")]
             platform::apply_macos_webview_bottom_corners(&wv, 14.0);
           }
-          let _ = wv.show();
+          Self::show_account_webview_visual(&wv);
           platform::raise_desktop_webview_to_front(&wv);
+          if let Some(popup_label) = &entry.popup_label {
+            if let Some(pw) = app.get_webview_window(popup_label) {
+              let _ = pw.show();
+            }
+          }
           if !locked.desktop_resizing {
             Self::set_right_webview_input_frozen(&wv, false);
           }
@@ -3865,16 +3990,23 @@ impl SessionManager {
     if locked.desktop_extra_blocked {
       for (key, ..) in &locked.desktop_extra_webviews {
         if let Some(entry) = locked.warm_pool.get(key) {
+          // Akun foreground login eksplisit tidak boleh disembunyikan
+          // jalur extra-blocked (dulu gerbang cache bisa meng-hide
+          // label yang baru saja di-show cabang aktif).
+          let is_foreground = locked.login_view_key.as_ref() == Some(key)
+            && locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|s| s.committed && &s.account_key == key);
+          if is_foreground {
+            continue;
+          }
           if locked.take_reset_extra_zoom(&entry.webview_label, base_zoom) {
             if let Some(wv) = app.get_webview(&entry.webview_label) {
               let _ = wv.set_zoom(base_zoom);
             }
           }
-          if locked.should_hide_webview(&entry.webview_label) {
-            if let Some(wv) = app.get_webview(&entry.webview_label) {
-              let _ = wv.hide();
-            }
-          }
+          Self::park_and_hide_account_webview(app, locked, &entry.webview_label, park_rect);
         }
       }
       #[cfg(not(windows))]
@@ -3889,7 +4021,9 @@ impl SessionManager {
     {
       let mut cache = locked.desktop_layout_cache.lock().unwrap_or_else(|e| e.into_inner());
       cache.retain(|label, _| {
-        label == "manager" || locked.warm_pool.values().any(|e| e.webview_label == *label)
+        label == "manager"
+          || label.starts_with("account-")
+          || locked.warm_pool.values().any(|e| e.webview_label == *label)
       });
       let mut zcache = locked.desktop_extra_zoom_cache.lock().unwrap_or_else(|e| e.into_inner());
       zcache.retain(|label, _| locked.warm_pool.values().any(|e| e.webview_label == *label));

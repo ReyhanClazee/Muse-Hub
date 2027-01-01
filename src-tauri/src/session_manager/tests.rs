@@ -2703,6 +2703,25 @@
   }
 
   #[test]
+  fn park_rect_offscreen_dan_label_yatim_0_9_44() {
+    // Park selalu di luar jendela 1440x900 maupun jendela lebar,
+    // ukuran warm dipertahankan.
+    let park = SessionManager::desktop_park_rect(1440, 90, 1100, 810);
+    assert_eq!(park, (4200, 90, 1100, 810));
+    assert!(park.0 > 1440);
+    let park_lebar = SessionManager::desktop_park_rect(5120, 0, 300, 200);
+    assert_eq!(park_lebar, (6320, 0, 800, 600));
+    assert!(park_lebar.0 > 5120);
+    // Sapuan yatim: account-* tak terdaftar di-park+hide; manager
+    // dan label warm terdaftar tidak.
+    let warm: std::collections::HashSet<&str> = ["account-7"].into_iter().collect();
+    assert!(SessionManager::is_orphan_account_label("account-9", &warm));
+    assert!(!SessionManager::is_orphan_account_label("account-7", &warm));
+    assert!(!SessionManager::is_orphan_account_label("manager", &warm));
+    assert!(!SessionManager::is_orphan_account_label("auth-popup-1-0", &warm));
+  }
+
+  #[test]
   fn login_view_foreground_hanya_saat_dibuka_eksplisit() {
     // 0.9.43 skenario Reyhan: Ayam belum login dibuka, lalu pindah
     // Beranda/Grup/Chat Test (login_view dikosongkan frontend) ->

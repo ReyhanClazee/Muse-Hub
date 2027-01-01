@@ -157,7 +157,38 @@ impl SessionManager {
     locked.login_view_key = None;
     locked.desktop_extra_blocked = true;
     #[cfg(desktop)]
-    Self::apply_desktop_layout_locked(app, &locked);
+    {
+      // 0.9.44: jangan hanya mengandalkan layout (layout bisa
+      // early-return saat window minimized/ukuran 0, dan dulu hide
+      // digerbangi cache satu-kali). Invalidasi cache semua label
+      // warm+yatim agar park bounds diterbitkan ulang, lalu hide
+      // visual native langsung untuk semua webview akun + popup;
+      // layout sesudahnya memarkir offscreen dan hanya menampilkan
+      // lagi yang berhak (kerja grup offscreen, bukan foreground).
+      // Login lagi (switch_account eksplisit) satu-satunya pembuka
+      // foreground; sesi/profile/cookie tidak disentuh.
+      let warm_labels: Vec<String> = locked
+        .warm_pool
+        .values()
+        .map(|e| e.webview_label.clone())
+        .collect();
+      for label in &warm_labels {
+        locked.invalidate_webview_layout_cache(label);
+      }
+      for (label, wv) in app.webviews() {
+        if label.starts_with("account-") {
+          locked.invalidate_webview_layout_cache(&label);
+          let _ = wv.hide();
+          platform::set_desktop_webview_visual_visible(&wv, false);
+        }
+      }
+      for (label, pw) in app.webview_windows() {
+        if label.starts_with("auth-popup-") {
+          let _ = pw.hide();
+        }
+      }
+      Self::apply_desktop_layout_locked(app, &locked);
+    }
     #[cfg(not(desktop))]
     let _ = app;
     Ok(Self::snapshot_from_locked(&locked))
@@ -2176,6 +2207,7 @@ impl SessionManager {
     // Sembunyi hanya sampai paint_ready/watchdog menampilkan di
     // rect foreground; jangan biarkan login tampil setengah jadi.
     let _ = webview.hide();
+    platform::set_desktop_webview_visual_visible(&webview, false);
     self
       .navigate_desktop_account(app, &webview, key, view_instance_id, load_gen)
       .await

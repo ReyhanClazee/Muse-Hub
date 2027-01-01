@@ -413,7 +413,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.43"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.44"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -884,4 +884,33 @@ const hideBody = lifecycleSrc.slice(
 assert.doesNotMatch(hideBody, /\.close\(\)|clear_account|logout/i);
 assert.match(cssSrc, /\.login-bar\{display:flex/);
 assert.match(cssSrc, /\.desk-main \.login-bar\{/);
-console.log("test-chat-logic 0.9.43: semua lolos");
+console.log("test-chat-logic 0.9.44: semua lolos");
+
+// 0.9.44: hide visual backend tanpa gerbang cache + park offscreen
+// + native visible + sapu yatim/popup; frontend selalu invoke hide;
+// kuota 409 tersangka usang + label HTTP persis.
+assert.equal(
+  quotaErrorLabel("MH-KUOTA-05 HTTP 409 alasan server: conflict"),
+  "MH-KUOTA-05 HTTP 409 — alasan server: conflict");
+assert.match(quotaSyncMessage(1, 0, "MH-KUOTA-05 HTTP 409"),
+  /MH-KUOTA-05 HTTP 409/);
+for (const label of ["park_and_hide_account_webview",
+  "show_account_webview_visual", "desktop_park_rect",
+  "is_orphan_account_label", "set_desktop_webview_visual_visible",
+  "auth-popup-"])
+  assert.ok(modSrc.includes(label), label);
+assert.doesNotMatch(modSrc, /fn should_hide_webview/);
+assert.ok(lifecycleSrc.includes("invalidate_webview_layout_cache"));
+assert.ok(lifecycleSrc.includes("set_desktop_webview_visual_visible(&wv, false)"));
+const platformSrc = readFileSync("src-tauri/src/platform.rs", "utf8");
+for (const label of ["SetIsVisible", "SW_HIDE", "SW_SHOWNOACTIVATE",
+  "set_windows_webview_visual_visible", "setHidden"])
+  assert.ok(platformSrc.includes(label), label);
+// Frontend hide tanpa early-return state kosong.
+const hideFn = mainSrc.slice(mainSrc.indexOf("function hideLoginView"),
+  mainSrc.indexOf("function loginBarHtml"));
+assert.doesNotMatch(hideFn, /if \(!snap\?\.loginViewAccount/);
+assert.ok(hideFn.includes('invoke<Snapshot>("hide_login_view")'));
+for (const label of ["HTTP 409", "quota_retry_variants"])
+  assert.ok(protoSrc.includes(label), label);
+console.log("test-chat-logic 0.9.44 hide-visual+kuota409: semua lolos");

@@ -1400,6 +1400,70 @@ pub fn raise_desktop_webview_to_front(webview: &tauri::Webview) {
   let _ = webview;
 }
 
+/// 0.9.44: paksa visibilitas visual child webview di level native,
+/// bukan hanya state Tauri. Bug Windows nyata 0.9.43: klik Tutup
+/// mengubah state/toast tetapi webview login tetap terlihat
+/// menutupi UI. wv.hide() tunggal yang digerbangi cache layout
+/// (should_hide_webview) tidak cukup: satu panggilan yang hilang/
+/// gagal/ditimpa re-raise tidak pernah diulang. Jalur hide kini
+/// memanggil ini TANPA gerbang cache setiap layout: WebView2
+/// controller SetIsVisible(false) + ShowWindow(SW_HIDE) pada HWND
+/// container anak (bukan jendela utama: hanya bila HWND punya
+/// parent dan bukan root). Jalur show eksplisit memanggil
+/// visible=true (SW_SHOWNOACTIVATE + IsVisible(true)) sebelum
+/// set_bounds/show/raise, jadi hide native tidak mengunci login
+/// berikutnya. Sesi/profile/cookie tidak disentuh.
+#[cfg(windows)]
+pub fn set_windows_webview_visual_visible(webview: &tauri::Webview, visible: bool) {
+  let _ = webview.with_webview(move |pwv| unsafe {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+      GetAncestor, GetParent, ShowWindow, GA_ROOT, SW_HIDE, SW_SHOWNOACTIVATE,
+    };
+    let controller = pwv.controller();
+    let _ = controller.SetIsVisible(visible);
+    let mut hwnd = HWND::default();
+    if controller.ParentWindow(&mut hwnd).is_ok() && !hwnd.is_invalid() {
+      let root = GetAncestor(hwnd, GA_ROOT);
+      let parent = GetParent(hwnd).unwrap_or_default();
+      // Hanya container anak webview; jangan pernah menyembunyikan
+      // jendela utama bila ParentWindow ternyata root itu sendiri.
+      if hwnd != root && !parent.is_invalid() {
+        let _ = ShowWindow(
+          hwnd,
+          if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+        );
+      }
+    }
+    // IsVisible sesudah ShowWindow juga: urutan sebaliknya bisa
+    // dibatalkan WebView2 saat container ditampilkan ulang.
+    let _ = controller.SetIsVisible(visible);
+  });
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_macos_webview_visual_visible(webview: &tauri::Webview, visible: bool) {
+  let _ = webview.with_webview(move |platform_wv| unsafe {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    let ns_view: *mut AnyObject = platform_wv.inner().cast();
+    if ns_view.is_null() {
+      return;
+    }
+    let _: () = msg_send![ns_view, setHidden: Bool::from(!visible)];
+  });
+}
+
+#[cfg(desktop)]
+pub fn set_desktop_webview_visual_visible(webview: &tauri::Webview, visible: bool) {
+  #[cfg(windows)]
+  set_windows_webview_visual_visible(webview, visible);
+  #[cfg(target_os = "macos")]
+  set_macos_webview_visual_visible(webview, visible);
+  #[cfg(not(any(target_os = "macos", windows)))]
+  let _ = (webview, visible);
+}
+
 #[cfg(target_os = "macos")]
 pub async fn is_macos_webview_loading(webview: &tauri::Webview) -> bool {
   let (tx, rx) = tokio::sync::oneshot::channel();

@@ -29,7 +29,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.43";
+const APP_VERSION = "0.9.44";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -553,7 +553,13 @@ function loginErrorHtml(uuid: string): string {
 const loginViewUuid = (): string =>
   snap?.loginViewAccount?.uuid || pendingLoginUuid || "";
 function hideLoginView(): void {
-  if (!snap?.loginViewAccount && !pendingLoginUuid) return;
+  // 0.9.44: SELALU beri tahu backend, tanpa early-return dari
+  // state frontend. Bug Windows 0.9.43: toast "ditutup" tampil
+  // tetapi webview login tetap terlihat; state frontend yang
+  // sudah kosong (snapshot/pending ter-clear optimistis) tidak
+  // boleh membuat Tutup/pindah halaman/pilih akun lain berhenti
+  // sebelum invoke hide_login_view. Backend idempoten: park
+  // offscreen + hide native, sesi utuh.
   pendingLoginUuid = "";
   if (snap) snap = { ...snap, loginViewAccount: null }; // optimistis
   void withTimeout(invoke<Snapshot>("hide_login_view"), 10_000)

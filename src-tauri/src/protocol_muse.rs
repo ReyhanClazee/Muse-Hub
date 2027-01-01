@@ -855,6 +855,12 @@ const QUOTA_VARIANTS: [QuotaVariant; 3] = [
 
 fn quota_server_reason(body: &str) -> Option<String> {
   let low = body.to_ascii_lowercase();
+  if low.contains("deployment") && (low.contains("mismatch") || low.contains("conflict")) {
+    return Some(
+      "Deployment server berubah (action-id/rute lama konflik dengan server saat ini)"
+        .to_string(),
+    );
+  }
   if low.contains("server action") && low.contains("not found") {
     return Some(
       "Server Action tidak ditemukan di server (action-id usang atau deployment berubah)"
@@ -907,11 +913,41 @@ fn quota_server_reason(body: &str) -> Option<String> {
   Some(clean.chars().take(120).collect())
 }
 
+/// 0.9.44 bedah kuota HTTP 409 (jujur, dari kode): jalur ini POST
+/// server-action read-only fetchSubscriptionAction
+/// [{includeAgreement:true}] dengan next-action id + rute +
+/// header RSC/tree hasil discovery/cache. 409 Conflict di jalur
+/// ini bukan 401/403 (sesi ditolak) dan bukan 429 (rate limit):
+/// tersangka yang masuk akal dari kode adalah konflik
+/// deployment/action-id/rute/tree yang tidak cocok dengan server
+/// saat ini, atau konflik state agreement di server. Dulu 409
+/// tidak masuk daftar tersangka usang sehingga langsung menyerah
+/// tanpa discovery/varian — lubang yang sama seperti 500 di
+/// 0.9.42. Retry aman: operasi baca idempoten, discovery sekali,
+/// lalu varian header terbukti kode; berhenti di sukses/401/403/
+/// 429/jaringan. Persen hanya dari respons server yang terparse;
+/// bila tetap gagal kode persis MH-KUOTA-05 HTTP 409 (+ alasan
+/// server tersanitasi bila ada) yang tampil, angka tidak dikarang.
 fn quota_stale_suspect(err: &str) -> bool {
   err == "MH-KUOTA-06"
-    || ["HTTP 400", "HTTP 404", "HTTP 405", "HTTP 500"]
+    || ["HTTP 400", "HTTP 404", "HTTP 405", "HTTP 409", "HTTP 500"]
       .iter()
       .any(|h| err.contains(h))
+}
+
+/// Urutan percobaan sesudah kegagalan tersangka-usang: varian
+/// 0..=2 untuk id/rute yang dipakai, melewati combo yang sudah
+/// dicoba persis. Murni agar bisa diuji: cache varian 2 yang
+/// gagal 409 tetap mencoba varian 0/1 sesudah discovery segar,
+/// bukan langsung menyerah (lubang lama next_variant=used+1).
+fn quota_retry_variants(tried: &[(String, String, u8)], id: &str, route: &str) -> Vec<u8> {
+  (0..=2u8)
+    .filter(|v| {
+      !tried
+        .iter()
+        .any(|(tid, troute, tv)| tid == id && troute == route && tv == v)
+    })
+    .collect()
 }
 
 async fn post_muse_sub_action(
@@ -1013,6 +1049,7 @@ pub async fn fetch_account_status(
     }
   };
   let mut used = (action_id.clone(), route.clone(), variant0);
+  let mut tried: Vec<(String, String, u8)> = vec![used.clone()];
   let mut parsed = post(action_id, route, variant0).await;
   if matches!(&parsed, Err(e) if quota_stale_suspect(e))
     && started.elapsed() < Duration::from_secs(10)
@@ -1028,18 +1065,27 @@ pub async fn fetch_account_status(
     if let Some((fresh_id, fresh_route)) = discovered {
       if fresh_id != used.0 || fresh_route != used.1 {
         used = (fresh_id.clone(), fresh_route.clone(), used.2);
-        parsed = post(fresh_id, fresh_route, used.2).await;
+        // Combo segar belum pernah dicoba; varian cache tetap
+        // dicoba dulu untuk id/rute baru ini.
+        if !tried.contains(&used) {
+          tried.push(used.clone());
+          parsed = post(fresh_id, fresh_route, used.2).await;
+        }
       }
     }
-    // Varian header berikutnya (tanpa tree karangan, lalu minimal).
-    let mut next_variant = used.2 + 1;
-    while matches!(&parsed, Err(e) if quota_stale_suspect(e))
-      && next_variant <= 2
-      && started.elapsed() < Duration::from_secs(14)
-    {
+    // Varian header terbukti kode dari awal (tree+RSC -> tanpa
+    // tree -> minimal), melewati combo persis yang sudah dicoba.
+    // 0.9.44: cache varian terakhir yang gagal 409/500 tidak lagi
+    // membuat retry kosong.
+    for next_variant in quota_retry_variants(&tried, &used.0, &used.1) {
+      if !matches!(&parsed, Err(e) if quota_stale_suspect(e))
+        || started.elapsed() >= Duration::from_secs(14)
+      {
+        break;
+      }
       used.2 = next_variant;
+      tried.push(used.clone());
       parsed = post(used.0.clone(), used.1.clone(), next_variant).await;
-      next_variant += 1;
     }
   }
 
@@ -12016,6 +12062,38 @@ mod tests {
   #[test]
   fn quota_500_stale_suspect_and_safe_server_reason() {
     assert!(quota_stale_suspect("MH-KUOTA-05 HTTP 500"));
+    // 0.9.44: 409 konflik deployment/action-id/rute = tersangka
+    // usang yang aman di-retry discovery+varian (baca idempoten).
+    assert!(quota_stale_suspect("MH-KUOTA-05 HTTP 409"));
+    assert!(quota_stale_suspect(
+      "MH-KUOTA-05 HTTP 409 alasan server: conflict"
+    ));
+    assert_eq!(
+      quota_retry_variants(
+        &[("id".into(), "/".into(), 2)],
+        "id",
+        "/"
+      ),
+      vec![0, 1]
+    );
+    assert_eq!(
+      quota_retry_variants(
+        &[("lama".into(), "/".into(), 2)],
+        "segar",
+        "/akun"
+      ),
+      vec![0, 1, 2]
+    );
+    assert!(quota_retry_variants(
+      &[
+        ("id".into(), "/".into(), 0),
+        ("id".into(), "/".into(), 1),
+        ("id".into(), "/".into(), 2),
+      ],
+      "id",
+      "/"
+    )
+    .is_empty());
     assert!(quota_stale_suspect("MH-KUOTA-05 HTTP 404 alasan server: x"));
     assert!(quota_stale_suspect("MH-KUOTA-06"));
     assert!(!quota_stale_suspect("MH-KUOTA-04 HTTP 401"));
