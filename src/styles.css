@@ -503,24 +503,35 @@ h1,.sub{overflow-wrap:anywhere}
 .desk-shell,.desk-body,.desk-main,.desk-scroll{display:contents}
 @media (min-width:900px){
   :root{
-    --bg:#e8ecfb; --card:#ffffff85; --card2:#eceef3; --text:#161a2b;
-    --muted:#545b70; --primary:#2563eb; --primary-soft:#e4ebfd;
-    --border:#d9dcea; --line:#d9dcea; --ok:#16a35a; --navy:#1d4fc7;
-    --panel:linear-gradient(135deg,#ffffffa8,#ffffff52);
-    --panel-border:#ffffffe0; --glass:#ffffff85; --glass-border:#fff;
-    --on:#cfdcffcc; --chat-bg:transparent; --bubble-in:#eceef3; --bubble-out:#bfdbfe;
-    --shadow:inset 0 1px 0 #fff,0 10px 34px rgba(58,71,150,.13);
-    --card-shadow:inset 0 1px 0 #fff,0 2px 10px rgba(58,71,150,.11);
+    /* 0.9.40 Glassmorphism+Liquid Glass lebih transparan: panel
+       putih 42%->16%, kaca/kartu 34%, bubble tembus gradien.
+       Teks utama tetap gelap pekat, muted digelapkan demi kontras. */
+    --bg:#e8ecfb; --card:rgba(255,255,255,.34); --card2:rgba(236,238,243,.45);
+    --text:#12152a; --muted:#3f4763; --primary:#1d4ed8;
+    --primary-soft:rgba(219,230,255,.55);
+    --border:rgba(255,255,255,.65); --line:rgba(120,130,180,.28);
+    --ok:#0e7a45; --navy:#1d4fc7;
+    --panel:linear-gradient(135deg,rgba(255,255,255,.42),rgba(255,255,255,.16));
+    --panel-border:rgba(255,255,255,.75);
+    --glass:rgba(255,255,255,.34); --glass-border:rgba(255,255,255,.8);
+    --on:rgba(191,214,255,.55); --chat-bg:transparent;
+    --bubble-in:rgba(255,255,255,.42); --bubble-out:rgba(147,197,253,.5);
+    --shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 -1px 0 rgba(255,255,255,.25),0 10px 34px rgba(58,71,150,.16);
+    --card-shadow:inset 0 1px 0 rgba(255,255,255,.8),0 2px 10px rgba(58,71,150,.1);
   }
   html[data-theme="dark"]{
-    --bg:#0e1020; --card:#2b304899; --card2:#2b2f42; --text:#eef0fa;
-    --muted:#b2b8cf; --primary:#5b8cff; --primary-soft:#2a3358;
-    --border:#363b52; --line:#363b52; --navy:#2158d6;
-    --panel:#1b1f32a6; --panel-border:#ffffff2b;
-    --glass:#2b304899; --glass-border:#ffffff26; --on:#34407acc;
-    --bubble-in:#2b2f42; --bubble-out:#1e3a8a;
-    --shadow:inset 0 1px 0 rgba(255,255,255,.14),0 10px 34px rgba(0,0,0,.35);
-    --card-shadow:none;
+    --bg:#0e1020; --card:rgba(43,48,72,.4); --card2:rgba(43,47,66,.5);
+    --text:#f4f5fc; --muted:#c3c9de; --primary:#7fa8ff;
+    --primary-soft:rgba(42,51,88,.55);
+    --border:rgba(255,255,255,.16); --line:rgba(255,255,255,.14);
+    --navy:#2158d6;
+    --panel:linear-gradient(135deg,rgba(43,48,72,.46),rgba(27,31,50,.3));
+    --panel-border:rgba(255,255,255,.22);
+    --glass:rgba(43,48,72,.4); --glass-border:rgba(255,255,255,.2);
+    --on:rgba(52,64,122,.6);
+    --bubble-in:rgba(43,47,66,.52); --bubble-out:rgba(37,72,160,.58);
+    --shadow:inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 0 rgba(255,255,255,.06),0 10px 34px rgba(0,0,0,.38);
+    --card-shadow:inset 0 1px 0 rgba(255,255,255,.14);
   }
   body{font:14px/1.45 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
     background:
@@ -548,27 +559,27 @@ h1,.sub{overflow-wrap:anywhere}
     padding:16px;box-sizing:border-box}
   .desk-top{display:flex;align-items:center;gap:8px;padding:8px 16px;flex-wrap:wrap;
     background:var(--panel);border:1px solid var(--panel-border);border-radius:20px;
-    box-shadow:var(--shadow);backdrop-filter:blur(14px) saturate(160%)}
+    box-shadow:var(--shadow);backdrop-filter:blur(20px) saturate(180%);-webkit-backdrop-filter:blur(20px) saturate(180%)}
   .desk-brand{color:#2563eb;font-size:20px;font-weight:800;margin-right:12px}
   html[data-theme="dark"] .desk-brand{color:#7fa8ff}
   .desk-body{display:flex;gap:12px;flex:1;min-height:0}
   .desk-rail{display:flex;flex-direction:column;align-items:center;gap:8px;
     width:66px;flex:none;padding:8px;background:var(--panel);
     border:1px solid var(--panel-border);border-radius:20px;box-shadow:var(--shadow);
-    backdrop-filter:blur(14px) saturate(160%)}
+    backdrop-filter:blur(18px) saturate(180%);-webkit-backdrop-filter:blur(18px) saturate(180%)}
   .desk-rail button{width:48px;height:44px;min-height:44px;padding:0;border-radius:14px;
-    border:1px solid transparent;background:var(--glass);display:grid;place-items:center;
-    color:var(--text);backdrop-filter:blur(14px) saturate(160%)}
+    border:1px solid var(--glass-border);background:var(--glass);display:grid;place-items:center;
+    color:var(--text);box-shadow:inset 0 1px 0 rgba(255,255,255,.5)}
   .desk-rail button.on{background:var(--on)}
   .desk-rail-sep{width:40px;margin:auto 0 0;border:0;border-top:1px solid var(--line)}
   .desk-side{display:flex;flex-direction:column;gap:10px;width:300px;flex:none;
     padding:14px;background:var(--panel);border:1px solid var(--panel-border);
     border-radius:20px;box-shadow:var(--shadow);min-height:0;overflow-y:auto;
-    backdrop-filter:blur(14px) saturate(160%)}
+    backdrop-filter:blur(18px) saturate(180%);-webkit-backdrop-filter:blur(18px) saturate(180%)}
   .desk-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;
     overflow:hidden;background:var(--panel);border:1px solid var(--panel-border);
     border-radius:20px;box-shadow:var(--shadow);
-    backdrop-filter:blur(14px) saturate(160%)}
+    backdrop-filter:blur(18px) saturate(180%);-webkit-backdrop-filter:blur(18px) saturate(180%)}
   .desk-head{display:flex;align-items:center;gap:8px;padding:10px 16px;
     border-bottom:1px solid var(--line);flex:none;flex-wrap:wrap}
   .desk-scroll{display:block;flex:1;min-height:0;overflow-y:auto}
@@ -661,8 +672,9 @@ h1,.sub{overflow-wrap:anywhere}
   .msg-row{max-width:85%;align-items:flex-start}
   .msg-row.me{align-self:flex-end}
   .msg-row .avatar{display:none}
-  .bubble{background:var(--bubble-in);border-radius:16px;padding:8px 14px;
-    box-shadow:none;font-size:14px;line-height:1.45;min-width:0}
+  .bubble{background:var(--bubble-in);border:1px solid var(--glass-border);
+    border-radius:16px;padding:8px 14px;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.55);font-size:14px;line-height:1.45;min-width:0}
   .msg-row.me .bubble{background:var(--bubble-out);border-radius:16px;color:var(--text)}
   .bubble.tail::after{display:none}
   .bubble .sender{color:var(--text);font-size:14px;margin-bottom:0}
@@ -727,10 +739,10 @@ h1,.sub{overflow-wrap:anywhere}
 
   /* popup Tambah akun / Buat grup: panel kaca di atas shell */
   .dialog-card{width:min(1080px,100%);margin:0 auto;padding:24px;border-radius:24px;
-    background:rgba(255,255,255,.76);border:1px solid #fff;color:#161a2b;
-    backdrop-filter:blur(18px) saturate(160%);box-shadow:0 20px 60px rgba(0,0,0,.25);
+    background:rgba(255,255,255,.52);border:1px solid rgba(255,255,255,.85);color:#12152a;
+    backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%);box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 20px 60px rgba(0,0,0,.25);box-shadow:0 20px 60px rgba(0,0,0,.25);
     display:flex;flex-direction:column;gap:10px}
-  html[data-theme="dark"] .dialog-card{background:rgba(27,31,50,.82);
+  html[data-theme="dark"] .dialog-card{background:rgba(27,31,50,.55);
     border-color:rgba(255,255,255,.17);color:#eef0fa}
   .dialog-sm{width:min(580px,100%)}
   .desk-scroll:has(.dialog-card){background:rgba(42,47,74,.4)}
@@ -767,9 +779,10 @@ h1,.sub{overflow-wrap:anywhere}
   /* sheet / toast */
   .overlay{align-items:center;background:rgba(42,47,74,.4)}
   .sheet{border-radius:24px;width:min(560px,92vw);margin:0 16px;padding:24px;
-    background:rgba(255,255,255,.76);border:1px solid #fff;
-    backdrop-filter:blur(18px) saturate(160%);box-shadow:0 20px 60px rgba(0,0,0,.25)}
-  html[data-theme="dark"] .sheet{background:rgba(27,31,50,.88);
+    background:rgba(255,255,255,.52);border:1px solid rgba(255,255,255,.85);
+    backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 20px 60px rgba(0,0,0,.25)}
+  html[data-theme="dark"] .sheet{background:rgba(27,31,50,.6);
     border-color:rgba(255,255,255,.17)}
   .sheet .grab{display:none}
   .sheet-opt{border-radius:14px;box-shadow:var(--card-shadow)}
@@ -792,11 +805,11 @@ h1,.sub{overflow-wrap:anywhere}
 .note-isi{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
 .palet-overlay{align-items:flex-start;padding:12vh 16px 16px;box-sizing:border-box}
 .palet{width:min(560px,100%);max-height:70vh;display:flex;flex-direction:column;
-  background:rgba(255,255,255,.98);border:1px solid var(--border);border-radius:20px;
-  box-shadow:var(--shadow);backdrop-filter:blur(14px) saturate(160%);
+  background:rgba(255,255,255,.62);border:1px solid rgba(255,255,255,.85);border-radius:20px;
+  box-shadow:var(--shadow);backdrop-filter:blur(20px) saturate(180%);
   -webkit-backdrop-filter:blur(14px) saturate(160%);padding:12px;box-sizing:border-box;
   overflow:hidden}
-html[data-theme="dark"] .palet{background:rgba(27,31,50,.98)}
+html[data-theme="dark"] .palet{background:rgba(27,31,50,.66)}
 .palet-input{width:100%;box-sizing:border-box;min-height:48px;border:1.5px solid var(--border);
   border-radius:14px;background:var(--card);padding:0 14px;font-size:16px;color:var(--text);flex:none}
 .palet-list{overflow-y:auto;min-height:0;margin-top:10px;display:grid;gap:4px}
@@ -813,8 +826,8 @@ html[data-theme="dark"] .palet{background:rgba(27,31,50,.98)}
 .skcat-note{margin:0;font-size:12px;line-height:1.45}
 .skcat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
 .skcat-card{display:flex;flex-direction:column;gap:3px;padding:9px 10px;border-radius:14px;
-  background:linear-gradient(150deg,rgba(190,205,255,.35),rgba(255,214,235,.28)),var(--card);
-  backdrop-filter:blur(14px) saturate(160%)}
+  background:linear-gradient(150deg,rgba(190,205,255,.3),rgba(255,214,235,.22)),var(--card);
+  border:1px solid var(--glass-border);box-shadow:inset 0 1px 0 rgba(255,255,255,.5)}
 html[data-theme="dark"] .skcat-card{background:linear-gradient(150deg,rgba(70,90,180,.28),rgba(140,70,120,.22)),var(--card)}
 .skcat-head{display:flex;align-items:center;gap:6px;font-size:13px}
 .skcat-head b{flex:1;min-width:0}
@@ -837,10 +850,12 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
 .donut{width:176px;height:176px}.donut-in{width:136px;height:136px}
 .donut-pct{font-size:36px}.summary-num{font-size:24px}.token-num{font-size:18px}
 .spin-ico svg{animation:spin .8s linear infinite}
-.desk-scroll,.chat-scroll,.desk-side,.desk-accts,.palet-list{scroll-behavior:smooth}
+/* 0.9.40: .chat-scroll/.desk-scroll TANPA smooth — pemulihan posisi
+   sesudah render harus instan, animasi dari atas = loncat ke awal. */
+.desk-side,.desk-accts,.palet-list{scroll-behavior:smooth}
 .palet{animation:rise-in var(--dur-2) var(--ease-out) both}
 @media (prefers-reduced-motion: reduce){
-  .desk-scroll,.chat-scroll,.desk-side,.desk-accts,.palet-list{scroll-behavior:auto}
+  .desk-side,.desk-accts,.palet-list{scroll-behavior:auto}
   .spin-ico svg{animation:none}
 }
 @media (min-width:900px){
@@ -957,8 +972,8 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
    bukan biru full layar memanjang. Mobile (<900px) tidak berubah. */
 @media (min-width:900px){
   .detail-akun{max-width:640px}
-  .detail-akun .profile-head{background:color-mix(in srgb,var(--card) 72%,transparent);
-    backdrop-filter:blur(14px);border:1px solid var(--border);border-radius:16px;
+  .detail-akun .profile-head{background:color-mix(in srgb,var(--card) 60%,transparent);
+    backdrop-filter:blur(16px) saturate(170%);border:1px solid var(--border);border-radius:16px;
     box-shadow:var(--shadow);margin-bottom:10px}
   .detail-akun .profile-head .bg{height:6px;background:linear-gradient(90deg,#bcd3fb,#d9f2e4,#e8e1f6)}
   .detail-akun .profile-head .body{background:transparent;padding:10px 14px;
@@ -970,11 +985,30 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
   .detail-akun .profile-head .body>div{font-size:16px!important}
   .detail-akun .profile-head .sub{font-size:12.5px}
   .detail-akun .card{padding:12px 14px;border-radius:14px;
-    background:color-mix(in srgb,var(--card) 78%,transparent);
-    backdrop-filter:blur(14px);border:1px solid var(--border)}
+    background:color-mix(in srgb,var(--card) 62%,transparent);
+    backdrop-filter:blur(16px) saturate(170%);border:1px solid var(--border)}
   .detail-akun .stack{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px!important}
   .detail-akun .btn.block{width:auto;min-height:32px;height:32px;padding:0 13px;
     font-size:13px;border-radius:10px}
   .detail-akun .banner{border-radius:12px;padding:9px 12px;margin-bottom:10px;font-size:13px}
   .banner .btn.sm{min-height:32px;height:32px;padding:0 12px;font-size:13px;border-radius:10px}
+}
+
+/* ---------- 0.9.40: tombol Pesan baru + kaca aksesibel ---------- */
+.chat-col{position:relative}
+.pesan-baru{position:absolute;left:50%;transform:translateX(-50%);bottom:76px;z-index:6;
+  min-height:32px;padding:0 14px;border-radius:99px;font-size:12.5px;font-weight:650;
+  background:rgba(29,79,199,.92);color:#fff;border:1px solid rgba(255,255,255,.7);
+  box-shadow:0 6px 20px rgba(29,79,199,.35);cursor:pointer}
+.pesan-baru:hover{filter:brightness(1.08)}
+.desk-scroll .page .pesan-baru{position:sticky;bottom:12px;float:right;margin:0 4px 8px 0;transform:none}
+@media (prefers-reduced-transparency: reduce){
+  .desk-top,.desk-rail,.desk-side,.desk-main,.dialog-card,.sheet,.palet{
+    backdrop-filter:none;-webkit-backdrop-filter:none}
+}
+@media (min-width:900px) and (prefers-reduced-transparency: reduce){
+  :root{--panel:#f2f4fd;--glass:#ffffff;--card:#ffffff;
+    --bubble-in:#eef0f7;--bubble-out:#cfe2fd}
+  html[data-theme="dark"]{--panel:#1b1f32;--glass:#2b3048;--card:#2b3048;
+    --bubble-in:#2b2f42;--bubble-out:#1e3a8a}
 }

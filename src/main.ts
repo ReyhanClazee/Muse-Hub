@@ -28,7 +28,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.39";
+const APP_VERSION = "0.9.40";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -160,6 +160,11 @@ const unknownSend = new Map<string, QueuedSend>();
 let lastStateVersion: number | null = null;
 const patchedMsgIds = new Map<string, Set<string>>(); // grup -> id pesan hasil patch
 let mentionOpenFor = "";                              // kunci chat yang daftar @-nya terbuka
+// 0.9.40 scroll chat: nempel bawah hanya bila user memang di bawah
+// (<=100px) atau baru kirim sendiri. Baca riwayat di atas tidak
+// ditarik pesan/stream baru; tombol "Pesan baru" yang mengantar turun.
+let chatStick = true; let chatNewBelow = false;
+let forceChatBottom = false; let lastChatKey = ""; let lastMsgSig = "";
 // form profil (tambah/edit)
 let formAvatar = ""; let formBg = ""; let formColor = "#3b3fd6";
 let formAnimal = ""; let formBgColor = "";
@@ -352,6 +357,11 @@ const ERR_MSG: Record<string, string> = {
   "MH-KUOTA-01": "Kuota belum bisa disinkronkan. Data terakhir tetap ditampilkan.",
   "MH-KUOTA-02": "Belum ada akun terhubung untuk disinkronkan kuotanya.",
   "MH-KUOTA-03": "Sinkronisasi kuota masih berjalan. Tunggu sebentar lalu coba lagi.",
+  "MH-KUOTA-04": "Sesi akun ditolak server saat mengambil kuota. Login lagi untuk menyinkronkan kuota.",
+  "MH-KUOTA-05": "Server menolak permintaan kuota. Coba sinkronkan lagi nanti.",
+  "MH-KUOTA-06": "Respons kuota dari server tidak terbaca. Data terakhir tetap ditampilkan.",
+  "MH-KUOTA-07": "Jaringan lambat atau terputus saat mengambil kuota. Periksa koneksi lalu coba lagi.",
+  "MH-KUOTA-08": "Cookie login akun belum terbaca, kuota belum bisa diambil. Buka chat akun lalu coba sinkronkan lagi.",
   "MH-LOGIN-01": "Jendela login Muse gagal dibuka tanpa keterangan dari backend. Tutup lalu buka lagi aplikasinya, lalu coba lagi.",
   "MH-LOGIN-02": "Jendela login Muse gagal dibuat di perangkat ini. Tutup lalu buka lagi aplikasinya, lalu coba lagi.",
   "MH-LOGIN-03": "Profil akun tidak terikat aman, login diblokir agar tidak tertukar akun. Tutup lalu buka lagi aplikasinya.",
@@ -1778,6 +1788,8 @@ const memberNames = (g: GroupChat): string[] =>
   g.members.map((m) => accountBy(m.uuid)).filter(Boolean)
     .flatMap((a) => [a!.alias, label(a!)]);
 
+const pesanBaruHtml = (): string => chatNewBelow
+  ? `<button class="pesan-baru" data-act="pesan-baru" aria-label="Pesan baru, turun ke bawah">Pesan baru \u2193</button>` : "";
 function chatPribadiHtml(uuid: string): string {
   const a = accountBy(uuid);
   if (!a) return page(`<div class="topbar">${backBtn("akun")}<span class="title">Chat</span></div>
@@ -1811,6 +1823,7 @@ function chatPribadiHtml(uuid: string): string {
           retryArg: uuid, chatKey, loginUuid: uuid })
         : emptyHtml("message", "Belum ada pesan", `Mulai obrolan dengan ${a.alias}.`)}
     </div>
+    ${pesanBaruHtml()}
     ${composerHtml(chatKey, "Tulis pesan...", "kirim-direct", uuid)}
     </div><aside class="chat-side desk-profile" aria-label="Panel akun">
       ${deskAvatarHtml(a, "desk-av-lg")}
@@ -1888,6 +1901,7 @@ function chatGrupHtml(id: string): string {
               retryArg: id, chatKey })
             : emptyHtml("message", "Belum ada pesan", "Kirim pesan pertama ke grup ini.")}
         </div>
+        ${pesanBaruHtml()}
         <div class="chat-controls">
           <div class="control-row" role="group" aria-label="Mode kerja grup">
             <span class="control-lbl">Mode</span>
@@ -2134,6 +2148,7 @@ function broadcastHtml(): string {
   const selectedN = [...broadcastSelected]
     .filter((u) => list.some((a) => a.uuid === u)).length;
   return page(`
+    ${pesanBaruHtml()}
     <h1 class="mob-only">Broadcast</h1>
     <p class="sub mob-only">Satu prompt ke beberapa akun, jawaban berdampingan.</p>
     <div class="desk-col">
@@ -2987,8 +3002,49 @@ function render(): void {
   const chatScroll = app.querySelector<HTMLElement>("#chat-scroll");
   const prevScrollTop = chatScroll?.scrollTop ?? 0;
   const prevWinScroll = window.scrollY;
-  const wasBottom = !chatScroll ||
-    chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 90;
+  // Scroller nyata desktop non-chat (.desk-scroll) + panel samping:
+  // dulu tidak dipulihkan, tiap render balik ke atas.
+  const deskScroll = app.querySelector<HTMLElement>(".desk-scroll");
+  const prevDeskTop = deskScroll?.scrollTop ?? 0;
+  const sideScroll = app.querySelector<HTMLElement>(".desk-side");
+  const prevSideTop = sideScroll?.scrollTop ?? 0;
+  const deskDistBottom = deskScroll
+    ? deskScroll.scrollHeight - deskScroll.scrollTop - deskScroll.clientHeight
+    : 0;
+  // Identitas chat saat ini; ganti akun/grup mulai di bawah.
+  const chatKeyNow = screen.name === "chatPribadi" ? `pribadi:${screen.uuid}`
+    : screen.name === "chatGrup" ? `grup:${screen.id}`
+    : screen.name === "broadcast" ? "broadcast" : "";
+  const chatChanged = !!chatKeyNow && chatKeyNow !== lastChatKey;
+  if (chatChanged) {
+    chatStick = screen.name !== "broadcast"; chatNewBelow = false;
+    lastMsgSig = "";
+  }
+  if (chatKeyNow) lastChatKey = chatKeyNow;
+  // Posisi user sebelum DOM diganti menentukan nempel/tidak, bukan
+  // tebakan sesudahnya. Ambang 100px dari bawah.
+  const wasBottom = forceChatBottom || chatChanged && chatStick ||
+    (chatScroll
+      ? chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight <= 100
+      : screen.name === "broadcast" && deskScroll ? deskDistBottom <= 100
+      : chatStick);
+  if (chatKeyNow && sameScreen) chatStick = wasBottom;
+  // Pesan/stream baru saat user membaca di atas: jangan tarik turun,
+  // tampilkan tombol Pesan baru. Tanda tangan = jumlah + pesan
+  // terakhir (id/status/panjang isi) chat yang sedang dibuka.
+  const grupIdNow = screen.name === "chatGrup" ? screen.id : "";
+  const sigMsgs = screen.name === "chatPribadi" ? directMsgs(screen.uuid)
+    : grupIdNow
+      ? groups().find((g) => g.id === grupIdNow)?.messages ?? []
+    : screen.name === "broadcast" && broadcastRun
+      ? broadcastRun.uuids.flatMap((u) => directMsgs(u).slice(-1)) : [];
+  const msgSig = chatKeyNow
+    ? `${sigMsgs.length}:${sigMsgs.map((m) =>
+        `${m.id}/${m.status}/${(m.content ?? "").length}`).join("|")}` : "";
+  if (chatKeyNow && sameScreen && !wasBottom && lastMsgSig &&
+      msgSig !== lastMsgSig) chatNewBelow = true;
+  if (wasBottom) chatNewBelow = false;
+  if (chatKeyNow) lastMsgSig = msgSig;
 
   let html: string;
   switch (screen.name) {
@@ -3025,17 +3081,37 @@ function render(): void {
     const el = app.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       `[data-keep="${CSS.escape(focusKey)}"]`);
     if (el) {
-      el.focus();
+      // preventScroll: fokus composer tidak boleh menggeser scroller.
+      el.focus({ preventScroll: true });
       if (selStart != null) { try { el.setSelectionRange(selStart, selStart); } catch { /* abaikan */ } }
     }
   }
   const cs = app.querySelector<HTMLElement>("#chat-scroll");
-  // Di bawah: ikuti pesan baru. Sedang membaca ke atas: posisi lama
-  // dipulihkan agar tidak lompat saat snapshot masuk.
-  if (cs) cs.scrollTop = wasBottom ? cs.scrollHeight : prevScrollTop;
-  // Layar non-chat yang sama dirender ulang (snapshot/toast): posisi
-  // scroll jendela dipertahankan, tidak lompat ke atas.
-  else if (sameScreen && prevWinScroll > 0) window.scrollTo(0, prevWinScroll);
+  const ds = app.querySelector<HTMLElement>(".desk-scroll");
+  const sd = app.querySelector<HTMLElement>(".desk-side");
+  if (sd && prevSideTop > 0) sd.scrollTop = prevSideTop;
+  // Pemulihan INSTAN (tanpa scroll-behavior smooth di CSS): elemen
+  // baru mulai di 0, animasi smooth dari atas yang diinterupsi
+  // render berikutnya adalah akar loncat ke chat pertama (0.9.39).
+  if (cs) {
+    cs.scrollTop = wasBottom ? cs.scrollHeight : prevScrollTop;
+    if (wasBottom) requestAnimationFrame(() => {
+      if (cs.isConnected && chatStick) cs.scrollTop = cs.scrollHeight;
+    });
+  } else if (ds && screen.name === "broadcast" &&
+      (forceChatBottom || (sameScreen && wasBottom))) {
+    ds.scrollTop = ds.scrollHeight;
+    requestAnimationFrame(() => {
+      if (ds.isConnected && chatStick) ds.scrollTop = ds.scrollHeight;
+    });
+  } else if (ds && sameScreen && prevDeskTop > 0) {
+    // Layar non-chat sama dirender ulang (snapshot/klik/refresh):
+    // posisi .desk-scroll dipertahankan, tidak lompat ke atas.
+    ds.scrollTop = prevDeskTop;
+  } else if (sameScreen && prevWinScroll > 0) {
+    window.scrollTo(0, prevWinScroll);
+  }
+  forceChatBottom = false;
 }
 
 /* ---------- snapshot masuk ---------- */
@@ -3045,6 +3121,22 @@ function scheduleRender(): void {
   renderQueued = true;
   requestAnimationFrame(() => { renderQueued = false; render(); });
 }
+// User scroll manual: perbarui nempel-bawah. Sampai di bawah =
+// tombol Pesan baru hilang (dihapus langsung, tanpa render penuh).
+document.addEventListener("scroll", (e) => {
+  const el = e.target as HTMLElement;
+  const isChat = el.id === "chat-scroll";
+  const isBroadcast = screen.name === "broadcast" &&
+    el.classList?.contains("desk-scroll");
+  if (!isChat && !isBroadcast) return;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  chatStick = dist <= 100;
+  if (chatStick && chatNewBelow) {
+    chatNewBelow = false;
+    app.querySelector(".pesan-baru")?.remove();
+    lastHtml = "";
+  }
+}, true);
 // Bukti kirim timeout sudah diterima backend (isUnknownProven):
 // grup = pesan ber-id clientMsgId; pribadi hanya remoteId
 // "client:<clientMsgId>:…" — kesamaan isi bukan bukti.
@@ -3105,6 +3197,10 @@ function applySnapshot(next: Snapshot): boolean {
         // disembunyikan backend (mode native).
         screen = { name: "chatPribadi", uuid: a.uuid };
       }
+      // 0.9.40: login baru terbukti + kuota belum diketahui =
+      // sinkron kuota senyap sekali, tidak menunggu sinkron manual.
+      if (a.quotaPercent == null && !isBusy("kuota"))
+        void syncQuota(true);
     }
     prevAuth.set(a.uuid, a.authState);
   }
@@ -3423,6 +3519,9 @@ async function sendChat(kind: "direct" | "grup", id: string,
     sub = { fingerprint, id: crypto.randomUUID() };
     pendingSubmission.set(chatKey, sub);
   }
+  // Kirim sendiri selalu turun ke pesan terakhir, walau sedang
+  // membaca riwayat di atas.
+  forceChatBottom = true; chatStick = true; chatNewBelow = false;
   const item: QueuedSend = {
     kind, id, raw, text, atts, target, subId: sub.id, fingerprint,
     gen: draftGen.get(chatKey) ?? 0, mode, queued: false,
@@ -3608,6 +3707,10 @@ document.addEventListener("input", (e) => {
 
 async function handle(act: string, arg: string, el: HTMLElement): Promise<void> {
   switch (act) {
+    case "pesan-baru": {
+      forceChatBottom = true; chatStick = true; chatNewBelow = false;
+      render(); return;
+    }
     case "toggle-side":
       sideTutup = !sideTutup;
       localStorage.setItem("mh-panel-akun-tutup", sideTutup ? "1" : "0");
@@ -3660,6 +3763,7 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       if (!prompt) { toast("Prompt broadcast wajib diisi."); return; }
       broadcastRun = { at: Date.now(), uuids, prompt, base: Object.fromEntries(
         uuids.map((u) => [u, directMsgs(u).at(-1)?.id ?? ""])) };
+      forceChatBottom = true; chatStick = true; chatNewBelow = false;
       render();
       const results = await withBusy("Mengirim broadcast…", () =>
         Promise.all(uuids.map((u) => sendChat("direct", u,

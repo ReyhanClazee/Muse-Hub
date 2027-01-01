@@ -412,7 +412,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.39"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.40"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -763,3 +763,23 @@ assert.match(mainSrc, /expiryLabel\(a\.expiresAt/);
 assert.match(cssSrc, /\.sec-steps/);
 
 console.log("test-chat-logic: semua lolos");
+
+// 0.9.40: scroll tidak loncat (restore instan, stick 100px, tombol
+// Pesan baru, desk-scroll dipulihkan), glass transparan, kuota
+// berkode spesifik (bukan fetch_failed mentah).
+assert.doesNotMatch(cssSrc, /\.chat-scroll\{scroll-behavior:smooth/);
+assert.doesNotMatch(cssSrc, /\.desk-scroll,\.chat-scroll[^}]*scroll-behavior:smooth/);
+for (const label of ["chatStick", "chatNewBelow", "forceChatBottom",
+  "pesan-baru", "Pesan baru", "preventScroll: true",
+  "prevDeskTop", "MH-KUOTA-04", "MH-KUOTA-08"])
+  assert.ok(mainSrc.includes(label), label);
+assert.match(cssSrc, /--glass:rgba\(255,255,255,\.34\)/);
+assert.match(cssSrc, /backdrop-filter:blur\(18px\) saturate\(180%\)/);
+assert.match(cssSrc, /prefers-reduced-transparency/);
+const protoSrc = readFileSync("src-tauri/src/protocol_muse.rs", "utf8");
+for (const label of ["MH-KUOTA-04", "MH-KUOTA-05", "MH-KUOTA-06", "MH-KUOTA-07"])
+  assert.ok(protoSrc.includes(label), label);
+const directSrc = readFileSync(
+  "src-tauri/src/session_manager/direct_chat.rs", "utf8");
+assert.doesNotMatch(directSrc, /"fetch_failed"/);
+assert.ok(directSrc.includes("sesi ditolak server, login lagi (MH-KUOTA-04)"));

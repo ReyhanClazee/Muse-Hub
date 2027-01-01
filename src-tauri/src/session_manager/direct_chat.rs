@@ -332,10 +332,26 @@ impl SessionManager {
       }
     }
     if allow_cold_spawn && !failures.is_empty() {
+      // 0.9.40: alasan diterjemahkan + berkode, bukan fetch_failed mentah.
+      let human = |f: &str| -> String {
+        let (alias, reason) = f.rsplit_once('=').unwrap_or((f, ""));
+        let why = match reason {
+          "no_cookie" => "cookie login belum terbaca (MH-KUOTA-08)",
+          "not_authenticated" => "akun belum login (MH-KUOTA-04)",
+          "invalid_data" => "respons kuota tidak terbaca (MH-KUOTA-06)",
+          "timeout" => "jaringan lambat/terputus (MH-KUOTA-07)",
+          "MH-KUOTA-04" => "sesi ditolak server, login lagi (MH-KUOTA-04)",
+          "MH-KUOTA-05" => "server menolak permintaan kuota (MH-KUOTA-05)",
+          "MH-KUOTA-06" => "respons kuota tidak terbaca (MH-KUOTA-06)",
+          "MH-KUOTA-07" => "jaringan lambat/terputus (MH-KUOTA-07)",
+          _ => "kuota belum bisa disinkronkan (MH-KUOTA-01)",
+        };
+        format!("{alias}: {why}")
+      };
       let mut locked = self.inner.lock().await;
       locked.notice = Some(format!(
         "Kuota sebagian akun gagal disinkronkan: {}",
-        failures.join(", ")
+        failures.iter().map(|f| human(f)).collect::<Vec<_>>().join("; ")
       ));
       any_changed = true;
     }
@@ -2395,7 +2411,8 @@ impl SessionManager {
   }
 
   /// (berhasil, berubah, alasan berkode tanpa secret):
-  /// ok/no_cookie/not_authenticated/fetch_failed/invalid_data.
+  /// ok/no_cookie/not_authenticated/invalid_data/MH-KUOTA-0x.
+  /// 0.9.40: fetch_failed generik dihapus, kode spesifik diteruskan.
   /// Cookie hasil export vault dipakai apa adanya sebagai header.
   async fn refresh_account_quota_only_inner(
     self: &Arc<Self>,
@@ -2433,7 +2450,18 @@ impl SessionManager {
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
         return (false, false, "not_authenticated");
       }
-      _ => return (false, false, "fetch_failed"),
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(code) => {
+        // Kode spesifik dari jalur fetch (MH-KUOTA-04..07).
+        let reason: &'static str = match code.as_str() {
+          "MH-KUOTA-04" => "MH-KUOTA-04",
+          "MH-KUOTA-05" => "MH-KUOTA-05",
+          "MH-KUOTA-06" => "MH-KUOTA-06",
+          "MH-KUOTA-07" => "MH-KUOTA-07",
+          _ => "MH-KUOTA-01",
+        };
+        return (false, false, reason);
+      }
+      _ => return (false, false, "MH-KUOTA-01"),
     };
     let valid = crate::quota_sync::quota_incoming_valid(&crate::quota_sync::QuotaIncoming {
       text: qt.clone(),

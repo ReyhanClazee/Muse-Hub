@@ -444,10 +444,12 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     .or_else(|| u.get("quota_status"))
     .and_then(|v| v.as_str())
     .unwrap_or("");
-  let raw_pct = u
-    .get("percentUsed")
-    .or_else(|| u.get("percent_used"))
-    .and_then(|v| v.as_f64());
+  // 0.9.40: persen boleh datang sebagai string angka; as_f64 saja
+  // membuangnya jadi "belum diketahui" walau server memberi persen.
+  let num = |v: Option<&Value>| -> Option<f64> {
+    v.and_then(|x| x.as_f64().or_else(|| x.as_str()?.trim().parse().ok()))
+  };
+  let raw_pct = num(u.get("percentUsed").or_else(|| u.get("percent_used")));
   let plan_used_percent = if state_str != "UNLIMITED" {
     if let Some(p) = raw_pct.filter(|p| p.is_finite()) {
       Some(p.round().clamp(0.0, 100.0) as u8)
@@ -460,10 +462,7 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     None
   };
 
-  let resets_at = u
-    .get("resetsAt")
-    .or_else(|| u.get("resets_at"))
-    .and_then(|v| v.as_f64())
+  let resets_at = num(u.get("resetsAt").or_else(|| u.get("resets_at")))
     .filter(|ts| ts.is_finite() && *ts > 0.0);
   let server_label = s
     .get("usageRowValueLabel")
@@ -535,14 +534,8 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     .map(str::trim)
     .filter(|t| !t.is_empty())
     .map(ToString::to_string);
-  let topup_bal = s
-    .get("topupBalance")
-    .or_else(|| s.get("topup_balance"))
-    .and_then(|v| v.as_f64());
-  let topup_tot = s
-    .get("topupTotal")
-    .or_else(|| s.get("topup_total"))
-    .and_then(|v| v.as_f64());
+  let topup_bal = num(s.get("topupBalance").or_else(|| s.get("topup_balance")));
+  let topup_tot = num(s.get("topupTotal").or_else(|| s.get("topup_total")));
 
   let (extra_label, extra_value, extra_subtext, extra_used_percent) =
     if topup_val.is_some() || topup_tot.is_some_and(|t| t > 0.0) {
@@ -606,6 +599,13 @@ fn find_muse_sub_in_value(val: &Value, depth: u8) -> Option<(Option<String>, Opt
 }
 
 fn parse_muse_subscription_response(body: &str) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
+  // 0.9.40: coba body utuh dulu (JSON polos multi-baris), lalu
+  // per baris RSC, terakhir bentuk ter-escape (\"percentUsed\":…).
+  if let Ok(val) = serde_json::from_str::<Value>(body.trim()) {
+    if let Some(found) = find_muse_sub_in_value(&val, 0) {
+      return Some(found);
+    }
+  }
   for line in body.lines() {
     let trimmed = line.trim();
     let Some(start) = trimmed.find(['{', '[']) else {
@@ -615,6 +615,12 @@ fn parse_muse_subscription_response(body: &str) -> Option<(Option<String>, Optio
       if let Some(found) = find_muse_sub_in_value(&val, 0) {
         return Some(found);
       }
+    }
+  }
+  if body.contains("\\\"percentUsed\\\"") || body.contains("\\\"usage\\\"") {
+    let unescaped = body.replace("\\\"", "\"");
+    if unescaped != body {
+      return parse_muse_subscription_response(&unescaped);
     }
   }
   None
@@ -681,11 +687,15 @@ async fn discover_muse_sub_action_id(
   None
 }
 
+/// 0.9.40: kegagalan kuota berkode spesifik, bukan None diam yang
+/// jadi "fetch_failed" mentah di UI. MH-KUOTA-04 sesi ditolak
+/// (401/403), -05 server menolak (HTTP lain), -06 respons tidak
+/// terbaca, -07 jaringan/timeout.
 async fn post_muse_sub_action(
   client: &reqwest::Client,
   cookie_header: &str,
   action_id: &str,
-) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
+) -> Result<(Option<String>, Option<u8>, QuotaDetail), &'static str> {
   let mut h = muse_headers(cookie_header);
   h.insert(
     reqwest::header::ACCEPT,
@@ -704,12 +714,16 @@ async fn post_muse_sub_action(
     .body("[{\"includeAgreement\":true}]")
     .send()
     .await
-    .ok()?;
-  if !resp.status().is_success() {
-    return None;
+    .map_err(|_| "MH-KUOTA-07")?;
+  let status = resp.status().as_u16();
+  if status == 401 || status == 403 {
+    return Err("MH-KUOTA-04");
   }
-  let body = resp.text().await.ok()?;
-  parse_muse_subscription_response(&body)
+  if !resp.status().is_success() {
+    return Err("MH-KUOTA-05");
+  }
+  let body = resp.text().await.map_err(|_| "MH-KUOTA-07")?;
+  parse_muse_subscription_response(&body).ok_or("MH-KUOTA-06")
 }
 
 pub async fn fetch_account_status(
@@ -729,14 +743,17 @@ pub async fn fetch_account_status(
   // tidak menelan discovery di tengah jalan: post 8s, discovery 8s,
   // retry post sekali 8s. Id hasil discovery dipersist (cache proses)
   // segera sebelum retry, dipakai akun berikutnya.
-  let mut parsed = tokio::time::timeout(
+  let mut parsed = match tokio::time::timeout(
     Duration::from_secs(8),
     post_muse_sub_action(&client, cookie_header, &action_id),
   )
   .await
-  .ok()
-  .flatten();
-  if parsed.is_none() {
+  {
+    Ok(r) => r,
+    Err(_) => Err("MH-KUOTA-07"),
+  };
+  // Sesi ditolak: discovery dengan cookie sama tidak akan menolong.
+  if parsed.is_err() && parsed != Err("MH-KUOTA-04") {
     let discovered = tokio::time::timeout(
       Duration::from_secs(8),
       discover_muse_sub_action_id(&client, cookie_header),
@@ -748,27 +765,29 @@ pub async fn fetch_account_status(
       if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
         *g = Some(fresh_id.clone());
       }
-      parsed = tokio::time::timeout(
+      parsed = match tokio::time::timeout(
         Duration::from_secs(8),
         post_muse_sub_action(&client, cookie_header, &fresh_id),
       )
       .await
-      .ok()
-      .flatten();
+      {
+        Ok(r) => r,
+        Err(_) => Err("MH-KUOTA-07"),
+      };
     }
   }
 
   // Respons kosong/tidak terparse adalah kegagalan sinkron, bukan
   // sukses dengan data kosong: pemanggil mempertahankan data terakhir.
   match parsed {
-    Some((quota_text, quota_percent, quota_detail)) => {
+    Ok((quota_text, quota_percent, quota_detail)) => {
       ProtocolOutcome::Ok(MuseAccountStatus {
         quota_text,
         quota_percent,
         quota_detail: Some(quota_detail),
       })
     }
-    None => ProtocolOutcome::FallbackWebView("MH-KUOTA-01".to_string()),
+    Err(code) => ProtocolOutcome::FallbackWebView(code.to_string()),
   }
 }
 
@@ -11744,6 +11763,14 @@ mod tests {
       extract_muse_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),
       Some("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63")
     );
+    // 0.9.40: persen string + JSON polos multi-baris + ter-escape.
+    let plain = "{\n  \"subscription\": {\"usage\": {\"state\": \"ACTIVE\", \"percentUsed\": \"25.6\", \"quotaStatus\": \"NORMAL\"}}\n}";
+    let (_, rem2, _) = parse_muse_subscription_response(plain).expect("json polos");
+    assert_eq!(rem2, Some(74));
+    let escaped = "1:\"{\\\"subscription\\\":{\\\"usage\\\":{\\\"state\\\":\\\"ACTIVE\\\",\\\"percentUsed\\\":10}}}\"";
+    let (_, rem3, _) = parse_muse_subscription_response(escaped).expect("ter-escape");
+    assert_eq!(rem3, Some(90));
+    assert!(parse_muse_subscription_response("<html>login</html>").is_none());
   }
 
   #[test]
