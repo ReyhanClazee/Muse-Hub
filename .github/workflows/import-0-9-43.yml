@@ -35,7 +35,7 @@ jobs:
           grep -q '0.9.43' README.md
           test -d docs
           test -f .github/workflows/muse-hub-build-windows.yml
-          test -f .github/workflows/build-android.yml
+          test -f .github/workflows/build-apk.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
