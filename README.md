@@ -139,3 +139,7 @@ dilisensikan di bawah **Apache License 2.0**. Teks lisensi lengkap ada di
 [NOTICE](NOTICE). Nama, logo, dan sponsor penulis asli tidak dipakai.
 
 Muse Hub bukan produk resmi Meta dan tidak berafiliasi dengan Meta.
+
+## Windows (0.9.39)
+
+Pre-release v0.9.39 menyediakan installer Windows (NSIS) dan source code. Chat bawaan dan probe telah diperbaiki pada versi ini. Installer belum code-signed, sehingga Windows SmartScreen dapat menampilkan peringatan. Runtime belum terbukti, termasuk untuk akun cadangan; gunakan sebagai pre-release untuk pengujian, bukan rilis stabil.
