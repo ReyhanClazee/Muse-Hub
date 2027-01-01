@@ -130,6 +130,10 @@ impl SessionManager {
         .unwrap_or_else(|| "待登录账号".to_string())
     };
     if switch_and_sync {
+      {
+        let mut locked = self.inner.lock().await;
+        locked.login_view_key = Some(created_key.clone());
+      }
       let snap = self.switch_account_internal(app, created_key.clone(), false).await?;
       Ok((Some(snap), created_key, resolved_alias, false))
     } else {

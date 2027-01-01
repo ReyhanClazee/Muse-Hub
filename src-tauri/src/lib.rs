@@ -1141,6 +1141,21 @@ async fn switch_account(
   mgr.switch_account(&app, &provider_id, &uuid).await
 }
 
+/// 0.9.43: sembunyikan webview login tanpa logout/hapus sesi.
+/// Frontend memanggilnya saat pindah halaman / tombol Tutup.
+#[tauri::command]
+async fn hide_login_view(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  mgr.ensure_unlocked()?;
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以隐藏登录窗口".to_string());
+  }
+  mgr.hide_login_view(&app).await
+}
+
 #[tauri::command]
 async fn set_modal_active(
   app: AppHandle,
@@ -2871,6 +2886,7 @@ pub fn run() {
       convert_heic_to_jpeg,
       pick_local_attachment_files,
       switch_account,
+      hide_login_view,
       set_modal_active,
       focus_manager_webview,
       open_muse_network_url,

@@ -62,6 +62,19 @@ export function groupMemberEligible(
   return authState === "unknown" && !hasPageError;
 }
 
+// 0.9.43: bar Tutup/Kembali webview login tampil hanya bila login
+// view akun itu memang dibuka user dan webview-nya foreground.
+// Akun Terhubung mode chat bawaan (lightweight) webview-nya
+// disembunyikan backend, jadi bar tidak tampil; Buka Muse
+// (lightweight=false) tetap foreground dan butuh tombol Tutup.
+export function loginViewBarVisible(
+  loginUuid: string, authState: string | undefined,
+  lightweightChat: boolean | undefined,
+): boolean {
+  if (!loginUuid) return false;
+  return !(authState === "authenticated" && lightweightChat !== false);
+}
+
 // Keterangan mode grup persis bahasa Reyhan (0.9.42), satu sumber
 // untuk panel mode, hint chat, dan form buat grup.
 export const GROUP_MODE_DESC: Record<string, string> = {

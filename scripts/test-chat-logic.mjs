@@ -21,7 +21,7 @@ import {
   filterPalette, paletteNextIndex, backupDue, backupAutoLabel,
   secEpochMs, expiryLabel, extensionConnLabel, pairingCodeError,
   normalizePairingRequests, normalizeRemoteSessions, normalizePairingCode,
-  groupMemberEligible, GROUP_MODE_DESC,
+  groupMemberEligible, GROUP_MODE_DESC, loginViewBarVisible,
 } from "../src/chat_logic.ts";
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "../src/skill_catalog.ts";
@@ -413,7 +413,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.42"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.43"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -856,3 +856,32 @@ assert.match(cssSrc, /content-visibility:auto/);
 assert.match(cssSrc, /\.desk-profile\.grup-panel\{width:268px/);
 assert.match(cssSrc, /\.detail-akun \.profile-head,\.detail-akun \.card\{backdrop-filter:none/);
 console.log("test-chat-logic 0.9.42: semua lolos");
+
+// 0.9.43: webview login buka-tutup. Bar Tutup hanya saat login
+// view dibuka; Terhubung chat bawaan tidak; Buka Muse tetap.
+assert.equal(loginViewBarVisible("", "logged_out", true), false);
+assert.equal(loginViewBarVisible("uji-3", "logged_out", true), true);
+assert.equal(loginViewBarVisible("uji-3", "unknown", true), true);
+assert.equal(loginViewBarVisible("uji-1", "authenticated", true), false);
+assert.equal(loginViewBarVisible("uji-1", "authenticated", undefined), false);
+assert.equal(loginViewBarVisible("uji-1", "authenticated", false), true);
+for (const label of ["hide_login_view", "tutup-login", "Tutup / Kembali",
+  "loginViewAccount", "syncDesktopLayout", "set_desktop_left_pane_width",
+  "Buat dulu akun", "browser biasa", "You can",
+  "Sinkronkan kuota"])
+  assert.ok(mainSrc.includes(label), label);
+const lifecycleSrc = readFileSync(
+  "src-tauri/src/session_manager/webview_lifecycle.rs", "utf8");
+const modSrc = readFileSync("src-tauri/src/session_manager/mod.rs", "utf8");
+assert.ok(lifecycleSrc.includes("pub async fn hide_login_view"));
+assert.ok(lifecycleSrc.includes("locked.login_view_key = Some(key.clone())"));
+assert.ok(modSrc.includes("login_view_foreground"));
+assert.ok(modSrc.includes("pub login_view_account"));
+// hide tidak boleh menutup webview/logout: badan fungsi tanpa close.
+const hideBody = lifecycleSrc.slice(
+  lifecycleSrc.indexOf("pub async fn hide_login_view"),
+  lifecycleSrc.indexOf("pub async fn set_modal_active"));
+assert.doesNotMatch(hideBody, /\.close\(\)|clear_account|logout/i);
+assert.match(cssSrc, /\.login-bar\{display:flex/);
+assert.match(cssSrc, /\.desk-main \.login-bar\{/);
+console.log("test-chat-logic 0.9.43: semua lolos");

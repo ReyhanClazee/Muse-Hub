@@ -1101,3 +1101,17 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
   .chat-controls{gap:9px;padding:9px 12px 2px}
   .control-hint{font-size:13px;line-height:1.5}
 }
+
+/* ---------- 0.9.43 bar login buka-tutup ----------
+   Di chrome Muse Hub di luar rect webview akun (rect disinkronkan
+   ke bawah bar ini): tombol Tutup/Kembali selalu terlihat dan
+   tidak tertutup webview. Glass + UI kecil dipertahankan. */
+.login-bar{display:flex;align-items:center;gap:10px;padding:8px 12px;
+  margin:0 0 10px;border:1px solid var(--glass-border);border-radius:14px;
+  background:var(--glass);box-shadow:var(--card-shadow);font-size:13px}
+.login-bar .grow{min-width:0}
+.login-bar .desk-m{display:block;margin-top:2px}
+.login-bar .login-close{flex:none;font-weight:650;min-height:40px}
+.desk-main .login-bar{margin:0;border:0;border-bottom:1px solid var(--line);
+  border-radius:0;box-shadow:none;flex:none}
+@media (prefers-reduced-motion: reduce){.login-bar{transition:none}}

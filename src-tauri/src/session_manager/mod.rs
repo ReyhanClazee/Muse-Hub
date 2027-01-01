@@ -88,6 +88,11 @@ pub struct ManagerSnapshot {
   pub selected_provider_id: ProviderId,
   pub active_account: Option<AccountKey>,
   pub switching_account: Option<AccountKey>,
+  /// 0.9.43: akun yang webview loginnya SEDANG dibuka user secara
+  /// eksplisit (Login lagi/Buka Muse). Hanya akun ini yang boleh
+  /// tampil foreground; None = tidak ada webview login menutupi UI.
+  #[serde(default)]
+  pub login_view_account: Option<AccountKey>,
   pub warm_accounts: Vec<AccountKey>,
   pub last_committed: Option<AccountKey>,
   pub pending_cleanup: Vec<AccountKey>,
@@ -396,6 +401,12 @@ pub(crate) struct InnerState {
   conflicts: Vec<ConflictItem>,
   selected_provider_id: ProviderId,
   active_slot: Option<ActiveSessionSlot>,
+  /// 0.9.43 akar bug webview login menempel: active_slot committed
+  /// saja tidak cukup untuk tampil. Webview akun hanya foreground
+  /// bila user eksplisit membuka login akun itu (login_view_key)
+  /// dan belum pindah halaman/menutupnya. Internal switch untuk
+  /// chat/grup/kuota/cold-start tidak mengisi ini.
+  login_view_key: Option<AccountKey>,
   last_active_per_provider: HashMap<ProviderId, AccountKey>,
   #[cfg(desktop)]
   warm_pool: HashMap<AccountKey, WarmDesktopEntry>,
@@ -1138,6 +1149,18 @@ impl SessionManager {
       selected_provider_id: locked.selected_provider_id.clone(),
       active_account: if app_locked { None } else { active_account },
       switching_account: if app_locked { None } else { switching_account },
+      login_view_account: if app_locked {
+        None
+      } else {
+        // Akun terhapus/logout bersih tidak menyisakan login view yatim.
+        locked.login_view_key.clone().filter(|k| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .any(|a| a.provider_id == k.provider_id && a.uuid == k.uuid)
+        })
+      },
       warm_accounts: if app_locked { Vec::new() } else { warm_accounts },
       last_committed: if app_locked { None } else { locked.store.last_committed.clone() },
       pending_cleanup: if app_locked { Vec::new() } else { locked.store.pending_cleanup.clone() },
@@ -1247,6 +1270,7 @@ impl SessionManager {
         conflicts: loaded.conflicts,
         selected_provider_id: initial_provider,
         active_slot: None,
+        login_view_key: None,
         last_active_per_provider: HashMap::new(),
         #[cfg(desktop)]
         warm_pool: HashMap::new(),
@@ -3394,6 +3418,12 @@ impl SessionManager {
 
   async fn hide_foreground_slot(&self, app: &AppHandle, next_seq: u64, locked: &mut InnerState) {
     self.active_view_id.store(0, Ordering::SeqCst);
+    if locked.login_view_key.is_some()
+      && locked.active_slot.as_ref().map(|s| &s.account_key)
+        == locked.login_view_key.as_ref()
+    {
+      locked.login_view_key = None;
+    }
     if let Some(old_slot) = locked.active_slot.take() {
       #[cfg(desktop)]
       {
@@ -3520,6 +3550,19 @@ impl SessionManager {
     entry.probe_notify.notify_one();
   }
 
+  /// 0.9.43: webview akun foreground hanya bila committed, bukan
+  /// chat bawaan native, DAN login view akun itu dibuka eksplisit
+  /// user. Pindah halaman/tutup manual mengosongkan login_view_key
+  /// sehingga webview tersembunyi tanpa logout/hapus sesi.
+  pub(super) fn login_view_foreground(
+    login_view_key: Option<&AccountKey>,
+    slot_key: &AccountKey,
+    committed: bool,
+    native_stage: bool,
+  ) -> bool {
+    committed && !native_stage && login_view_key == Some(slot_key)
+  }
+
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
     let Some(main_win) = app.get_window("main") else {
@@ -3579,7 +3622,12 @@ impl SessionManager {
           .find(|a| a.provider_id == slot.account_key.provider_id && a.uuid == slot.account_key.uuid)
           .is_some_and(Self::uses_native_direct_stage);
       let hiding_browser_wait = hiding_native_stage;
-      if slot.committed && !hiding_browser_wait {
+      if Self::login_view_foreground(
+        locked.login_view_key.as_ref(),
+        &slot.account_key,
+        slot.committed,
+        hiding_browser_wait,
+      ) {
         locked
           .warm_pool
           .get(&slot.account_key)
@@ -3590,7 +3638,9 @@ impl SessionManager {
     });
 
     let active_loading_label = locked.active_slot.as_ref().and_then(|slot| {
-      if !slot.committed {
+      if !slot.committed
+        && locked.login_view_key.as_ref() == Some(&slot.account_key)
+      {
         locked
           .warm_pool
           .get(&slot.account_key)

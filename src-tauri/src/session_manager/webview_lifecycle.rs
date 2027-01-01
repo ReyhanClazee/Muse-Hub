@@ -142,6 +142,27 @@ impl SessionManager {
     Ok(())
   }
 
+  /// 0.9.43: tutup/sembunyikan webview login TANPA logout, tanpa
+  /// menutup webview, tanpa menghapus sesi/profile/progres login.
+  /// Warm pool tetap hidup; Login lagi (switch_account) menampilkan
+  /// lagi webview yang sama. Dipanggil frontend saat pindah
+  /// halaman, pilih akun lain, buka sheet/palet, atau tombol
+  /// Tutup/Kembali. Extra webview ikut diblokir agar tidak ada
+  /// foreground yatim menutupi UI native dalam state apa pun.
+  pub async fn hide_login_view(
+    &self,
+    app: &AppHandle,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    locked.login_view_key = None;
+    locked.desktop_extra_blocked = true;
+    #[cfg(desktop)]
+    Self::apply_desktop_layout_locked(app, &locked);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub async fn set_modal_active(
     &self,
     app: &AppHandle,
@@ -512,7 +533,24 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey { provider_id, uuid };
-    let snap = self.switch_account_internal(app, key.clone(), false).await?;
+    {
+      // 0.9.43: switch eksplisit user (Login lagi/Buka Muse/hotkey)
+      // adalah satu-satunya pembuka foreground webview akun.
+      let mut locked = self.inner.lock().await;
+      locked.login_view_key = Some(key.clone());
+    }
+    let snap = match self.switch_account_internal(app, key.clone(), false).await {
+      Ok(snap) => snap,
+      Err(err) => {
+        let mut locked = self.inner.lock().await;
+        if locked.login_view_key.as_ref() == Some(&key) {
+          locked.login_view_key = None;
+        }
+        #[cfg(desktop)]
+        Self::apply_desktop_layout_locked(app, &locked);
+        return Err(err);
+      }
+    };
     // Status eksplisit: hanya active_account (committed+ditampilkan)
     // yang boleh dianggap jendela terbuka; switching = masih memuat.
     #[cfg(desktop)]
@@ -585,6 +623,10 @@ impl SessionManager {
     {
       let mut locked = self.inner.lock().await;
       locked.pending_open_urls.insert(key.clone(), parsed.to_string());
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      locked.login_view_key = Some(key.clone());
     }
     let snap = self.switch_account_internal(app, key.clone(), false).await?;
     #[cfg(desktop)]

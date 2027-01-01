@@ -2701,3 +2701,29 @@
     assert!(!cookie_dir.join("Cookies").exists());
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  #[test]
+  fn login_view_foreground_hanya_saat_dibuka_eksplisit() {
+    // 0.9.43 skenario Reyhan: Ayam belum login dibuka, lalu pindah
+    // Beranda/Grup/Chat Test (login_view dikosongkan frontend) ->
+    // webview tidak foreground lagi; buka lagi -> foreground.
+    let ayam = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-0000000000a1".to_string(),
+    };
+    let test = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-0000000000a2".to_string(),
+    };
+    assert!(SessionManager::login_view_foreground(
+      Some(&ayam), &ayam, true, false));
+    assert!(!SessionManager::login_view_foreground(
+      None, &ayam, true, false));
+    assert!(!SessionManager::login_view_foreground(
+      Some(&test), &ayam, true, false));
+    assert!(!SessionManager::login_view_foreground(
+      Some(&ayam), &ayam, false, false));
+    // Terhubung chat bawaan: webview tetap tersembunyi.
+    assert!(!SessionManager::login_view_foreground(
+      Some(&ayam), &ayam, true, true));
+  }

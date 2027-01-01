@@ -5,7 +5,7 @@ import "./styles.css";
 import { ico, type IconName } from "./icons";
 import {
   accountLabel, errorCode as chatErrorCode, errorText, quotaSyncMessage,
-  quotaErrorLabel, groupMemberEligible, GROUP_MODE_DESC,
+  quotaErrorLabel, groupMemberEligible, GROUP_MODE_DESC, loginViewBarVisible,
   clampPercent, tickState, workingLabel, roundProgress,
   ALL_TARGET, AUTO_TARGET, groupTargetPayload, workflowLabel, attachmentError,
   MAX_ATTACHMENTS, modeHint, findKnownMention, stripKnownMentions,
@@ -29,7 +29,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.42";
+const APP_VERSION = "0.9.43";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -49,7 +49,7 @@ interface Account {
   profileAvatarUrl?: string | null; backgroundUrl?: string | null; avatarUrl?: string | null;
   avatarChoice?: string | null; // pilihan user per akun: "muse"|hewan; kosong = Muse standar
   quotaText?: string | null; quotaPercent?: number | null; quotaDetail?: QuotaDetail | null;
-  quotaSyncedAtMs?: number | null;
+  quotaSyncedAtMs?: number | null; lightweightChat?: boolean;
   authState: "unknown" | "authenticated" | "logged_out"; createdAtMs?: number;
 }
 interface ApprovalOption { label: string; decision: string; destructive?: boolean }
@@ -84,6 +84,9 @@ interface Snapshot {
   // Status eksplisit backend: activeAccount = webview committed +
   // ditampilkan; switchingAccount = masih memuat, belum tampil.
   switchingAccount?: { providerId: string; uuid: string } | null;
+  // 0.9.43: akun yang webview loginnya dibuka eksplisit user dan
+  // boleh foreground; null = tidak ada webview menutupi UI native.
+  loginViewAccount?: { providerId: string; uuid: string } | null;
   settings?: { replyNotificationEnabled?: boolean; replySoundEnabled?: boolean;
     autoApprove?: boolean } | null;
   notice?: string | null;
@@ -506,10 +509,12 @@ async function openLogin(uuid: string): Promise<boolean> {
       pendingLoginUuid = "";
       screen = { name: "chatPribadi", uuid };
       toast("Terhubung — chat bawaan Muse Hub terbuka.");
-    } else if (!loginErrors.has(uuid)) {
+    } else if (!loginErrors.has(uuid) && pendingLoginUuid === uuid) {
+      // User belum pindah halaman/menutup selama webview memuat.
+      pendingLoginUuid = "";
       toast(wasLoggedOut
         ? "Selesaikan login Muse di jendela yang terbuka."
-        : "Jendela Muse terbuka.");
+        : "Jendela Muse terbuka. Tutup lewat tombol Tutup / Kembali.");
     }
     render();
     return true;
@@ -531,6 +536,72 @@ function loginErrorHtml(uuid: string): string {
       ${busy ? "disabled" : ""} aria-busy="${busy}">${busy
         ? esc(busyText(`akun:${uuid}`)) : "Coba lagi"}</button></div>`;
 }
+
+/* ---------- 0.9.43 webview login buka-tutup ----------
+   Akar bug: navigasi UI manager tidak pernah memberi tahu backend,
+   jadi webview login akun belum-login tetap foreground menutupi
+   area utama saat pindah Beranda/Grup/Chat akun lain. Sekarang:
+   - backend hanya menampilkan webview akun yang login view-nya
+     dibuka eksplisit (switch_account) dan belum ditutup;
+   - go() (semua pindah halaman), sheet/palet, dan tombol
+     Tutup/Kembali memanggil hide_login_view: webview disembunyikan
+     tanpa logout, tanpa menutup webview, sesi/progres login utuh;
+   - Login lagi menampilkan lagi webview yang sama (warm pool);
+   - bar Tutup ada di chrome Muse Hub di LUAR rect webview dan
+     rect webview disinkronkan ke area di bawah bar, jadi tombol
+     selalu terlihat dan tidak tertutup webview. */
+const loginViewUuid = (): string =>
+  snap?.loginViewAccount?.uuid || pendingLoginUuid || "";
+function hideLoginView(): void {
+  if (!snap?.loginViewAccount && !pendingLoginUuid) return;
+  pendingLoginUuid = "";
+  if (snap) snap = { ...snap, loginViewAccount: null }; // optimistis
+  void withTimeout(invoke<Snapshot>("hide_login_view"), 10_000)
+    .then((s) => applySnapshot(s))
+    .catch(() => undefined); // backend tetap gate layout; snapshot berikut menyusul
+}
+function loginBarHtml(cls: string): string {
+  const uuid = loginViewUuid();
+  const a = uuid ? accountBy(uuid) : undefined;
+  if (!a || !loginViewBarVisible(uuid, a.authState, a.lightweightChat))
+    return "";
+  return `<div class="login-bar ${cls}" role="region"
+    aria-label="Jendela login Muse terbuka">
+    <span class="grow"><b>Login Muse — ${esc(a.alias)}</b>
+    <span class="desk-m">Selesaikan login di jendela Muse di bawah.
+    Menutup tidak logout dan tidak menghapus sesi/progres login;
+    buka lagi lewat tombol Login lagi akun ini.</span></span>
+    <button class="desk-btn login-close" data-act="tutup-login"
+      aria-label="Tutup jendela login ${esc(a.alias)} dan kembali">
+      Tutup / Kembali</button></div>`;
+}
+// Sinkronkan rect webview akun ke area desk-main di bawah chrome
+// (desk-head + bar login): webview tidak menutupi sidebar, bar
+// atas, maupun tombol Tutup. Hanya desktop >=900px; Android
+// memakai activity login sendiri dan tidak diubah.
+let lastLayoutRect = "";
+function syncDesktopLayout(): void {
+  if (!window.matchMedia("(min-width: 900px)").matches) return;
+  const main = app.querySelector<HTMLElement>(".desk-main");
+  const scroll = app.querySelector<HTMLElement>(".desk-scroll");
+  if (!main || !scroll) return;
+  const m = main.getBoundingClientRect();
+  const bar = app.querySelector<HTMLElement>(".desk-main .login-bar");
+  const top = bar ? bar.getBoundingClientRect().bottom
+    : scroll.getBoundingClientRect().top;
+  const rect = {
+    width: Math.round(m.left + 1), topOffset: Math.ceil(top),
+    rightInset: Math.round(window.innerWidth - m.right + 1),
+    bottomInset: Math.round(window.innerHeight - m.bottom + 1),
+    viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+  };
+  const key = JSON.stringify(rect);
+  if (key === lastLayoutRect) return;
+  lastLayoutRect = key;
+  void withTimeout(invoke("set_desktop_left_pane_width", rect), 10_000)
+    .catch(() => { lastLayoutRect = ""; });
+}
+window.addEventListener("resize", () => syncDesktopLayout());
 
 /* ---------- tema ---------- */
 type ThemeMode = "terang" | "gelap" | "sistem";
@@ -774,7 +845,7 @@ const navHtml = (active: Tab): string =>
       <span class="ico" aria-hidden="true">${ico(t.icon)}</span>${t.label}</button>`).join("")}
   </div></nav>`;
 const page = (inner: string, tab?: Tab): string =>
-  `<main class="page ${tab ? "" : "no-nav"}">${offlineBanner()}${noticeHtml()}${inner}</main>${tab ? navHtml(tab) : ""}`;
+  `<main class="page ${tab ? "" : "no-nav"}">${loginBarHtml("mob-only")}${offlineBanner()}${noticeHtml()}${inner}</main>${tab ? navHtml(tab) : ""}`;
 
 
 /* ---------- kerangka desktop (acuan desain final, >=900px) ----------
@@ -1001,6 +1072,7 @@ function desktopShellHtml(inner: string): string {
             ${reloading ? "disabled" : ""} aria-busy="${reloading}" aria-live="polite"
             aria-label="${reloading ? "Sedang memuat ulang" : "Muat ulang"}">${ico("refresh")} ${reloading ? "Memuat ulang\u2026" : "Muat ulang"}</button>
         </div>
+        ${loginBarHtml("desk-only")}
         <div class="desk-scroll">${inner}</div>
       </div>
     </div></div>`;
@@ -1071,6 +1143,9 @@ function berandaHtml(): string {
     <div class="desk-r beranda-head">
       <h1>Halo</h1>
       <button class="icon-btn mob-only ${syncing ? "spin-ico" : ""}" data-act="sync-kuota" aria-busy="${syncing}" aria-label="${syncing ? "Sedang menyinkronkan kuota" : "Sinkronkan kuota"}" ${syncing ? "disabled" : ""}>${ico("refresh")}</button>
+      <button class="desk-btn desk-only ${syncing ? "spin-ico" : ""}" data-act="sync-kuota"
+        aria-busy="${syncing}" ${syncing ? "disabled" : ""}
+        aria-label="${syncing ? "Sedang menyinkronkan kuota" : "Sinkronkan kuota"}">${ico("refresh")} ${syncing ? "Menyinkronkan kuota\u2026" : "Sinkronkan kuota"}</button>
       <button class="desk-btn desk-btn-blue desk-only" data-act="nav" data-arg="tambahAkun">+ Tambah akun</button>
       <button class="desk-btn desk-only" data-act="nav" data-arg="buatGrup">Buat grup</button>
     </div>
@@ -1408,7 +1483,13 @@ function profilFormHtml(mode: "tambah" | "edit", a?: Account): string {
       <b class="row" style="gap:8px">${ico("lock")} Sesi terpisah</b>
       <p class="sub small">Setiap akun punya sesi login sendiri yang
       tersimpan terenkripsi di perangkat ini. Akun lain tidak bisa melihat sesinya.
-      Login membuka jendela Muse resmi untuk akun ini.</p></div>` : `
+      Login membuka jendela Muse resmi untuk akun ini.</p>
+      <p class="sub small"><b>Akun baru?</b> Buat dulu akun Muse-nya
+      di browser biasa (Chrome/Edge) sampai selesai, baru login di
+      sini. Meta menolak membuat akun baru di dalam jendela login
+      aplikasi (&ldquo;You can&rsquo;t create a new account right
+      now&rdquo;) — itu penolakan Meta, bukan error Muse Hub, dan
+      tidak bisa diakali dari sini.</p></div>` : `
     <div class="desk-k desk-col proxy-card">
       <b class="row" style="gap:8px">${ico("lock")} Sesi terpisah</b>
       <p class="sub small">Perubahan profil hanya mengubah tampilan lokal akun ini.</p></div>`}
@@ -1451,6 +1532,13 @@ function detailAkunHtml(uuid: string): string {
     </div>
     ${loginErrorHtml(uuid)}
     ${err ? `<div class="banner err" role="alert">Login bermasalah. ${esc(err)}</div>` : ""}
+    ${a.authState !== "authenticated" ? `<div class="banner warn" role="note">
+      <span class="grow"><b>Belum punya akun Muse?</b> Buat dulu
+      akunnya di browser biasa (Chrome/Edge) sampai selesai, baru
+      ketuk Login lagi di sini. Meta menolak membuat akun baru di
+      dalam jendela login aplikasi (&ldquo;You can&rsquo;t create a
+      new account right now&rdquo;) — itu penolakan Meta, bukan
+      error Muse Hub, dan tidak bisa diakali dari sini.</span></div>` : ""}
     ${quotaWarn(a) ? `<div class="banner warn" role="alert">${ico("alert")} Kuota akun ini hampir habis.</div>` : ""}
     <section class="card" aria-label="Sisa kuota"><b>Sisa kuota</b>
       <p class="sub" style="margin-top:4px">${esc(quotaLabel(a))}</p>
@@ -3031,6 +3119,10 @@ function runPaletItem(item: PaletItem | undefined): void {
 let lastScreenKey = "";
 let lastHtml = "";
 function render(): void {
+  // Sheet/palet/layar kunci tidak boleh tertutup webview login:
+  // sembunyikan login view (sesi utuh, buka lagi via Login lagi).
+  if ((sheet || paletOpen || screen.name === "boot" ||
+      screen.name === "terkunci") && loginViewUuid()) hideLoginView();
   const screenKey = JSON.stringify(screen);
   const sameScreen = screenKey === lastScreenKey;
   document.body.classList.toggle("same-screen", sameScreen);
@@ -3156,6 +3248,7 @@ function render(): void {
     window.scrollTo(0, prevWinScroll);
   }
   forceChatBottom = false;
+  syncDesktopLayout();
 }
 
 /* ---------- snapshot masuk ---------- */
@@ -3417,6 +3510,10 @@ document.addEventListener("change", (e) => {
 
 /* ---------- aksi ---------- */
 function go(s: Screen): void {
+  // 0.9.43: pindah halaman apa pun (Beranda/Grup/Broadcast/
+  // Aktivitas/Skill/chat akun lain/detail lain) menyembunyikan
+  // webview login tanpa logout; kembali via Login lagi akun itu.
+  hideLoginView();
   stopMic(); screen = s; mentionOpenFor = ""; render(); window.scrollTo(0, 0);
   if (s.name === "keamanan") void loadSecStatus(true);
   if (s.name === "catatan" && catatanList === null) void loadCatatan();
@@ -3821,6 +3918,11 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       reloading = true; render();
       try {
         await refresh();
+        // 0.9.43: Muat ulang desktop juga menyinkronkan kuota bila
+        // belum diketahui/basi (dulu hanya refresh snapshot, tombol
+        // sinkron hanya mobile, jadi kuota bisa macet belum
+        // diketahui). Gagal tampil jujur berkode + HTTP persis.
+        if (quotaNeedsSync(accounts(), Date.now())) await syncQuota(false);
         if (screen.name === "keamanan") void loadSecStatus(true);
       } catch { toast("Muat ulang gagal. Periksa koneksi lalu coba lagi."); }
       finally { reloading = false; render(); }
@@ -4289,6 +4391,13 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
     case "login-akun":
       await openLogin(arg);
       return;
+    case "tutup-login": {
+      // Tutup manual: webview disembunyikan saja, sesi/progres
+      // login tidak dihapus, tidak logout.
+      hideLoginView(); render();
+      toast("Jendela login ditutup. Sesi tidak dihapus — buka lagi lewat Login lagi.");
+      return;
+    }
     case "logout-akun": {
       const a = accountBy(arg);
       sheet = { kind: "konfirmasi", judul: "Logout akun ini?",
