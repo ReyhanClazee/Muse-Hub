@@ -259,9 +259,9 @@ body.same-screen .page,body.same-screen .chat-page,body.same-screen .hero-screen
 body.same-screen .stack>*,body.same-screen .menu-group,body.same-screen .hero-card,
 body.same-screen .msg-row,body.same-screen .msg-err{animation:none}
 
-/* ---------- Tahap 5: ikon SVG, safe-area, anti-overflow, bubble WA ---------- */
-:root{--chat-bg:#efeae2;--bubble-in:#fff;--bubble-out:#d9fdd3}
-html[data-theme="dark"]{--chat-bg:#0b141a;--bubble-in:#1f2c33;--bubble-out:#005c4b}
+/* ---------- Tahap 5: ikon SVG, safe-area, anti-overflow ---------- */
+:root{--chat-bg:transparent;--bubble-in:#fff;--bubble-out:#dbe7fb}
+html[data-theme="dark"]{--chat-bg:transparent;--bubble-in:#23263d;--bubble-out:#27407c}
 html,body{overflow-x:hidden;max-width:100%}
 .ico-svg{width:20px;height:20px;flex:none;vertical-align:-4px}
 .btn .ico-svg{width:19px;height:19px}
@@ -307,7 +307,7 @@ html,body{overflow-x:hidden;max-width:100%}
 .mention-box button{min-width:0}
 h1,.sub{overflow-wrap:anywhere}
 
-/* chat gaya WhatsApp */
+/* chat (bubble custom 0.9.42 di bawah) */
 .chat-page{background:var(--chat-bg)}
 .chat-head{background:var(--card);box-shadow:var(--shadow);z-index:2}
 .chat-scroll{gap:2px;padding:10px 12px 12px;background:var(--chat-bg)}
@@ -330,7 +330,7 @@ h1,.sub{overflow-wrap:anywhere}
 .bubble .meta{float:right;display:inline-flex;align-items:center;gap:3px;
   margin:8px 0 0 8px;font-size:11px;color:var(--muted);opacity:1}
 .bubble .meta .tick-ico{width:15px;height:15px}
-.bubble .meta .tick-ico.done{color:#53bdeb}
+.bubble .meta .tick-ico.done{color:var(--primary)}
 .msg-err{max-width:84%;margin-top:4px}
 .typing{margin-top:9px}
 .typing-bubble{background:var(--bubble-in);border-radius:8px;border-top-left-radius:0;
@@ -1028,4 +1028,76 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
     --bubble-in:#eef0f7;--bubble-out:#cfe2fd}
   html[data-theme="dark"]{--panel:#1b1f32;--glass:#2b3048;--card:#2b3048;
     --bubble-in:#2b2f42;--bubble-out:#1e3a8a}
+}
+
+/* ---------- 0.9.42: bubble custom, panel grup lega, scroll mulus ----------
+   Bubble bukan WhatsApp: tanpa ekor, tanpa hijau WA; kaca pastel
+   Muse Hub, radius asimetris, avatar di samping, meta di bawah.
+   Blur shell diturunkan + blur kartu di dalam panel ber-blur
+   dihapus (blur berlapis = jank scroll di WebView2). */
+@media (max-width:899px){
+  :root{--chat-bg:transparent;--bubble-in:#ffffff;--bubble-out:#dbe7fb}
+  html[data-theme="dark"]{--chat-bg:transparent;--bubble-in:#23263d;--bubble-out:#27407c}
+}
+.chat-page{background:var(--bg)}
+.chat-scroll{gap:10px;padding:14px 14px 16px;background:transparent;
+  overscroll-behavior:contain;scrollbar-gutter:stable}
+.msg-row{gap:9px;max-width:86%}
+.msg-row.first{margin-top:6px}
+.bubble{border-radius:18px 18px 18px 7px;padding:9px 13px 7px;
+  font-size:14.5px;line-height:1.5;box-shadow:0 2px 10px rgba(58,71,150,.10);
+  border:1px solid var(--border)}
+.msg-row.me .bubble{border-radius:18px 18px 7px 18px}
+.bubble.tail{border-top-left-radius:18px}
+.msg-row.me .bubble.tail{border-top-right-radius:18px}
+.bubble.tail::after{display:none}
+.bubble .sender{font-size:12.5px;font-weight:750;letter-spacing:.01em;
+  color:var(--primary);margin-bottom:3px}
+.bubble .meta{float:none;display:flex;justify-content:flex-end;align-items:center;
+  gap:4px;margin:5px 0 0;font-size:11px;color:var(--muted)}
+.bubble .meta .tick-ico.done{color:var(--primary)}
+.typing-bubble{border-radius:18px 18px 18px 7px}
+.composer{background:transparent}
+.mode-btn{display:flex;flex-direction:column;align-items:flex-start;gap:3px;
+  text-align:left;width:100%;height:auto;padding:12px 14px;line-height:1.35}
+.mode-btn b{font-size:13.5px}
+.mode-desc{font-size:12px;font-weight:400;color:var(--muted);line-height:1.45;
+  white-space:normal}
+.mode-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mode-desc-block{display:flex;flex-direction:column;gap:3px;margin:0;
+  padding:11px 13px;border-radius:13px;background:var(--glass);
+  border:1px solid var(--glass-border);font-size:12.5px;line-height:1.45}
+.mode-desc-block span{color:var(--muted);font-size:12px}
+@media (min-width:900px){
+  .desk-top{backdrop-filter:blur(12px) saturate(150%);
+    -webkit-backdrop-filter:blur(12px) saturate(150%)}
+  .desk-rail,.desk-side,.desk-main{backdrop-filter:blur(12px) saturate(150%);
+    -webkit-backdrop-filter:blur(12px) saturate(150%)}
+  .dialog-card,.sheet,.palet{backdrop-filter:blur(14px) saturate(150%);
+    -webkit-backdrop-filter:blur(14px) saturate(150%)}
+  .detail-akun .profile-head,.detail-akun .card{backdrop-filter:none;
+    -webkit-backdrop-filter:none}
+  .chat-scroll{gap:11px;padding:16px}
+  .msg-row{max-width:78%}
+  .msg-row .avatar{display:grid;width:30px;height:30px;flex:none;margin-top:2px}
+  .msg-row.me .avatar{display:none}
+  .bubble{font-size:13.5px;padding:9px 13px 7px;border-radius:17px 17px 17px 7px;
+    background:var(--bubble-in)}
+  .msg-row.me .bubble{border-radius:17px 17px 7px 17px;background:var(--bubble-out)}
+  .bubble .meta{margin:5px 0 0}
+  /* panel grup lega: napas lebih, mode terbaca, UI lain tetap kecil */
+  .desk-chat-col.grup-panel{width:202px;padding:16px 14px;gap:11px}
+  .desk-profile.grup-panel{width:268px;padding:17px 15px;gap:12px}
+  .grup-panel .desk-btn{min-height:38px;padding:8px 12px}
+  .grup-panel .mode-btn{padding:12px 14px;min-height:58px}
+  .grup-panel h3{font-size:14px;margin-bottom:2px}
+}
+@media (min-width:900px) and (max-width:1150px){
+  .desk-chat-col.grup-panel{width:172px;padding:13px 11px}
+  .desk-profile.grup-panel{width:226px;padding:14px 12px}
+}
+@media (max-width:899px){
+  .mode-grid{grid-template-columns:1fr}
+  .chat-controls{gap:9px;padding:9px 12px 2px}
+  .control-hint{font-size:13px;line-height:1.5}
 }

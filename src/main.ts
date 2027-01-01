@@ -5,7 +5,7 @@ import "./styles.css";
 import { ico, type IconName } from "./icons";
 import {
   accountLabel, errorCode as chatErrorCode, errorText, quotaSyncMessage,
-  quotaErrorLabel,
+  quotaErrorLabel, groupMemberEligible, GROUP_MODE_DESC,
   clampPercent, tickState, workingLabel, roundProgress,
   ALL_TARGET, AUTO_TARGET, groupTargetPayload, workflowLabel, attachmentError,
   MAX_ATTACHMENTS, modeHint, findKnownMention, stripKnownMentions,
@@ -29,7 +29,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.41";
+const APP_VERSION = "0.9.42";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -47,6 +47,7 @@ interface Account {
   providerId: string; uuid: string; alias: string; accountEmail?: string | null;
   groupName?: string | null; role?: string | null; avatarColor?: string | null;
   profileAvatarUrl?: string | null; backgroundUrl?: string | null; avatarUrl?: string | null;
+  avatarChoice?: string | null; // pilihan user per akun: "muse"|hewan; kosong = Muse standar
   quotaText?: string | null; quotaPercent?: number | null; quotaDetail?: QuotaDetail | null;
   quotaSyncedAtMs?: number | null;
   authState: "unknown" | "authenticated" | "logged_out"; createdAtMs?: number;
@@ -327,7 +328,6 @@ const esc = (s: unknown): string =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 const safeImg = (u?: string | null): string =>
   u && (u.startsWith("data:image/") || u.startsWith("https://")) ? u : "";
-const initial = (name: string): string => (name.trim()[0] ?? "?").toUpperCase();
 const fmtTime = (ms?: number): string =>
   ms ? new Date(ms).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }) : "";
 const fmtDate = (ms?: number): string =>
@@ -629,11 +629,25 @@ function accountError(uuid: string): string {
   const e = snap?.accountErrors?.find((x) => x.uuid === uuid);
   return e ? errText(e.message) : "";
 }
+// 0.9.42 avatar: standar = avatar Muse (tanda dua lingkaran),
+// user bisa pilih sendiri per akun (hewan / unggahan sendiri).
+// Foto profil akun (avatarUrl hasil deteksi Muse) TIDAK dipakai
+// di mana pun; profileAvatarUrl hanya unggahan user dari form.
+const museAvatarSvg = (size = 37): string =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">` +
+  `<rect width="64" height="64" rx="14" fill="#1d4fc7"/>` +
+  `<circle cx="25" cy="32" r="13" fill="rgba(255,255,255,.28)" stroke="#fff" stroke-width="4"/>` +
+  `<circle cx="40" cy="32" r="13" fill="none" stroke="#fff" stroke-width="4"/></svg>`;
+function avatarInner(a: Account, size = 37): string {
+  const choice = (a.avatarChoice ?? "").trim();
+  if (choice === "unggah" || (!choice && safeImg(a.profileAvatarUrl)))
+    return `<img src="${esc(safeImg(a.profileAvatarUrl))}" alt="" />`;
+  if (AVATAR_ANIMALS.includes(choice)) return animalSvg(choice, size);
+  return museAvatarSvg(size);
+}
 function avatarHtml(a: Account, cls = ""): string {
-  const img = safeImg(a.profileAvatarUrl) || safeImg(a.avatarUrl);
-  const bg = a.avatarColor && /^#[0-9a-fA-F]{3,8}$/.test(a.avatarColor) ? a.avatarColor : AVATAR_COLORS[0];
-  return `<span class="avatar ${cls}" style="background:${esc(bg)}" aria-hidden="true">${
-    img ? `<img src="${esc(img)}" alt="" />` : esc(initial(a.alias))}</span>`;
+  const size = cls.includes("lg") ? 68 : cls.includes("sm") ? 28 : 38;
+  return `<span class="avatar ${cls}" aria-hidden="true">${avatarInner(a, size)}</span>`;
 }
 
 // Ikon + avatar hewan disalin dari HTML acuan desain (path persis),
@@ -668,15 +682,16 @@ const ANIMAL_SVG: Record<string, string> = {
 const ANIMAL_BGS = ["#dbe7fb", "#dcead9", "#e8e1f6", "#f3ead9", "#e6e8ee", "#d9f2e4"];
 const animalSvg = (name: string, size = 37): string =>
   `<svg width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">${ANIMAL_SVG[name] ?? ANIMAL_SVG.Kucing}</svg>`;
-// Avatar desktop gaya acuan: hewan di kotak pastel radius 14. Pilihan
-// hewan form tidak tersimpan backend, jadi hewan diturunkan stabil
-// dari UUID akun; foto profil nyata tetap didahulukan.
+// Avatar desktop: sama persis avatarHtml (Muse standar / pilihan
+// user per akun), foto profil akun tidak pernah dipakai.
 function deskAvatarHtml(a: Account, cls = ""): string {
-  const img = safeImg(a.profileAvatarUrl) || safeImg(a.avatarUrl);
-  let h = 0; for (const c of a.uuid ?? a.alias) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  const i = h % AVATAR_ANIMALS.length;
-  return `<span class="desk-av ${cls}" style="background:${ANIMAL_BGS[i]}" aria-hidden="true">${
-    img ? `<img src="${esc(img)}" alt="" />` : animalSvg(AVATAR_ANIMALS[i])}</span>`;
+  const size = cls.includes("lg") ? 72 : cls.includes("md") ? 44
+    : cls.includes("xs") ? 23 : cls.includes("sm") ? 29 : 36;
+  const choice = (a.avatarChoice ?? "").trim();
+  const bg = AVATAR_ANIMALS.includes(choice)
+    ? ANIMAL_BGS[AVATAR_ANIMALS.indexOf(choice)] : "#dbe7fb";
+  return `<span class="desk-av ${cls}" style="background:${bg}" aria-hidden="true">${
+    avatarInner(a, size)}</span>`;
 }
 const deskStatus = (a: Account): string =>
   isWorking(a) ? "Sedang bekerja" : a.authState === "authenticated" ? "Terhubung"
@@ -1329,9 +1344,12 @@ function catatanHtml(): string {
 function profilFormHtml(mode: "tambah" | "edit", a?: Account): string {
   const nama = drafts.get("profil-nama") ?? a?.alias ?? "";
   const role = drafts.get("profil-role") ?? a?.role ?? "";
-  const avatarImg = formAvatar || safeImg(a?.profileAvatarUrl) || safeImg(a?.avatarUrl);
+  // Foto profil akun (avatarUrl) tidak dipakai; unggahan user saja.
+  const avatarImg = formAnimal ? "" : formAvatar ||
+    ((a?.avatarChoice === "unggah" || !a?.avatarChoice)
+      ? safeImg(a?.profileAvatarUrl) : "");
   const bgImg = safeBackgroundUrl(formBg) || safeBackgroundUrl(a?.backgroundUrl);
-  const animal = formAnimal || "Kelinci";
+  const animal = formAnimal;
   return page(`
     <div class="dialog-card" role="dialog" aria-label="${mode === "tambah" ? "Tambah akun Muse" : "Edit profil"}">
     <div class="topbar mob-only">${backBtn(mode === "edit" && a ? `detail:${a.uuid}` : "akun")}
@@ -1344,7 +1362,8 @@ function profilFormHtml(mode: "tambah" | "edit", a?: Account): string {
         : `style="background:${esc(formBgColor || "#dbe7fb")}"`}></div>
       <div class="body">
         <span class="avatar lg desk-av-lg" style="background:#fff" aria-hidden="true">
-          ${avatarImg ? `<img src="${esc(avatarImg)}" alt="" />` : animalSvg(animal, 79)}</span>
+          ${avatarImg ? `<img src="${esc(avatarImg)}" alt="" />`
+            : animal ? animalSvg(animal, 79) : museAvatarSvg(79)}</span>
         <div class="row" style="justify-content:center">
           <button class="btn soft sm" data-act="pilih-gambar" data-arg="avatar">Ganti avatar</button>
           <button class="btn soft sm" data-act="pilih-gambar" data-arg="latar">Ganti latar</button>
@@ -1352,7 +1371,13 @@ function profilFormHtml(mode: "tambah" | "edit", a?: Account): string {
       </div>
     </div>
     <div class="field"><label>Avatar</label>
-      <div class="animal-row">${AVATAR_ANIMALS.map((n) =>
+      <p class="sub small">Standar: avatar Muse. Pilih sendiri untuk akun ini bila mau — foto profil akun tidak dipakai.</p>
+      <div class="animal-row">
+        <button class="animal-btn ${!formAnimal && !avatarImg ? "on" : ""}" data-act="pilih-hewan"
+          data-arg="" aria-label="Avatar Muse standar" title="Muse standar"
+          aria-pressed="${!formAnimal && !avatarImg}"><span class="desk-av">${museAvatarSvg()}</span>
+          <span class="animal-name">Muse</span></button>
+        ${AVATAR_ANIMALS.map((n) =>
         `<button class="animal-btn ${formAnimal === n ? "on" : ""}" data-act="pilih-hewan"
           data-arg="${n}" aria-label="Avatar ${n.toLowerCase()}" title="${n.toLowerCase()}"
           aria-pressed="${formAnimal === n}"><span class="desk-av">${animalSvg(n)}</span>
@@ -1445,8 +1470,9 @@ function detailAkunHtml(uuid: string): string {
 }
 
 /* ---------- chat (pribadi & grup) ---------- */
-// Bubble gaya WhatsApp: rapat mengikuti isi, jam kecil kanan bawah,
-// ekor di pesan pertama kelompok. Isi kosong saat bekerja = indikator
+// Bubble custom Muse Hub (bukan WhatsApp): kaca pastel, radius
+// asimetris, tanpa ekor, avatar Muse/pilihan user di samping.
+// Isi kosong saat bekerja = indikator
 // mengetik saja, bukan bubble kosong besar.
 const cleanContent = (s: string): string =>
   s.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -1497,6 +1523,21 @@ function approvalHtml(m: Msg, opts: MsgOpts): string {
          ${busy ? "Mengirim…" : esc(approvalOptionLabel(o))}</button>`).join("")}
     </div></div>`;
 }
+// 0.9.42 scroll mulus: markdown pesan selesai di-cache (id+hash
+// isi), render/stream tidak mem-parse ulang seluruh riwayat.
+const mdCache = new Map<string, string>();
+function mdCached(m: Msg, text: string): string {
+  if (!TERMINAL_STATUSES.has(m.status)) return renderMarkdown(text);
+  let h = 0; for (let i = 0; i < text.length; i++)
+    h = (h * 31 + text.charCodeAt(i)) >>> 0;
+  const key = `${m.id}:${text.length}:${h}`;
+  const hit = mdCache.get(key);
+  if (hit != null) return hit;
+  const html = renderMarkdown(text);
+  if (mdCache.size > 400) mdCache.clear();
+  mdCache.set(key, html);
+  return html;
+}
 function msgHtml(m: Msg, opts: MsgOpts, msgs: Msg[], idx: number): string {
   const prev = msgs[idx - 1];
   const me = m.role === "user";
@@ -1509,7 +1550,7 @@ function msgHtml(m: Msg, opts: MsgOpts, msgs: Msg[], idx: number): string {
   const parsed = me ? { text: content, options: [] as string[] }
     : parseMuseOptions(content);
   const hasAtt = Array.isArray(m.media) && m.media.length > 0;
-  const av = !me && opts.group
+  const av = !me
     ? avatarHtml(senderAcc ?? ({ alias: sender || "?" } as Account), "sm") : "";
   // Bubble masuk kosong (nama+jam saja) tidak pernah ditampilkan:
   // statusnya diwakili bubble bekerja / banner error / kartu approval.
@@ -1545,8 +1586,8 @@ function msgHtml(m: Msg, opts: MsgOpts, msgs: Msg[], idx: number): string {
     ? `<div class="work-label" role="status">${esc(workingLabel(m.status, m.stageLabel))}</div>` : "";
   const bodyHtml = me
     ? `<span class="msg-text">${esc(content)}</span>`
-    : `<span class="msg-text md">${renderMarkdown(parsed.text)}</span>`;
-  const bubble = `<div class="bubble ${first ? "tail" : ""}">${senderHtml}${att}` +
+    : `<span class="msg-text md">${mdCached(m, parsed.text)}</span>`;
+  const bubble = `<div class="bubble">${senderHtml}${att}` +
     `${bodyHtml}${workHtml}` +
     `<span class="meta">${esc(metaText)}${tick}</span></div>`;
   let html = !me && !content && !hasAtt ? ""
@@ -1609,7 +1650,7 @@ function typingHtml(msgs: Msg[], group: boolean): string {
     const av = group
       ? avatarHtml(senderAcc ?? ({ alias: sender } as Account), "sm") : "";
     html += `<div class="msg-row first typing-row" role="status">${av}` +
-      `<div class="bubble tail">${group && sender
+      `<div class="bubble">${group && sender
         ? `<div class="sender">${esc(sender)}</div>` : ""}` +
       `<span class="work-label">${esc(workingLabel(m.status, m.stageLabel))}</span>` +
       `<span class="tdots" aria-hidden="true"><i></i><i></i><i></i></span></div></div>`;
@@ -1786,7 +1827,7 @@ function mentionHtml(chatKey: string): string {
 }
 const eligibleMembers = (g: GroupChat): Account[] =>
   g.members.map((m) => accountBy(m.uuid)).filter((a): a is Account =>
-    !!a && a.authState !== "logged_out" && !accountError(a.uuid));
+    !!a && groupMemberEligible(a.authState, !!accountError(a.uuid)));
 const memberNames = (g: GroupChat): string[] =>
   g.members.map((m) => accountBy(m.uuid)).filter(Boolean)
     .flatMap((a) => [a!.alias, label(a!)]);
@@ -1854,10 +1895,10 @@ function chatPribadiHtml(uuid: string): string {
 }
 
 const GRUP_MODES = [
-  { id: "parallel", short: "Paralel", label: "Diskusi paralel", desc: "Target terpilih menjawab bersamaan." },
-  { id: "review", short: "Review", label: "Review berurutan", desc: "Peserta bergantian meninjau lalu hasil akhir; butuh minimal 2 peserta." },
-  { id: "a2a_relay", short: "Estafet", label: "Estafet", desc: "Satu rantai berurutan melewati peserta terpilih." },
-  { id: "commander", short: "Komandan", label: "Komandan", desc: "Komandan memimpin dan membagi tugas ke peserta terpilih sebagai pekerja." },
+  { id: "parallel", short: "Paralel", label: "Paralel", desc: GROUP_MODE_DESC.parallel },
+  { id: "review", short: "Review", label: "Review", desc: GROUP_MODE_DESC.review },
+  { id: "a2a_relay", short: "Estafet", label: "Estafet", desc: GROUP_MODE_DESC.a2a_relay },
+  { id: "commander", short: "Komandan", label: "Komandan", desc: GROUP_MODE_DESC.commander },
 ];
 function chatGrupHtml(id: string): string {
   const g = groups().find((x) => x.id === id);
@@ -1874,7 +1915,7 @@ function chatGrupHtml(id: string): string {
       aria-pressed="${uuid === target}">${esc(text)}</button>`;
   const rondeN = g.messages.filter((m) => m.role === "user").length;
   return `<main class="chat-page"><div class="chat-layout">
-    <div class="desk-chat-col desk-only">
+    <div class="desk-chat-col desk-only grup-panel">
       <h3>Anggota</h3>
       ${members.map((a) => `<button class="desk-btn desk-r desk-nowrap ${target === a.uuid ? "on" : ""}"
         data-act="mention-chip" data-arg="${esc(id)}" data-uuid="${esc(a.uuid)}"
@@ -1924,11 +1965,12 @@ function chatGrupHtml(id: string): string {
         </div>
         ${composerHtml(chatKey, "Tulis pesan, pakai @", "kirim-grup", id)}`}
     </div>
-    <aside class="chat-side desk-profile desk-mode-panel" aria-label="Mode grup">
+    <aside class="chat-side desk-profile desk-mode-panel grup-panel" aria-label="Mode grup">
       <h3 class="desk-self-start">Mode grup</h3>
-      ${GRUP_MODES.map((m) => `<button class="desk-btn ${g.workflowMode === m.id ? "on" : ""}"
+      ${GRUP_MODES.map((m) => `<button class="desk-btn mode-btn ${g.workflowMode === m.id ? "on" : ""}"
         data-act="grup-mode-chat" data-arg="${esc(id)}" data-mode="${m.id}"
-        aria-pressed="${g.workflowMode === m.id}" ${modeBusy ? "disabled" : ""}>${m.short}</button>`).join("")}
+        aria-pressed="${g.workflowMode === m.id}" ${modeBusy ? "disabled" : ""}>
+        <b>${m.short}</b><span class="mode-desc">${esc(m.desc)}</span></button>`).join("")}
       <button class="desk-btn desk-btn-blue" data-act="stop-grup" data-arg="${esc(id)}"
         ${working ? "" : "disabled"}>Stop</button>
       <h3 class="desk-self-start">Hari ini</h3>
@@ -1948,7 +1990,7 @@ function grupHtml(): string {
   const list = groups();
   return page(`
     <div class="desk-chat-layout desk-only">
-      <div class="desk-chat-col">
+      <div class="desk-chat-col grup-panel">
         <h3>Anggota</h3>
         <p class="desk-m">${list.length ? "Pilih grup di daftar samping." : "Belum ada grup."}</p>
         <button class="desk-btn" data-act="nav" data-arg="buatGrup">+ Tambah anggota</button>
@@ -1960,9 +2002,9 @@ function grupHtml(): string {
           <button class="desk-btn desk-btn-blue" data-act="nav" data-arg="buatGrup">+ Buat grup</button>
         </div>
       </div>
-      <div class="desk-profile desk-mode-panel">
+      <div class="desk-profile desk-mode-panel grup-panel">
         <h3 class="desk-self-start">Mode grup</h3>
-        ${GRUP_MODES.map((m) => `<p class="desk-m desk-self-start"><b>${m.label}</b> — ${m.desc}</p>`).join("")}
+        ${GRUP_MODES.map((m) => `<p class="mode-desc-block"><b>${m.label}</b><span>${esc(m.desc)}</span></p>`).join("")}
         <h3 class="desk-self-start">Hari ini</h3>
         <p class="desk-m desk-self-start">Belum ada ronde hari ini.</p>
       </div>
@@ -2025,11 +2067,10 @@ function buatGrupHtml(): string {
           <span class="desk-m">Akun baru</span></button>
       </div></div>
     <div class="field"><label>Mode</label>
-      <div class="desk-r">${GRUP_MODES.map((m) =>
-        `<button class="desk-btn ${grupMode === m.id ? "on" : ""}" data-act="grup-mode"
-          data-arg="${m.id}" aria-pressed="${grupMode === m.id}"
-          title="${esc(m.desc)}">${m.short}</button>`).join("")}</div>
-      <p class="hint">${esc(GRUP_MODES.find((m) => m.id === grupMode)?.desc ?? "")}</p></div>
+      <div class="mode-grid">${GRUP_MODES.map((m) =>
+        `<button class="desk-btn mode-btn ${grupMode === m.id ? "on" : ""}" data-act="grup-mode"
+          data-arg="${m.id}" aria-pressed="${grupMode === m.id}">
+          <b>${m.short}</b><span class="mode-desc">${esc(m.desc)}</span></button>`).join("")}</div></div>
     <div class="dialog-actions">
       <button class="btn ghost" data-act="nav" data-arg="grup">Batal</button>
       <button class="btn" data-act="simpan-grup" ${isBusy() ? "disabled" : ""}>
@@ -3042,7 +3083,7 @@ function render(): void {
     : screen.name === "broadcast" && broadcastRun
       ? broadcastRun.uuids.flatMap((u) => directMsgs(u).slice(-1)) : [];
   const msgSig = chatKeyNow
-    ? `${sigMsgs.length}:${sigMsgs.map((m) =>
+    ? `${sigMsgs.length}:${sigMsgs.slice(-3).map((m) =>
         `${m.id}/${m.status}/${(m.content ?? "").length}`).join("|")}` : "";
   if (chatKeyNow && sameScreen && !wasBottom && lastMsgSig &&
       msgSig !== lastMsgSig) chatNewBelow = true;
@@ -3118,11 +3159,36 @@ function render(): void {
 }
 
 /* ---------- snapshot masuk ---------- */
-let renderQueued = false;
-function scheduleRender(): void {
-  if (renderQueued) return;
-  renderQueued = true;
-  requestAnimationFrame(() => { renderQueued = false; render(); });
+// 0.9.42 scroll mulus: teks stream hanya mem-patch isi
+// #chat-scroll, bukan innerHTML penuh (shell/panel/composer/blur
+// tidak dibangun ulang tiap potongan stream). Status terminal &
+// snapshot tetap render penuh agar bilah/panel ikut segar.
+let streamQueued = false;
+function scheduleStreamRender(): void {
+  if (streamQueued) return;
+  streamQueued = true;
+  requestAnimationFrame(() => {
+    streamQueued = false;
+    const cs = app.querySelector<HTMLElement>("#chat-scroll");
+    if (screen.name !== "chatGrup" || !cs || sheet || paletOpen) {
+      render(); return;
+    }
+    const g = groups().find((x) => x.id === (screen as { id: string }).id);
+    if (!g) { render(); return; }
+    const prevTop = cs.scrollTop;
+    const prevH = cs.scrollHeight;
+    cs.innerHTML = msgsHtml(g.messages, { group: true,
+      retryAct: "retry-grup", retryArg: g.id, chatKey: `grup:${g.id}` });
+    lastHtml = ""; // cache HTML penuh tidak lagi mewakili DOM
+    if (chatStick) cs.scrollTop = cs.scrollHeight;
+    else {
+      cs.scrollTop = prevTop;
+      if (cs.scrollHeight > prevH && !chatNewBelow) {
+        chatNewBelow = true;
+        cs.insertAdjacentHTML("afterend", pesanBaruHtml());
+      }
+    }
+  });
 }
 // User scroll manual: perbarui nempel-bawah. Sampai di bawah =
 // tombol Pesan baru hilang (dihapus langsung, tanpa render penuh).
@@ -3130,14 +3196,25 @@ function scheduleRender(): void {
 // di-hover (CSS) atau sedang scrolling (kelas mh-scrolling,
 // hilang 800ms sesudah scroll berhenti). Pasif + capture agar
 // semua scroller kena tanpa mengganggu scroll nempel bawah.
-const scrollingTimers = new WeakMap<HTMLElement, number>();
+const scrollingUntil = new WeakMap<HTMLElement, number>();
 document.addEventListener("scroll", (e) => {
   const el = e.target as HTMLElement;
   if (el instanceof HTMLElement) {
-    el.classList.add("mh-scrolling");
-    window.clearTimeout(scrollingTimers.get(el));
-    scrollingTimers.set(el, window.setTimeout(
-      () => el.classList.remove("mh-scrolling"), 800));
+    // 0.9.42: jangan clear/set timer tiap event scroll (churn di
+    // jalur scroll); satu timer per elemen, expiry diperpanjang.
+    const until = Date.now() + 800;
+    const had = scrollingUntil.has(el);
+    scrollingUntil.set(el, until);
+    if (!had) {
+      el.classList.add("mh-scrolling");
+      const tick = (): void => {
+        const left = (scrollingUntil.get(el) ?? 0) - Date.now();
+        if (left > 0) { window.setTimeout(tick, left); return; }
+        scrollingUntil.delete(el);
+        el.classList.remove("mh-scrolling");
+      };
+      window.setTimeout(tick, 800);
+    }
   }
   const isChat = el.id === "chat-scroll";
   const isBroadcast = screen.name === "broadcast" &&
@@ -3764,7 +3841,9 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
     case "chat-akun": go({ name: "chatPribadi", uuid: arg }); return;
     case "chat-grup": go({ name: "chatGrup", id: arg }); return;
     case "akun-filter": akunFilter = arg as typeof akunFilter; render(); return;
-    case "pilih-hewan": formAnimal = formAnimal === arg ? "" : arg; render(); return;
+    case "pilih-hewan":
+      formAnimal = arg; if (arg) formAvatar = "";
+      if (!arg) formAvatar = ""; render(); return;
     case "pilih-latar-warna": formBgColor = formBgColor === arg ? "" : arg; render(); return;
     case "broadcast-akun":
       if (broadcastSelected.has(arg)) broadcastSelected.delete(arg);
@@ -4152,7 +4231,10 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
     }
     case "edit-akun": {
       const a = accountBy(arg);
-      formAvatar = ""; formBg = ""; formAnimal = ""; formBgColor = "";
+      formAvatar = ""; formBg = "";
+      formAnimal = a?.avatarChoice && AVATAR_ANIMALS.includes(a.avatarChoice)
+        ? a.avatarChoice : "";
+      formBgColor = "";
       formColor = a?.avatarColor && AVATAR_COLORS.includes(a.avatarColor)
         ? a.avatarColor : AVATAR_COLORS[0];
       drafts.set("profil-nama", a?.alias ?? ""); drafts.set("profil-role", a?.role ?? "");
@@ -4174,7 +4256,9 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
           providerId: "muse", uuid: baru.uuid, alias: nama,
           role: (drafts.get("profil-role") ?? "").trim() || null,
           avatarColor: formBgColor || formColor,
-          profileAvatarUrl: formAvatar || null, backgroundUrl: formBg || null,
+          profileAvatarUrl: formAnimal ? null : formAvatar || null,
+          avatarChoice: formAnimal || (formAvatar ? "unggah" : "muse"),
+          backgroundUrl: formBg || null,
         }));
       if (updated) applySnapshot(updated);
       const shown = await openLogin(baru.uuid);
@@ -4191,7 +4275,12 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
           providerId: "muse", uuid: arg, alias: nama,
           role: (drafts.get("profil-role") ?? "").trim() || null,
           avatarColor: formColor,
-          profileAvatarUrl: formAvatar || a?.profileAvatarUrl || null,
+          profileAvatarUrl: formAnimal ? null
+            : formAvatar || (a?.avatarChoice === "unggah" || !a?.avatarChoice
+              ? a?.profileAvatarUrl || null : null),
+          avatarChoice: formAnimal || (formAvatar ||
+            ((a?.avatarChoice === "unggah" || !a?.avatarChoice) &&
+              a?.profileAvatarUrl) ? "unggah" : "muse"),
           backgroundUrl: formBg || a?.backgroundUrl || null,
         }));
       if (r) { applySnapshot(r); toast("Profil tersimpan."); go({ name: "detailAkun", uuid: arg }); }
@@ -4638,7 +4727,7 @@ void listen<{ groupId: string; message: Msg }>(
     // Patch terminal render sinkron: status selesai tidak menunggu
     // frame berikutnya (rAF bisa tertahan saat WebView sibuk).
     if (TERMINAL_STATUSES.has(e.payload.message.status)) render();
-    else scheduleRender();
+    else scheduleStreamRender();
   }).catch(() => undefined);
 void listen<unknown>("manager-stream-text", (e) => {
   if (!uiReady()) return;
@@ -4664,7 +4753,7 @@ void listen<unknown>("manager-stream-text", (e) => {
     const ids = patchedMsgIds.get(gid) ?? new Set<string>();
     ids.add(id); patchedMsgIds.set(gid, ids);
   }
-  scheduleRender();
+  scheduleStreamRender();
 }).catch(() => undefined);
 // Klik notifikasi sistem: payload {kind, providerId, accountUuid,
 // groupId}. Terkunci/boot = simpan, navigasi sesudah unlock.

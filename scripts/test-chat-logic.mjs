@@ -21,6 +21,7 @@ import {
   filterPalette, paletteNextIndex, backupDue, backupAutoLabel,
   secEpochMs, expiryLabel, extensionConnLabel, pairingCodeError,
   normalizePairingRequests, normalizeRemoteSessions, normalizePairingCode,
+  groupMemberEligible, GROUP_MODE_DESC,
 } from "../src/chat_logic.ts";
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "../src/skill_catalog.ts";
@@ -109,11 +110,11 @@ assert.equal(workflowLabel("review"), "Review");
 assert.equal(workflowLabel("parallel"), "Diskusi paralel");
 
 // Label mode jujur per kombinasi mode+target.
-assert.match(modeHint("commander", ALL_TARGET, 3), /membagi tugas ke anggota terpilih/);
-assert.match(modeHint("commander", AUTO_TARGET, 3), /satu pekerja/);
-assert.match(modeHint("commander", ALL_TARGET, 1), /butuh minimal/);
-assert.match(modeHint("a2a_relay", ALL_TARGET, 3), /berurutan melewati semua/);
-assert.match(modeHint("review", "u1", 3), /minimal 2 peserta/);
+assert.match(modeHint("commander", ALL_TARGET, 3), /Pemimpin bagi tugas.*Pekerja: anggota terpilih/);
+assert.match(modeHint("commander", AUTO_TARGET, 3), /Satu pekerja dipilihkan otomatis/);
+assert.match(modeHint("commander", ALL_TARGET, 1), /Butuh minimal 1 pekerja/);
+assert.match(modeHint("a2a_relay", ALL_TARGET, 3), /Bergiliran nyambungin.*semua anggota terpilih/);
+assert.match(modeHint("review", "u1", 3), /Minimal 2 peserta/);
 assert.match(modeHint("review", ALL_TARGET, 2), /hasil akhir/);
 
 // Mention dikenal di teks vs chip; kode/kutipan diabaikan.
@@ -412,7 +413,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.41"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.42"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -774,7 +775,7 @@ for (const label of ["chatStick", "chatNewBelow", "forceChatBottom",
   "prevDeskTop", "MH-KUOTA-04", "MH-KUOTA-08"])
   assert.ok(mainSrc.includes(label), label);
 assert.match(cssSrc, /--glass:rgba\(255,255,255,\.34\)/);
-assert.match(cssSrc, /backdrop-filter:blur\(18px\) saturate\(180%\)/);
+assert.match(cssSrc, /backdrop-filter:blur\(12px\) saturate\(150%\)/);
 assert.match(cssSrc, /prefers-reduced-transparency/);
 const protoSrc = readFileSync("src-tauri/src/protocol_muse.rs", "utf8");
 for (const label of ["MH-KUOTA-04", "MH-KUOTA-05", "MH-KUOTA-06", "MH-KUOTA-07"])
@@ -799,8 +800,8 @@ assert.match(mainSrc, /passive: true/);
 assert.match(mainSrc, /quotaNeedsSync\(\[a\], Date\.now\(\)\)/);
 for (const label of ["MH-KUOTA-05 HTTP {status}", "next-router-state-tree",
   "from_static(\"rsc\")", "saturating_sub(2000)", "paths.len() >= 64",
-  "cache_proven_sub_action", "MH-KUOTA-05 HTTP 404",
-  "MH-KUOTA-05 HTTP 405", "percentRemaining", "usageRatio"])
+  "cache_proven_sub_action", "HTTP 404",
+  "HTTP 405", "HTTP 500", "percentRemaining", "usageRatio"])
   assert.ok(protoSrc.includes(label), label);
 assert.ok(directSrc.includes("server menolak permintaan kuota ({reason})"));
 const libSrc = readFileSync("src-tauri/src/lib.rs", "utf8");
@@ -813,3 +814,45 @@ assert.match(cssSrc, /\.mh-scrolling::-webkit-scrollbar-thumb/);
 assert.match(cssSrc, /scrollbar-width:thin;scrollbar-color:transparent transparent/);
 assert.doesNotMatch(cssSrc, /::-webkit-scrollbar\{width:10px/);
 console.log("test-chat-logic 0.9.41: semua lolos");
+
+// 0.9.42: akar grup (Terhubung+error basi tetap eligible),
+// keterangan mode persis, kuota 500 + alasan server aman,
+// avatar Muse standar tanpa foto profil akun, bubble bukan WA,
+// panel grup lega, scroll patch parsial + cache markdown.
+assert.equal(groupMemberEligible("authenticated", true), true);
+assert.equal(groupMemberEligible("authenticated", false), true);
+assert.equal(groupMemberEligible("unknown", true), false);
+assert.equal(groupMemberEligible("unknown", false), true);
+assert.equal(groupMemberEligible("logged_out", false), false);
+assert.match(GROUP_MODE_DESC.parallel, /Semua jawab barengan, bandingin jawaban/);
+assert.match(GROUP_MODE_DESC.review, /Satu bikin, lain ngoreksi\. Minimal 2/);
+assert.match(GROUP_MODE_DESC.a2a_relay, /Bergiliran nyambungin/);
+assert.match(GROUP_MODE_DESC.commander, /Pemimpin bagi tugas, lalu satukan hasil/);
+assert.match(modeHint("parallel", "__all__", 2), /bandingin jawaban/);
+assert.match(modeHint("review", "__all__", 1), /Minimal 2/);
+assert.equal(
+  quotaErrorLabel("MH-KUOTA-05 HTTP 500 alasan server: Server Action tidak ditemukan"),
+  "MH-KUOTA-05 HTTP 500 — alasan server: Server Action tidak ditemukan");
+assert.match(quotaSyncMessage(1, 0,
+  "MH-KUOTA-05 HTTP 500 alasan server: digest abc"),
+  /HTTP 500 — alasan server: digest abc/);
+for (const label of ["groupMemberEligible", "museAvatarSvg", "avatarChoice",
+  "scheduleStreamRender", "mdCached", "grup-panel", "mode-desc",
+  "foto profil akun tidak dipakai"])
+  assert.ok(mainSrc.includes(label), label);
+assert.doesNotMatch(mainSrc, /safeImg\(a\.avatarUrl\)/);
+assert.doesNotMatch(mainSrc, /safeImg\(a\?\.avatarUrl\)/);
+for (const label of ["quota_stale_suspect", "HTTP 500", "QUOTA_VARIANTS",
+  "quota_server_reason", "alasan server:", "includeAgreement"])
+  assert.ok(protoSrc.includes(label), label);
+const groupSrc = readFileSync(
+  "src-tauri/src/session_manager/group_chat.rs", "utf8");
+assert.ok(groupSrc.includes("group_member_eligible"));
+assert.ok(directSrc.includes("if !was_authenticated"));
+assert.doesNotMatch(cssSrc, /#efeae2|#d9fdd3|#0b141a|#005c4b|#53bdeb/);
+assert.match(cssSrc, /\.bubble\{border-radius:18px 18px 18px 7px/);
+assert.match(cssSrc, /\.bubble\.tail::after\{display:none\}/);
+assert.match(cssSrc, /content-visibility:auto/);
+assert.match(cssSrc, /\.desk-profile\.grup-panel\{width:268px/);
+assert.match(cssSrc, /\.detail-akun \.profile-head,\.detail-akun \.card\{backdrop-filter:none/);
+console.log("test-chat-logic 0.9.42: semua lolos");

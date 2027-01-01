@@ -15,6 +15,7 @@
       role: None,
       avatar_color: None,
       profile_avatar_url: None,
+      avatar_choice: None,
       background_url: None,
       quota_text: None,
       quota_percent: None,

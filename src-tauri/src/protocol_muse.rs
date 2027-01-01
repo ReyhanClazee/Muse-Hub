@@ -29,7 +29,7 @@ const SERVICE_SENTINEL: u64 = 1;
 
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
 // 0.9.41: cache (action-id, rute) yang TERBUKTI sukses parse saja.
-static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<(String, String, u8)>>> = OnceLock::new();
 static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 // Timing sinkronisasi (perbaikan 3): final yang kelewat stream harus
@@ -827,21 +827,101 @@ async fn discover_muse_sub_action_id(
   None
 }
 
-/// 0.9.40/0.9.41: kegagalan kuota berkode spesifik + status HTTP
-/// persis, bukan None diam / kode generik. MH-KUOTA-04 sesi
-/// ditolak (401/403), -05 server menolak HTTP lain (status ikut,
-/// mis. "MH-KUOTA-05 HTTP 404"), -06 respons tidak terbaca,
-/// -07 jaringan/timeout.
+/// 0.9.42 bedah kuota HTTP 500 (jujur, dari kode):
+/// - Payload terbukti kode di tiga jalur (Rust, webview
+///   callServer, Android): `[{includeAgreement:true}]` untuk
+///   fetchSubscriptionAction. Tidak ada payload lain di repo.
+/// - 0.9.41 menambah header RSC + Next-Router-State-Tree minimal
+///   karangan klien; tree yang tidak cocok rute bisa membuat
+///   Next menjawab 500. Action-id default yang usang juga bisa
+///   500 ("Server Action was not found"), bukan hanya 404/405,
+///   tetapi retry discovery 0.9.41 hanya jalan untuk 404/405/
+///   parse-gagal — 500 langsung menyerah. Itu lubang akarnya.
+/// Perbaikan: 400/404/405/500/parse-gagal = tersangka usang ->
+/// discovery sekali, lalu varian header terbukti kode berurutan
+/// (tree+RSC -> tanpa tree -> minimal pra-0.9.41), berhenti di
+/// sukses/401/403/429/jaringan. Alasan server aman (disanitasi,
+/// tanpa HTML/cookie/token) ikut di kode agar 500 terdiagnosis.
+#[derive(Clone, Copy)]
+struct QuotaVariant {
+  tree: bool,
+  rsc: bool,
+}
+const QUOTA_VARIANTS: [QuotaVariant; 3] = [
+  QuotaVariant { tree: true, rsc: true },
+  QuotaVariant { tree: false, rsc: true },
+  QuotaVariant { tree: false, rsc: false },
+];
+
+fn quota_server_reason(body: &str) -> Option<String> {
+  let low = body.to_ascii_lowercase();
+  if low.contains("server action") && low.contains("not found") {
+    return Some(
+      "Server Action tidak ditemukan di server (action-id usang atau deployment berubah)"
+        .to_string(),
+    );
+  }
+  // Ambil pesan dari JSON/RSC saja; HTML mentah tidak ditampilkan.
+  let mut candidate: Option<String> = None;
+  if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+    for key in ["message", "error", "detail", "title", "digest"] {
+      if let Some(t) = v.get(key).and_then(|x| x.as_str()) {
+        candidate = Some(t.to_string());
+        break;
+      }
+      if let Some(t) = v
+        .get("error")
+        .and_then(|e| e.get(key))
+        .and_then(|x| x.as_str())
+      {
+        candidate = Some(t.to_string());
+        break;
+      }
+    }
+  }
+  if candidate.is_none() {
+    for key in ["\"message\":\"", "\"error\":\"", "\"digest\":\""] {
+      if let Some(pos) = body.find(key) {
+        let tail = &body[pos + key.len()..];
+        if let Some(end) = tail.find('"') {
+          candidate = Some(tail[..end].to_string());
+          break;
+        }
+      }
+    }
+  }
+  let raw = candidate?;
+  let clean: String = raw
+    .chars()
+    .filter(|c| c.is_alphanumeric() || " .,:;_/-()".contains(*c))
+    .collect();
+  let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+  let low_clean = clean.to_ascii_lowercase();
+  if clean.len() < 4
+    || ["cookie", "token", "password", "authorization", "secret"]
+      .iter()
+      .any(|w| low_clean.contains(w))
+  {
+    return None;
+  }
+  Some(clean.chars().take(120).collect())
+}
+
+fn quota_stale_suspect(err: &str) -> bool {
+  err == "MH-KUOTA-06"
+    || ["HTTP 400", "HTTP 404", "HTTP 405", "HTTP 500"]
+      .iter()
+      .any(|h| err.contains(h))
+}
+
 async fn post_muse_sub_action(
   client: &reqwest::Client,
   cookie_header: &str,
   action_id: &str,
   route: &str,
+  variant: QuotaVariant,
 ) -> Result<(Option<String>, Option<u8>, QuotaDetail), String> {
   let mut h = muse_headers(cookie_header);
-  // Header server-action Next lengkap seperti browser: tanpa
-  // RSC/Next-Router-State-Tree sebagian deployment Next menjawab
-  // 404/405 untuk POST yang hanya membawa next-action.
   h.insert(
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("text/x-component"),
@@ -850,16 +930,20 @@ async fn post_muse_sub_action(
     reqwest::header::CONTENT_TYPE,
     reqwest::header::HeaderValue::from_static("text/plain;charset=UTF-8"),
   );
-  h.insert(
-    reqwest::header::HeaderName::from_static("rsc"),
-    reqwest::header::HeaderValue::from_static("1"),
-  );
-  h.insert(
-    reqwest::header::HeaderName::from_static("next-router-state-tree"),
-    reqwest::header::HeaderValue::from_static(
-      "%5B%22%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%5D%7D%2Cnull%2Cnull%2Ctrue%5D",
-    ),
-  );
+  if variant.rsc {
+    h.insert(
+      reqwest::header::HeaderName::from_static("rsc"),
+      reqwest::header::HeaderValue::from_static("1"),
+    );
+  }
+  if variant.tree {
+    h.insert(
+      reqwest::header::HeaderName::from_static("next-router-state-tree"),
+      reqwest::header::HeaderValue::from_static(
+        "%5B%22%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%5D%7D%2Cnull%2Cnull%2Ctrue%5D",
+      ),
+    );
+  }
   if let Ok(v) = reqwest::header::HeaderValue::from_str(action_id) {
     h.insert(reqwest::header::HeaderName::from_static("next-action"), v);
   }
@@ -877,20 +961,23 @@ async fn post_muse_sub_action(
     .await
     .map_err(|_| "MH-KUOTA-07".to_string())?;
   let status = resp.status().as_u16();
+  let body = resp.text().await.map_err(|_| "MH-KUOTA-07".to_string())?;
   if status == 401 || status == 403 {
     return Err(format!("MH-KUOTA-04 HTTP {status}"));
   }
-  if !resp.status().is_success() {
-    return Err(format!("MH-KUOTA-05 HTTP {status}"));
+  if !(200..300).contains(&status) {
+    return Err(match quota_server_reason(&body) {
+      Some(reason) => format!("MH-KUOTA-05 HTTP {status} alasan server: {reason}"),
+      None => format!("MH-KUOTA-05 HTTP {status}"),
+    });
   }
-  let body = resp.text().await.map_err(|_| "MH-KUOTA-07".to_string())?;
   parse_muse_subscription_response(&body)
     .ok_or_else(|| "MH-KUOTA-06".to_string())
 }
 
-fn cache_proven_sub_action(action_id: &str, route: &str) {
+fn cache_proven_sub_action(action_id: &str, route: &str, variant: u8) {
   if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
-    *g = Some((action_id.to_string(), route.to_string()));
+    *g = Some((action_id.to_string(), route.to_string(), variant));
   }
 }
 
@@ -900,23 +987,23 @@ pub async fn fetch_account_status(
   let Ok(client) = build_protocol_http_client(15) else {
     return ProtocolOutcome::FallbackWebView("MH-KUOTA-01".to_string());
   };
-  let (action_id, route) = MUSE_SUB_ACTION_ID
+  let (action_id, route, variant0) = MUSE_SUB_ACTION_ID
     .get_or_init(|| Mutex::new(None))
     .lock()
     .ok()
     .and_then(|g| g.clone())
-    .unwrap_or_else(|| (DEFAULT_MUSE_SUB_ACTION_ID.to_string(), "/".to_string()));
-
-  // Deadline per fase di bawah timeout per akun pemanggil (20 dtk):
-  // post 5s + discovery 9s + retry post 5s. Cache hanya sesudah
-  // parse terbukti sukses, bukan sekadar id hasil discovery.
-  let post = |id: String, route: String| {
+    .unwrap_or_else(|| {
+      (DEFAULT_MUSE_SUB_ACTION_ID.to_string(), "/".to_string(), 0)
+    });
+  let started = Instant::now();
+  let post = |id: String, route: String, variant: u8| {
     let client = client.clone();
     let cookie = cookie_header.to_string();
     async move {
+      let v = QUOTA_VARIANTS[(variant as usize).min(2)];
       match tokio::time::timeout(
-        Duration::from_secs(5),
-        post_muse_sub_action(&client, &cookie, &id, &route),
+        Duration::from_secs(4),
+        post_muse_sub_action(&client, &cookie, &id, &route, v),
       )
       .await
       {
@@ -925,18 +1012,14 @@ pub async fn fetch_account_status(
       }
     }
   };
-  let mut used = (action_id.clone(), route.clone());
-  let mut parsed = post(action_id, route).await;
-  // Retry discovery SEKALI bila action/rute tampaknya usang:
-  // 404/405 (id/rute tidak dikenal server) atau 200 tak terbaca.
-  // Sesi ditolak (04) dan jaringan (07) tidak dibantu discovery.
-  let stale = matches!(&parsed, Err(e)
-    if e == "MH-KUOTA-06"
-      || e == "MH-KUOTA-05 HTTP 404"
-      || e == "MH-KUOTA-05 HTTP 405");
-  if stale {
+  let mut used = (action_id.clone(), route.clone(), variant0);
+  let mut parsed = post(action_id, route, variant0).await;
+  if matches!(&parsed, Err(e) if quota_stale_suspect(e))
+    && started.elapsed() < Duration::from_secs(10)
+  {
+    // Discovery sekali: id/rute segar dari chunk halaman saat ini.
     let discovered = tokio::time::timeout(
-      Duration::from_secs(9),
+      Duration::from_secs(7),
       discover_muse_sub_action_id(&client, cookie_header),
     )
     .await
@@ -944,15 +1027,25 @@ pub async fn fetch_account_status(
     .flatten();
     if let Some((fresh_id, fresh_route)) = discovered {
       if fresh_id != used.0 || fresh_route != used.1 {
-        used = (fresh_id.clone(), fresh_route.clone());
-        parsed = post(fresh_id, fresh_route).await;
+        used = (fresh_id.clone(), fresh_route.clone(), used.2);
+        parsed = post(fresh_id, fresh_route, used.2).await;
       }
+    }
+    // Varian header berikutnya (tanpa tree karangan, lalu minimal).
+    let mut next_variant = used.2 + 1;
+    while matches!(&parsed, Err(e) if quota_stale_suspect(e))
+      && next_variant <= 2
+      && started.elapsed() < Duration::from_secs(14)
+    {
+      used.2 = next_variant;
+      parsed = post(used.0.clone(), used.1.clone(), next_variant).await;
+      next_variant += 1;
     }
   }
 
   match parsed {
     Ok((quota_text, quota_percent, quota_detail)) => {
-      cache_proven_sub_action(&used.0, &used.1);
+      cache_proven_sub_action(&used.0, &used.1, used.2);
       ProtocolOutcome::Ok(MuseAccountStatus {
         quota_text,
         quota_percent,
@@ -11918,6 +12011,31 @@ mod tests {
       resolve_noise_ws_url("http://us-east.metaaivm.com").as_str(),
       "wss://us-east.metaaivm.com/v1/noise"
     );
+  }
+
+  #[test]
+  fn quota_500_stale_suspect_and_safe_server_reason() {
+    assert!(quota_stale_suspect("MH-KUOTA-05 HTTP 500"));
+    assert!(quota_stale_suspect("MH-KUOTA-05 HTTP 404 alasan server: x"));
+    assert!(quota_stale_suspect("MH-KUOTA-06"));
+    assert!(!quota_stale_suspect("MH-KUOTA-04 HTTP 401"));
+    assert!(!quota_stale_suspect("MH-KUOTA-05 HTTP 429"));
+    assert!(!quota_stale_suspect("MH-KUOTA-07"));
+    let r = quota_server_reason(
+      "Error: Server Action 40e0249 was not found on the server.",
+    )
+    .unwrap();
+    assert!(r.contains("action-id usang") && !r.contains("40e0249"));
+    assert_eq!(
+      quota_server_reason(r#"{"message":"Internal error digest 123"}"#)
+        .as_deref(),
+      Some("Internal error digest 123")
+    );
+    assert!(quota_server_reason(
+      r#"{"message":"cookie token bocor"}"#
+    )
+    .is_none());
+    assert!(quota_server_reason("<html>500</html>").is_none());
   }
 
   #[test]

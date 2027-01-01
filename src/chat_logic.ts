@@ -39,9 +39,37 @@ export function errorText(code: string): string {
 // Label kode kuota + status HTTP persis dari backend, mis.
 // "MH-KUOTA-05 HTTP 404". Null bila tidak ada kode kuota.
 export function quotaErrorLabel(raw: unknown): string | null {
-  const m = String(raw ?? "").match(/MH-KUOTA-\d+(?: HTTP \d{3})?/);
-  return m ? m[0] : null;
+  const text = String(raw ?? "");
+  const m = text.match(/MH-KUOTA-\d+(?: HTTP \d{3})?/);
+  if (!m) return null;
+  // 0.9.42: alasan server aman dari backend (sudah disanitasi,
+  // tanpa cookie/token/HTML) ikut tampil agar 500 bisa didiagnosis.
+  const reason = text.match(/alasan server: ([^\n]{1,160})/)?.[1]
+    ?.trim().replace(/\)$/, "");
+  return reason ? `${m[0]} — alasan server: ${reason}` : m[0];
 }
+
+// 0.9.42 akar bug grup: akun Terhubung (authenticated) yang punya
+// accountError basi (mis. kuota MH-KUOTA-05 HTTP 500 / page-error)
+// dulu dibuang dari anggota eligible sehingga toast "Tidak ada
+// anggota terhubung" muncul padahal chat pribadi jalan. Auth
+// terbukti mengalahkan error diagnostik; unknown+error tetap
+// ditahan, logged_out tidak pernah eligible.
+export function groupMemberEligible(
+  authState: string, hasPageError: boolean,
+): boolean {
+  if (authState === "authenticated") return true;
+  return authState === "unknown" && !hasPageError;
+}
+
+// Keterangan mode grup persis bahasa Reyhan (0.9.42), satu sumber
+// untuk panel mode, hint chat, dan form buat grup.
+export const GROUP_MODE_DESC: Record<string, string> = {
+  parallel: "Semua jawab barengan, bandingin jawaban.",
+  review: "Satu bikin, lain ngoreksi. Minimal 2 peserta.",
+  a2a_relay: "Bergiliran nyambungin jawaban peserta sebelumnya.",
+  commander: "Pemimpin bagi tugas, lalu satukan hasil.",
+};
 
 // Pesan hasil sinkron kuota: sukses hanya bila ada data valid masuk.
 // Tanpa akun yang dicoba (0,0) bukan kegagalan sinkron: MH-KUOTA-02.
@@ -182,24 +210,24 @@ export function modeHint(
   switch (mode) {
     case "commander":
       if (eligibleCount < 2)
-        return "Komandan butuh minimal 1 pekerja selain komandan.";
+        return `${GROUP_MODE_DESC.commander} Butuh minimal 1 pekerja selain komandan.`;
       return explicit
-        ? "Komandan memimpin dan membagi tugas ke anggota terpilih sebagai pekerja."
-        : "Komandan memimpin satu pekerja yang dipilihkan otomatis.";
+        ? `${GROUP_MODE_DESC.commander} Pekerja: anggota terpilih.`
+        : `${GROUP_MODE_DESC.commander} Satu pekerja dipilihkan otomatis.`;
     case "a2a_relay":
-      if (target === ALL_TARGET)
-        return "Estafet berurutan melewati semua anggota terpilih.";
-      return explicit
-        ? "Estafet mulai dari anggota terpilih, lalu diteruskan bergantian."
-        : "Estafet mulai dari satu akun yang dipilihkan otomatis.";
+      return target === ALL_TARGET
+        ? `${GROUP_MODE_DESC.a2a_relay} Melewati semua anggota terpilih.`
+        : explicit
+          ? `${GROUP_MODE_DESC.a2a_relay} Mulai dari anggota terpilih.`
+          : `${GROUP_MODE_DESC.a2a_relay} Mulai dari satu akun yang dipilihkan otomatis.`;
     case "review":
       if (count < 2)
-        return "Review butuh minimal 2 peserta. Pilih Semua atau ganti mode.";
-      return "Review berurutan: draf awal, tinjauan, lalu hasil akhir.";
+        return `${GROUP_MODE_DESC.review} Pilih Semua atau ganti mode.`;
+      return `${GROUP_MODE_DESC.review} Draf awal, koreksi, lalu hasil akhir.`;
     default:
       return explicit
-        ? "Target terpilih menjawab bersamaan."
-        : "Satu akun dipilihkan otomatis untuk menjawab.";
+        ? `Paralel: ${GROUP_MODE_DESC.parallel.charAt(0).toLowerCase()}${GROUP_MODE_DESC.parallel.slice(1)}`
+        : "Paralel: satu akun dipilihkan otomatis untuk menjawab.";
   }
 }
 

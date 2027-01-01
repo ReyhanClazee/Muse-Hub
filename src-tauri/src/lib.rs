@@ -262,6 +262,7 @@ async fn update_account_profile(
   role: Option<String>,
   avatar_color: Option<String>,
   profile_avatar_url: Option<String>,
+  avatar_choice: Option<String>,
   background_url: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr.ensure_unlocked()?;
@@ -273,6 +274,7 @@ async fn update_account_profile(
       role,
       avatar_color,
       profile_avatar_url,
+      avatar_choice,
       background_url,
     )
     .await

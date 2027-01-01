@@ -1478,6 +1478,26 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// 0.9.42 akar bug grup: akun Authenticated dengan page-error
+  /// basi (mis. kuota HTTP 500) dulu dibuang sehingga grup bilang
+  /// tidak ada anggota terhubung padahal chat pribadi jalan.
+  /// Auth terbukti mengalahkan error diagnostik; Unknown+error
+  /// tetap ditahan, LoggedOut tidak pernah eligible.
+  pub(super) fn group_member_eligible(
+    auth_state: &crate::storage::AuthState,
+    has_page_error: bool,
+    provider_enabled: bool,
+  ) -> bool {
+    if !provider_enabled {
+      return false;
+    }
+    match auth_state {
+      crate::storage::AuthState::Authenticated => true,
+      crate::storage::AuthState::Unknown => !has_page_error,
+      crate::storage::AuthState::LoggedOut => false,
+    }
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn collect_group_eligible_members_locked(
     locked: &InnerState,
@@ -1487,10 +1507,11 @@ impl SessionManager {
     for member in &locked.store.group_chats[g_idx].members {
       if let Some(acc) = Self::find_group_member_account_locked(locked, member) {
         let base_key = base_account_key(member);
-        if acc.auth_state != AuthState::LoggedOut
-          && resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled)
-          && !locked.account_page_errors.contains_key(&base_key)
-        {
+        if Self::group_member_eligible(
+          &acc.auth_state,
+          locked.account_page_errors.contains_key(&base_key),
+          resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled),
+        ) {
           let label = Self::resolve_member_alias_locked(locked, member)
             .unwrap_or_else(|| acc.alias.clone());
           eligible_members.push((member.clone(), label));
@@ -4511,6 +4532,22 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn group_member_eligible_authenticated_overrides_stale_page_error() {
+    use crate::storage::AuthState;
+    // 0.9.42: Test Terhubung + error kuota basi tetap anggota grup.
+    assert!(SessionManager::group_member_eligible(
+      &AuthState::Authenticated, true, true));
+    assert!(SessionManager::group_member_eligible(
+      &AuthState::Unknown, false, true));
+    assert!(!SessionManager::group_member_eligible(
+      &AuthState::Unknown, true, true));
+    assert!(!SessionManager::group_member_eligible(
+      &AuthState::LoggedOut, false, true));
+    assert!(!SessionManager::group_member_eligible(
+      &AuthState::Authenticated, false, false));
+  }
 
   #[test]
   fn valid_group_thread_binding_url_accepts_muse_custom_scheme_only_for_muse() {

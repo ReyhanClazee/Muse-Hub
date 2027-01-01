@@ -91,6 +91,7 @@ impl SessionManager {
         role: None,
         avatar_color: None,
         profile_avatar_url: None,
+        avatar_choice: None,
         background_url: None,
         quota_text: None,
         quota_percent: None,
@@ -223,6 +224,7 @@ impl SessionManager {
     raw_role: Option<String>,
     raw_avatar_color: Option<String>,
     raw_profile_avatar_url: Option<String>,
+    raw_avatar_choice: Option<String>,
     raw_background_url: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
@@ -258,6 +260,16 @@ impl SessionManager {
       Ok(Some(value))
     };
     let profile_avatar_url = clean_image(raw_profile_avatar_url, "Avatar profil")?;
+    let avatar_choice = raw_avatar_choice
+      .map(|v| v.trim().to_string())
+      .filter(|v| !v.is_empty());
+    if let Some(choice) = &avatar_choice {
+      const PILIHAN: [&str; 8] = ["muse", "unggah", "Kucing", "Anjing",
+        "Jerapah", "Kelinci", "Panda", "Katak"];
+      if !PILIHAN.contains(&choice.as_str()) {
+        return Err("Pilihan avatar tidak dikenal".to_string());
+      }
+    }
     let background_url = clean_image(raw_background_url, "Background profil")?;
 
     let mut locked = self.inner.lock().await;
@@ -276,6 +288,7 @@ impl SessionManager {
     updated.role = role;
     updated.avatar_color = avatar_color;
     updated.profile_avatar_url = profile_avatar_url;
+    updated.avatar_choice = avatar_choice;
     updated.background_url = background_url;
     if updated == locked.store.accounts[index] {
       return Ok(Self::snapshot_from_locked(&locked));

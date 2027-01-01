@@ -397,6 +397,11 @@ pub struct AccountRecord {
   pub avatar_color: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub profile_avatar_url: Option<String>,
+  /// 0.9.42 pilihan avatar user per akun: "muse" (standar),
+  /// nama hewan, atau "unggah" (profile_avatar_url unggahan user).
+  /// avatar_url = foto profil akun hasil deteksi, tidak ditampilkan.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avatar_choice: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub background_url: Option<String>,
   #[serde(default)]
@@ -1233,6 +1238,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       let role = opt_profile_str("role", "role");
       let avatar_color = opt_profile_str("avatarColor", "avatar_color");
       let profile_avatar_url = opt_profile_str("profileAvatarUrl", "profile_avatar_url");
+      let avatar_choice = opt_profile_str("avatarChoice", "avatar_choice");
       let background_url = opt_profile_str("backgroundUrl", "background_url");
       let auth_state = item_obj
         .get("authState")
@@ -1357,6 +1363,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         role,
         avatar_color,
         profile_avatar_url,
+        avatar_choice,
         background_url,
         quota_text,
         quota_percent,

@@ -2407,7 +2407,13 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
           let mut locked = self.inner.lock().await;
-          locked.account_page_errors.insert(key, err.clone());
+          // 0.9.42: gagal kuota/status (mis. MH-KUOTA-05 HTTP 500)
+          // bukan page-error login. Menanamnya ke akun yang sudah
+          // Terhubung membuat grup menolak anggota itu. Hanya
+          // akun belum terbukti auth yang dicatat error halamannya.
+          if !was_authenticated {
+            locked.account_page_errors.insert(key, err.clone());
+          }
           if emit_notice {
             locked.notice = Some(err);
           }
