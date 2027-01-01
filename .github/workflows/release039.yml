@@ -1,0 +1,35 @@
+name: Release 0.9.39
+on:
+  push:
+    paths: ['.github/workflows/release039.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-hub-windows-installer
+          path: installer
+          run-id: 53172304811
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create pre-release with installer and source
+        run: |
+          set -euo pipefail
+          ls -la installer
+          printf '%s\n' 'Pre-release Muse Hub 0.9.39 untuk Windows.' '' 'Chat bawaan dan probe telah diperbaiki pada versi ini.' '' 'Catatan jujur:' '- Installer belum code-signed, sehingga Windows SmartScreen dapat menampilkan peringatan.' '- Runtime belum terbukti, termasuk untuk akun cadangan.' '- Gunakan sebagai pre-release untuk pengujian, bukan rilis stabil.' '' 'Asset: installer Windows (NSIS) dan source code (zip/tar.gz) dari GitHub.' > notes.md
+          TARGET=$(git rev-parse 7a12829)
+          if gh release view v0.9.39 >/dev/null 2>&1; then
+            gh release upload v0.9.39 installer/*.exe --clobber
+            gh release edit v0.9.39 --title "Muse Hub 0.9.39" --notes-file notes.md --prerelease
+          else
+            gh release create v0.9.39 installer/*.exe --target "$TARGET" --title "Muse Hub 0.9.39" --notes-file notes.md --prerelease
+          fi
+          gh release view v0.9.39
