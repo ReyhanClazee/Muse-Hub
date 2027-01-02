@@ -1,0 +1,63 @@
+name: Rilis Sementara 0.9.48
+
+on:
+  push:
+    paths:
+      - ".github/workflows/rilis-sementara-0-9-48.yml"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  rilis:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Unduh artefak installer dari run 53250692465
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 53250692465
+          github-token: ${{ github.token }}
+          path: artefak
+      - name: Buat pre-release v0.9.48
+        run: |
+          set -euo pipefail
+          find artefak -type f -printf '%s  %p\n' | sort -n
+          INSTALLER="$(find artefak -type f -iname '*setup*.exe' | head -n 1)"
+          if [ -z "$INSTALLER" ]; then INSTALLER="$(find artefak -type f -iname '*.exe' | head -n 1)"; fi
+          test -n "$INSTALLER"
+          mkdir -p rilis
+          cp "$INSTALLER" rilis/
+          INSTALLER="rilis/$(basename "$INSTALLER")"
+          TARGET="$(git rev-parse 5f35851)"
+          git archive --format=zip --prefix=muse-hub-0.9.48/ -o rilis/muse-hub-0.9.48-source.zip "$TARGET"
+          ls -la rilis
+          sha256sum rilis/* | tee rilis/SHA256SUMS.txt
+          INSTALLER_SHA="$(sha256sum "$INSTALLER" | cut -d' ' -f1)"
+          INSTALLER_SIZE="$(stat -c%s "$INSTALLER")"
+          {
+            echo "## Muse Hub 0.9.48 (pre-release)"
+            echo ""
+            echo "Revisi kode bersih. Isi ZIP di-push apa adanya ke main tanpa cherry-pick; docs/ dan .github/workflows/ dipertahankan, README diperbarui ke 0.9.48."
+            echo ""
+            echo "### Catatan jujur"
+            echo "- Bedah kuota jalur webview diperbaiki; persen belum terbukti runtime Windows."
+            echo "- Installer belum code-signed, jadi Windows SmartScreen dapat menampilkan peringatan."
+            echo "- Gunakan akun cadangan."
+            echo ""
+            echo "### Berkas"
+            echo "- Installer: $(basename "$INSTALLER") ($INSTALLER_SIZE byte)"
+            echo "- SHA256 installer: $INSTALLER_SHA"
+            echo "- Source: muse-hub-0.9.48-source.zip"
+            echo "- SHA256SUMS.txt berisi checksum semua berkas."
+            echo ""
+            echo "Build: workflow Build Muse Hub Windows run 53250692465 (sukses)."
+          } > catatan.md
+          cat catatan.md
+          gh release create v0.9.48 rilis/* --target "$TARGET" --title "Muse Hub 0.9.48" --notes-file catatan.md --prerelease
+          gh release view v0.9.48
