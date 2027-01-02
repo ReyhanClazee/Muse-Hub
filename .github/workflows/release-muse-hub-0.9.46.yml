@@ -1,0 +1,78 @@
+name: Release Muse Hub 0.9.46
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Create pre-release v0.9.46
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODE=48e7f089b42c581471479ad970a244b6e50896af
+          RUN=53225717212
+          test "$(gh api repos/ReyhanClazee/Muse-Hub/actions/runs/$RUN --jq .conclusion)" = success
+          test "$(gh api repos/ReyhanClazee/Muse-Hub/actions/runs/$RUN --jq .head_sha)" = "$CODE"
+          rm -rf /tmp/artifact /tmp/assets && mkdir -p /tmp/artifact /tmp/assets
+          gh run download "$RUN" --repo ReyhanClazee/Muse-Hub -n muse-hub-windows-installer -D /tmp/artifact
+          find /tmp/artifact -type f -ls
+          INSTALLER=$(find /tmp/artifact -type f -name '*.exe' | head -1)
+          test -n "$INSTALLER"
+          cp "$INSTALLER" /tmp/assets/
+          INSTALLER_NAME=$(basename "$INSTALLER")
+          INSTALLER_PATH=/tmp/assets/$INSTALLER_NAME
+          git archive --format=zip --prefix=muse-hub-0.9.46/ -o /tmp/assets/muse-hub-0.9.46-source.zip "$CODE"
+          INSTALLER_SIZE=$(stat -c%s "$INSTALLER_PATH")
+          INSTALLER_SHA=$(sha256sum "$INSTALLER_PATH" | cut -d' ' -f1)
+          SOURCE_SIZE=$(stat -c%s /tmp/assets/muse-hub-0.9.46-source.zip)
+          SOURCE_SHA=$(sha256sum /tmp/assets/muse-hub-0.9.46-source.zip | cut -d' ' -f1)
+          cat > /tmp/notes.md <<EOF
+          ## Muse Hub 0.9.46 (pre-release)
+
+          ### Perubahan
+          - Teks Aktivitas terbaru tidak kepotong.
+          - Kuota dibedah, jadi rincian pemakaiannya bisa dilihat lebih jelas.
+          - Akun cadangan.
+
+          ### Catatan jujur
+          - Installer Windows ini belum code-signed, jadi Windows SmartScreen mungkin menampilkan peringatan saat pertama kali dijalankan.
+          - Runtime Windows belum terbukti: workflow Build Muse Hub Windows berhasil membangun installer, tetapi aplikasi hasil build ini belum terbukti berjalan di Windows sungguhan.
+          - Ini pre-release, bukan rilis stabil.
+
+          ### Berkas
+          - $INSTALLER_NAME ($INSTALLER_SIZE byte)
+            SHA-256: $INSTALLER_SHA
+          - muse-hub-0.9.46-source.zip ($SOURCE_SIZE byte)
+            SHA-256: $SOURCE_SHA
+          - ZIP kode sumber yang di-push: muse-hub-0.9.46-revisi-kode-bersih.zip
+            SHA-256: 6e9920e3de8705c26f87b42ec02f5bcb42cf2214bbfe31d4b86c47ffe062779f
+
+          Commit: $CODE
+          Workflow Build Muse Hub Windows: https://github.com/ReyhanClazee/Muse-Hub/actions/runs/$RUN
+          EOF
+          cat /tmp/notes.md
+          if gh release view v0.9.46 --repo ReyhanClazee/Muse-Hub >/dev/null 2>&1; then
+            gh release upload v0.9.46 "$INSTALLER_PATH" /tmp/assets/muse-hub-0.9.46-source.zip --repo ReyhanClazee/Muse-Hub --clobber
+            gh release edit v0.9.46 --repo ReyhanClazee/Muse-Hub --title 'Muse Hub 0.9.46 (pre-release)' --notes-file /tmp/notes.md --prerelease
+          else
+            gh release create v0.9.46 "$INSTALLER_PATH" /tmp/assets/muse-hub-0.9.46-source.zip --repo ReyhanClazee/Muse-Hub --target "$CODE" --title 'Muse Hub 0.9.46 (pre-release)' --notes-file /tmp/notes.md --prerelease
+          fi
+          gh release view v0.9.46 --repo ReyhanClazee/Muse-Hub
+          git config user.name "ReyhanClazee"
+          git config user.email "reyhan@musehub.dev"
+          git pull --ff-only origin main
+          git rm .github/workflows/release-muse-hub-0.9.46.yml
+          git commit -m "Remove temporary release workflow"
+          git push origin main
