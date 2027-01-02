@@ -710,10 +710,15 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         ? Math.max(0, Math.min(100, Math.round(pct)))
         : null;
       const obj = { text: String(text).slice(0, 48), pct: cleanPct };
+      // 0.9.48: window wajib diisi; dulu hanya localStorage dan
+      // extractQuota membaca window.__musehubQuota yang tak pernah
+      // ada, jadi kuota webview tidak pernah sampai probe.
+      window.__musehubQuota = obj;
       try { localStorage.setItem('__musehub_cached_quota__', JSON.stringify(obj)); } catch (_) {}
     };
     const saveDetail = (detail) => {
       if (!detail || !detail.planLabel) return;
+      window.__musehubQuotaDetail = detail;
       try { localStorage.setItem('__musehub_cached_quota_detail_v2__', JSON.stringify(detail)); } catch (_) {}
       const rem = typeof detail.planUsedPercent === 'number'
         ? Math.max(0, Math.min(100, 100 - detail.planUsedPercent))
@@ -724,12 +729,15 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
 
     const mapSub = (node) => {
       if (!node || typeof node !== 'object') return null;
-      const s = (node.subscription && typeof node.subscription === 'object' && node.subscription.usage)
+      const s = (node.subscription && typeof node.subscription === 'object')
         ? node.subscription
         : node;
-      const u = s.usage;
+      const u = (s.usage && typeof s.usage === 'object') ? s.usage : s;
       if (!u || typeof u !== 'object') return null;
-      if (!('state' in u) && !('percentUsed' in u) && !('percent_used' in u) && !('quotaStatus' in u) && !('quota_status' in u)) {
+      if (!('state' in u) && !('percentUsed' in u) && !('percent_used' in u) && !('quotaStatus' in u) && !('quota_status' in u)
+        && !('percentRemaining' in u) && !('usagePercent' in u) && !('resetsAt' in u)
+        && !('usageRatio' in u) && !('usedPercent' in u) && !('percentageUsed' in u)
+        && !(('used' in u) && (('total' in u) || ('limit' in u)))) {
         return null;
       }
       const subType = s.subscriptionType || s.subscription_type || '';
@@ -738,7 +746,37 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         || (typeof s.usage_row_label === 'string' && s.usage_row_label.trim())
         || tierName
         || (subType === 'PAID' ? 'Paket berbayar' : subType === 'COMPLIMENTARY' ? 'Paket hadiah' : subType === 'FREE' ? 'Paket gratis' : 'Kuota dasar');
-      const rawPct = typeof u.percentUsed === 'number' ? u.percentUsed : u.percent_used;
+      // 0.9.48: bentuk persen seluas parser Rust (string, sisa,
+      // rasio, used/total, label eksplisit); persen server saja.
+      const numQ = (v) => {
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        if (typeof v === 'string') {
+          const n = parseFloat(v.trim().replace(/%$/, '').replace(',', '.'));
+          if (Number.isFinite(n)) return n;
+        }
+        return null;
+      };
+      let rawPct = numQ(u.percentUsed ?? u.percent_used ?? u.usagePercent
+        ?? u.usedPercent ?? u.percentageUsed ?? u.quotaUsedPercent);
+      if (rawPct === null) {
+        const remQ = numQ(u.percentRemaining ?? u.remainingPercent ?? u.percentLeft);
+        if (remQ !== null) rawPct = 100 - remQ;
+      }
+      if (rawPct === null) {
+        const ratioQ = numQ(u.usageRatio ?? u.usedRatio ?? u.ratio);
+        if (ratioQ !== null && ratioQ >= 0 && ratioQ <= 1) rawPct = ratioQ * 100;
+      }
+      if (rawPct === null) {
+        const usedQ = numQ(u.used ?? u.consumed);
+        const totalQ = numQ(u.total ?? u.limit ?? u.quota);
+        if (usedQ !== null && totalQ !== null && totalQ > 0) rawPct = usedQ / totalQ * 100;
+      }
+      if (rawPct === null) {
+        const lbl = String(s.usageRowValueLabel || s.usage_row_value_label || '');
+        const lm = lbl.match(/(\d+(?:[.,]\d+)?)\s*%/);
+        if (lm && /terpakai|used|usage|pemakaian/i.test(lbl)) rawPct = parseFloat(lm[1].replace(',', '.'));
+        else if (lm && /sisa|remaining|left|tersisa/i.test(lbl)) rawPct = 100 - parseFloat(lm[1].replace(',', '.'));
+      }
       const qStatus = u.quotaStatus || u.quota_status || '';
       let planUsedPercent = null;
       if (u.state !== 'UNLIMITED' && typeof rawPct === 'number' && Number.isFinite(rawPct)) {
@@ -812,13 +850,22 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         if (typeof item === 'function') {
           let src = '';
           try { src = Function.prototype.toString.call(item); } catch (_) { continue; }
+          // 0.9.48 AKAR: hasil match dulu DIBUANG (blok kosong),
+          // __musehubSubActionId/SubModId/PreloadModId tidak pernah
+          // diisi di mana pun, jadi callServer webview tidak pernah
+          // jalan dan kuota hanya bergantung POST Rust yang ditolak
+          // 409/500. Sekarang id disimpan dari chunk yang dimuat
+          // halaman sendiri (deployment saat ini, bukan tebakan).
           if (src.includes('fetchSubscriptionAction')) {
             const mAct = src.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\)/);
+            if (mAct) window.__musehubSubActionId = mAct[1];
             if (i > 0 && typeof chunk[i - 1] === 'number') {
+              window.__musehubSubModId = chunk[i - 1];
             }
           }
           if (src.includes('preloadHatchSettingsData')) {
             const mPre = src.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
+            if (mPre) window.__musehubPreloadModId = parseInt(mPre[1], 10);
           }
           if (src.includes('createServerReference')) {
             const reProf = /createServerReference\)\("([0-9a-f]{32,64})"[^)]*"((?:fetch|get)(?:User|Account|Profile|Viewer|Settings|Email|Identity|Me|CurrentUser|HatchUser|HatchProfile|HatchSettings|HatchEmail)[A-Za-z0-9_]*Action)"\)/g;
@@ -932,25 +979,54 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     window.__musehubRefreshBackendQuota = async (force) => {
       const now = Date.now();
       const curHost = (location.hostname || '').toLowerCase();
-      const tpGlobal = globalThis.TURBOPACK;
-      if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return;
+      if (curHost !== 'muse.ai' && !curHost.endsWith('.muse.ai')) return;
+      // 0.9.48: throttle + inflight; probe memanggil tiap tick,
+      // tanpa ini callServer/billing akan dispam ke server.
+      if (window.__musehubQuotaInflight) return;
+      if (!force && window.__musehubQuotaRefreshAt
+        && now - window.__musehubQuotaRefreshAt < 45000) return;
+      window.__musehubQuotaInflight = true;
+      window.__musehubQuotaRefreshAt = now;
+      const diag = (route, ok, code) => {
+        window.__musehubQuotaDiag = { route, ok: !!ok, code: String(code || ''), at: Date.now() };
+      };
       try {
-        const tp = window.__musehubTp || (tpGlobal && !Array.isArray(tpGlobal) ? tpGlobal : null);
-        if (!tp) return;
-        if (!window.__musehubSubModId && !window.__musehubPreloadModId && !window.__musehubScriptsScanned) {
+        const tpGlobal = globalThis.TURBOPACK;
+        const tpReady = tpGlobal && !Array.isArray(tpGlobal)
+          && typeof tpGlobal.push === 'function';
+        const tp = tpReady
+          ? (window.__musehubTp || tpGlobal) : null;
+        if (tp && !window.__musehubSubActionId && !window.__musehubScriptsScanned) {
           const scripts = Array.from(document.querySelectorAll('script[src*="/_next/static/"]'));
           for (const sc of scripts) {
             if (!sc.src) continue;
             try {
               const txt = await origFetch.call(window, sc.src, { cache: 'force-cache' }).then((r) => r.text());
               const mPre = txt.match(/\.A\((\d+)\)\.then\(\(\{preloadHatchSettingsData\b/);
+              if (mPre && !window.__musehubPreloadModId) {
+                window.__musehubPreloadModId = parseInt(mPre[1], 10);
+              }
               const mAct = txt.match(/createServerReference\)\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\)/);
+              if (mAct) window.__musehubSubActionId = mAct[1];
+              if (window.__musehubSubActionId && window.__musehubPreloadModId) break;
             } catch (_) {}
           }
+          window.__musehubScriptsScanned = true;
         }
-        if (!window.__musehubSubModId && window.__musehubPreloadModId && typeof tp.A === 'function') {
+        if (tp && window.__musehubPreloadModId && typeof tp.i === 'function') {
+          try {
+            const preMod = tp.i(window.__musehubPreloadModId);
+            if (preMod && typeof preMod.preloadHatchSettingsData === 'function') {
+              const preRes = await Promise.resolve(
+                preMod.preloadHatchSettingsData()).catch(() => null);
+              if (preRes) {
+                inspectNode(preRes, 0, false);
+                if (window.__musehubQuotaDetail) { diag('preload', true, 'ok'); return; }
+              }
+            }
+          } catch (_) {}
         }
-        if (window.__musehubSubModId && typeof tp.i === 'function') {
+        if (tp && window.__musehubSubModId && typeof tp.i === 'function') {
           const mod = tp.i(window.__musehubSubModId);
           const fn = mod && (mod.f || mod.default || Object.values(mod).find((x) => typeof x === 'function'));
           if (typeof fn === 'function') {
@@ -960,12 +1036,13 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
             if (mapped) {
               markAuthOk();
               saveDetail(mapped);
+              diag('modul', true, 'ok');
               return;
             }
           }
         }
         let callServerFn = null;
-        if (tp.c && typeof tp.c.values === 'function') {
+        if (tp && tp.c && typeof tp.c.values === 'function') {
           for (const m of tp.c.values()) {
             if (m && m.exports && typeof m.exports.callServer === 'function') {
               callServerFn = m.exports.callServer;
@@ -975,20 +1052,45 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         }
         const aid = window.__musehubSubActionId || '';
         if (callServerFn && aid) {
+          // callServer = runtime Next halaman sendiri: header
+          // action/deployment/router-state dibuat server-side
+          // bundle saat ini, bukan mimikri Rust yang ditolak.
           const res = await callServerFn(aid, [{ includeAgreement: true }]);
           inspectNode(res, 0, true);
           const mapped = mapSub(res);
           if (mapped) {
             markAuthOk();
             saveDetail(mapped);
+            diag('callServer', true, 'ok');
+            return;
           }
+          diag('callServer', false, 'tanpa-kuota');
         }
+        // Fallback same-origin dari browser sendiri (cookie +
+        // header asli WebView): endpoint yang sudah dikenal
+        // interceptor app ini.
+        try {
+          const r = await origFetch.call(window, '/api/billing/summary', {
+            credentials: 'include', cache: 'no-store',
+            headers: { Accept: 'application/json' }
+          });
+          if (r && r.ok) {
+            const txt = await r.text();
+            inspectText(txt);
+            if (window.__musehubQuotaDetail) { diag('billing', true, 'ok'); return; }
+            diag('billing', false, '200-tanpa-kuota');
+          } else {
+            diag('billing', false, r ? ('http-' + r.status) : 'jaringan');
+          }
+        } catch (_) { diag('billing', false, 'jaringan'); }
       } catch (err) {
         const msg = String(err && (err.message || err));
         if (/401|403|unauthenticated|unauthorized|authentication required|checkpoint/i.test(msg)) {
           markAuthInvalid('muse_sub_auth');
         }
+        diag('webview', false, msg.slice(0, 80));
       } finally {
+        window.__musehubQuotaInflight = false;
       }
     };
 
@@ -2361,6 +2463,10 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
 
       try {
+        // 0.9.48: cachedV2 dulu variabel tak terdefinisi
+        // (ReferenceError ditelan catch) — cache detail yang
+        // disimpan saveDetail tidak pernah dibaca kembali.
+        const cachedV2 = localStorage.getItem('__musehub_cached_quota_detail_v2__');
         if (cachedV2) {
           const d = JSON.parse(cachedV2);
           if (d && d.planLabel) {
@@ -2370,6 +2476,66 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
       } catch (_) {}
 
+      // 0.9.48: flight data __next_f halaman sendiri (server-
+      // rendered) — persen eksplisit percentUsed saja, pola sama
+      // dengan scan email yang sudah terbukti di probe ini.
+      try {
+        if (isPrimary && Array.isArray(self.__next_f)) {
+          const nfLen = self.__next_f.length;
+          if (window.__musehubQuotaFlightLen !== nfLen) {
+            window.__musehubQuotaFlightLen = nfLen;
+            for (let i = 0; i < nfLen; i++) {
+              const entry = self.__next_f[i];
+              const chunkStr = Array.isArray(entry) && typeof entry[1] === 'string'
+                ? entry[1] : (typeof entry === 'string' ? entry : '');
+              if (!chunkStr || chunkStr.length > 300000) continue;
+              const m = chunkStr.match(/\\?"percentUsed\\?"\s*:\s*\\?"?(\d+(?:[.,]\d+)?)/);
+              if (m) {
+                const used = Math.max(0, Math.min(100,
+                  Math.round(parseFloat(m[1].replace(',', '.')))));
+                const detail = {
+                  planLabel: 'Kuota dasar',
+                  planValue: 'Terpakai ' + used + '%',
+                  planSubtext: null, planUsedPercent: used,
+                  extraLabel: null, extraValue: null,
+                  extraSubtext: null, extraUsedPercent: null
+                };
+                window.__musehubQuotaDetail = detail;
+                window.__musehubQuotaDiag = { route: 'flight', ok: true, code: 'ok', at: Date.now() };
+                return { text: detail.planValue, pct: 100 - used, detail };
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
+      // 0.9.48: teks DOM hanya di halaman settings/subscription/
+      // billing (bukan chat, hindari persen dari isi percakapan),
+      // dan hanya frasa pemakaian/sisa eksplisit.
+      try {
+        if (/^\/(settings|subscription|billing|account)\b/.test(path)) {
+          const bodyText = (document.body && document.body.innerText) || '';
+          const mUsed = bodyText.match(/(?:terpakai|used|usage|pemakaian)[^%\n]{0,40}?(\d+(?:[.,]\d+)?)\s*%/i)
+            || bodyText.match(/(\d+(?:[.,]\d+)?)\s*%[^\n]{0,20}?(?:terpakai|used)/i);
+          const mRem = !mUsed && (bodyText.match(/(?:sisa|remaining|tersisa)[^%\n]{0,40}?(\d+(?:[.,]\d+)?)\s*%/i)
+            || bodyText.match(/(\d+(?:[.,]\d+)?)\s*%[^\n]{0,20}?(?:sisa|remaining|left)/i));
+          const m = mUsed || mRem;
+          if (m) {
+            const n = Math.max(0, Math.min(100,
+              Math.round(parseFloat(m[1].replace(',', '.')))));
+            const used = mUsed ? n : 100 - n;
+            const detail = {
+              planLabel: 'Kuota dasar',
+              planValue: 'Terpakai ' + used + '%',
+              planSubtext: null, planUsedPercent: used,
+              extraLabel: null, extraValue: null,
+              extraSubtext: null, extraUsedPercent: null
+            };
+            window.__musehubQuotaDiag = { route: 'dom-settings', ok: true, code: 'ok', at: Date.now() };
+            return { text: detail.planValue, pct: 100 - used, detail };
+          }
+        }
+      } catch (_) {}
 
       if (window.__musehubQuota && window.__musehubQuota.text && window.__musehubQuota.text !== '剩余额度 100%') {
         return { text: window.__musehubQuota.text, pct: window.__musehubQuota.pct ?? null, detail: null };

@@ -413,7 +413,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.47"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.48"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -792,6 +792,9 @@ assert.equal(quotaErrorLabel(new Error("MH-KUOTA-05 HTTP 405")),
   "MH-KUOTA-05 HTTP 405");
 assert.equal(quotaErrorLabel("MH-KUOTA-06"), "MH-KUOTA-06");
 assert.equal(quotaErrorLabel("apa pun"), null);
+  assert.equal(
+    quotaErrorLabel("MH-KUOTA-05 HTTP 500 jalur:billing:404,aksi:500"),
+    "MH-KUOTA-05 HTTP 500 jalur:billing:404,aksi:500");
 assert.match(quotaSyncMessage(1, 0, "MH-KUOTA-05 HTTP 404"),
   /MH-KUOTA-05 HTTP 404/);
 assert.match(mainSrc, /quotaErrorLabel\(e instanceof Error/);
@@ -975,5 +978,23 @@ console.log("test-chat-logic 0.9.44 hide-visual+kuota409: semua lolos");
     "quota_cross_combos", "quota_first_hex_token",
     "Server Action unavailable"])
     assert.ok(protoSrc.includes(label), label);
+  // 0.9.48 kuota fokus tunggal: jalur alternatif Rust +
+  // webview callServer hidup lagi (assignment tidak boleh hilang).
+  for (const label of ["/api/billing/summary", "/api/auth/check",
+    "/api/profile", "fetch_quota_endpoint", "quota_deployment_id",
+    "x-deployment-id", "quota_used_percent_from_label", "jalur:"])
+    assert.ok(protoSrc.includes(label), label);
+  for (const label of ["window.__musehubSubActionId = mAct[1]",
+    "window.__musehubSubModId = chunk[i - 1]",
+    "window.__musehubPreloadModId = parseInt(mPre[1], 10)",
+    "window.__musehubQuotaDetail = detail",
+    "window.__musehubQuota = obj",
+    "const cachedV2 = localStorage.getItem",
+    "__musehubQuotaInflight", "__musehubQuotaDiag",
+    "route: 'flight'", "route: 'dom-settings'",
+    "'/api/billing/summary'"])
+    assert.ok(probeSrc.includes(label), label);
+  // Lease/token tidak dipakai untuk kuota (efek samping VM).
+  assert.ok(!protoSrc.includes('fetch_quota_endpoint(&client, &cookie, "lease"'));
 }
-console.log("test-chat-logic 0.9.47 banner+panel+kuota409: semua lolos");
+console.log("test-chat-logic 0.9.48 kuota-jalur-alternatif: semua lolos");

@@ -46,7 +46,11 @@ export function quotaErrorLabel(raw: unknown): string | null {
   // tanpa cookie/token/HTML) ikut tampil agar 500 bisa didiagnosis.
   const reason = text.match(/alasan server: ([^\n]{1,160})/)?.[1]
     ?.trim().replace(/\)$/, "");
-  return reason ? `${m[0]} — alasan server: ${reason}` : m[0];
+  // 0.9.48: diagnostik jalur aman dari backend (status per jalur,
+  // tanpa secret) ikut tampil agar penolakan bisa dibedah.
+  const trail = text.match(/jalur:([a-z0-9:,\-]+)/i)?.[1];
+  const base = reason ? `${m[0]} — alasan server: ${reason}` : m[0];
+  return trail && !base.includes("jalur:") ? `${base} jalur:${trail}` : base;
 }
 
 // 0.9.42 akar bug grup: akun Terhubung (authenticated) yang punya

@@ -400,6 +400,39 @@ fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
   Some(format!("约 {days} 天后重置"))
 }
 
+/// 0.9.48: persen dari label server eksplisit saja
+/// ("Terpakai 42%"/"42% used"/sisa), bukan angka acak di teks.
+fn quota_used_percent_from_label(label: &str) -> Option<f64> {
+  let low = label.to_ascii_lowercase();
+  let pos = low.find('%')?;
+  let mut start = pos;
+  while start > 0 && (low.as_bytes()[start - 1].is_ascii_digit()
+    || matches!(low.as_bytes()[start - 1], b'.' | b','))
+  {
+    start -= 1;
+  }
+  if start == pos {
+    return None;
+  }
+  let n: f64 = low[start..pos].replace(',', ".").parse().ok()?;
+  if !(0.0..=100.0).contains(&n) {
+    return None;
+  }
+  if ["terpakai", "used", "usage", "pemakaian"]
+    .iter().any(|w| low.contains(w))
+    || label.contains("已使用") || label.contains("使用量")
+  {
+    Some(n)
+  } else if ["sisa", "remaining", "left", "tersisa"]
+    .iter().any(|w| low.contains(w))
+    || label.contains("剩余")
+  {
+    Some(100.0 - n)
+  } else {
+    None
+  }
+}
+
 fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
   let s = if node.get("subscription").and_then(|sub| sub.get("usage")).is_some() {
     node.get("subscription")?
@@ -475,6 +508,7 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
   let raw_pct = pick(&[
     "percentUsed", "percent_used", "usagePercent", "usage_percent",
     "usedPercent", "used_percent", "percent_used_value",
+    "percentageUsed", "quotaUsedPercent", "consumedPercent",
   ])
   .or_else(|| {
     pick(&[
@@ -495,8 +529,13 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
       .filter(|(_, t)| *t > 0.0)
       .map(|(used, total)| used / total * 100.0)
   });
+  let label_pct = s
+    .get("usageRowValueLabel")
+    .or_else(|| s.get("usage_row_value_label"))
+    .and_then(|v| v.as_str())
+    .and_then(quota_used_percent_from_label);
   let plan_used_percent = if state_str != "UNLIMITED" {
-    if let Some(p) = raw_pct.filter(|p| p.is_finite()) {
+    if let Some(p) = raw_pct.filter(|p| p.is_finite()).or(label_pct) {
       Some(p.round().clamp(0.0, 100.0) as u8)
     } else if q_status == "DEPLETED" {
       Some(100)
@@ -518,6 +557,7 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
   // Kunci usage ada tetapi semua nilai kosong/null bukan data nyata:
   // jangan fabrikasi detail "Kuota cukup" yang terlihat sukses.
   let has_real_data = raw_pct.is_some_and(|p| p.is_finite())
+    || label_pct.is_some()
     || !state_str.trim().is_empty()
     || !q_status.trim().is_empty()
     || resets_at.is_some()
@@ -857,6 +897,67 @@ fn muse_script_paths_from_html(html: &str) -> Vec<String> {
   paths
 }
 
+/// 0.9.48: id deployment Next dari HTML halaman saat ini
+/// (dpl_... / "deploymentId":"..."), untuk header
+/// x-deployment-id (skew protection). Build-id TIDAK dipakai:
+/// bukan deployment-id. Tanpa bukti di HTML = None, tidak dikarang.
+fn quota_deployment_id(html: &str) -> Option<String> {
+  for key in ["\"deploymentId\":\"", "deploymentId=\"", "x-deployment-id\":\""] {
+    if let Some(pos) = html.find(key) {
+      let tail = &html[pos + key.len()..];
+      let id: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+      if (8..=80).contains(&id.len()) {
+        return Some(id);
+      }
+    }
+  }
+  let mut from = 0;
+  while let Some(rel) = html[from..].find("dpl_") {
+    let pos = from + rel;
+    let id: String = html[pos..]
+      .chars()
+      .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+      .collect();
+    if (12..=80).contains(&id.len()) {
+      return Some(id);
+    }
+    from = pos + 4;
+  }
+  None
+}
+
+/// 0.9.48 jalur alternatif terbukti kode (nama endpoint ada di
+/// interceptor webview + inspectText mem-parse subscription dari
+/// JSON /api/*): billing/summary, auth/check, profile. Semua
+/// read-only, cookie hanya ke muse.ai, parse parser yang sama.
+/// Err = kode diagnostik aman "nama:status"/"nama:tanpa-kuota".
+async fn fetch_quota_endpoint(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  name: &'static str,
+  method: &'static str,
+  path: &'static str,
+) -> Result<(Option<String>, Option<u8>, QuotaDetail), String> {
+  let url = format!("{MUSE_ORIGIN}{path}");
+  let req = if method == "POST" {
+    client.post(url).headers(muse_headers(cookie_header))
+      .json(&serde_json::json!({}))
+  } else {
+    client.get(url).headers(muse_headers(cookie_header))
+  };
+  let resp = req.send().await.map_err(|_| format!("{name}:jaringan"))?;
+  let status = resp.status().as_u16();
+  let body = resp.text().await.map_err(|_| format!("{name}:jaringan"))?;
+  if !(200..300).contains(&status) {
+    return Err(format!("{name}:{status}"));
+  }
+  parse_muse_subscription_response(&body)
+    .ok_or_else(|| format!("{name}:{status}-tanpa-kuota"))
+}
+
 /// Discovery action-id + rute halaman yang benar: GET "/" mengikuti
 /// redirect, rute final (path URL sesudah redirect) adalah halaman
 /// yang memuat chunk action itu, jadi POST server-action ke rute
@@ -864,7 +965,8 @@ fn muse_script_paths_from_html(html: &str) -> Vec<String> {
 async fn discover_muse_sub_action_id(
   client: &reqwest::Client,
   cookie_header: &str,
-) -> Option<(Vec<String>, String)> {
+) -> Option<(Vec<String>, String, Option<String>,
+  Option<(Option<String>, Option<u8>, QuotaDetail)>)> {
   let resp = client
     .get(format!("{MUSE_ORIGIN}/"))
     .headers(muse_headers(cookie_header))
@@ -876,6 +978,11 @@ async fn discover_muse_sub_action_id(
     if path.is_empty() { "/".to_string() } else { path }
   };
   let html = resp.text().await.ok()?;
+  // 0.9.48: flight data HTML yang sama mungkin sudah memuat
+  // subscription server-rendered; deployment-id untuk varian
+  // header skew. Keduanya dari respons server yang sama.
+  let deployment = quota_deployment_id(&html);
+  let html_quota = parse_muse_subscription_response(&html);
   // 0.9.47: kandidat jendela dari HTML/batch awal tidak lagi
   // menghentikan scan; exact di chunk berikutnya didahulukan,
   // jendela hanya cadangan sesudah semua batch (deadline pemanggil).
@@ -887,7 +994,7 @@ async fn discover_muse_sub_action_id(
         ids.push(id);
       }
     }
-    return Some((ids, route));
+    return Some((ids, route, deployment, html_quota));
   }
   let mut window_ids = html_window;
   let script_paths = muse_script_paths_from_html(&html);
@@ -927,13 +1034,13 @@ async fn discover_muse_sub_action_id(
           exact_ids.push(id);
         }
       }
-      return Some((exact_ids, route));
+      return Some((exact_ids, route, deployment, html_quota));
     }
   }
-  if window_ids.is_empty() {
+  if window_ids.is_empty() && html_quota.is_none() {
     None
   } else {
-    Some((window_ids, route))
+    Some((window_ids, route, deployment, html_quota))
   }
 }
 
@@ -1098,6 +1205,7 @@ async fn post_muse_sub_action(
   route: &str,
   variant: QuotaVariant,
   include_agreement: bool,
+  deployment: Option<&str>,
 ) -> Result<(Option<String>, Option<u8>, QuotaDetail), String> {
   let mut h = muse_headers(cookie_header);
   h.insert(
@@ -1121,6 +1229,11 @@ async fn post_muse_sub_action(
         "%5B%22%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%5D%7D%2Cnull%2Cnull%2Ctrue%5D",
       ),
     );
+  }
+  if let Some(d) = deployment {
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(d) {
+      h.insert(reqwest::header::HeaderName::from_static("x-deployment-id"), v);
+    }
   }
   if let Ok(v) = reqwest::header::HeaderValue::from_str(action_id) {
     h.insert(reqwest::header::HeaderName::from_static("next-action"), v);
@@ -1221,14 +1334,55 @@ pub async fn fetch_account_status(
       (DEFAULT_MUSE_SUB_ACTION_ID.to_string(), "/".to_string(), 0)
     });
   let started = Instant::now();
-  let post = |id: String, route: String, variant: u8, include_agreement: bool| {
+  // 0.9.48: jalur alternatif DULU, paralel, maks 3 dtk total.
+  // Server Action Rust ditolak bergantian 409/500 di 0.9.42-47
+  // walau semua varian id/header/payload/rute dicoba; endpoint
+  // JSON biasa tidak bergantung action-id/deployment sama sekali.
+  let mut trail: Vec<String> = Vec::new();
+  {
+    let eps: [(&str, &str, &str); 3] = [
+      ("billing", "GET", "/api/billing/summary"),
+      ("cek", "POST", "/api/auth/check"),
+      ("profil", "GET", "/api/profile"),
+    ];
+    let futs = eps.iter().map(|(name, method, path)| {
+      let client = client.clone();
+      let cookie = cookie_header.to_string();
+      async move {
+        match tokio::time::timeout(
+          Duration::from_secs(3),
+          fetch_quota_endpoint(&client, &cookie, name, method, path),
+        )
+        .await
+        {
+          Ok(r) => r,
+          Err(_) => Err(format!("{name}:timeout")),
+        }
+      }
+    });
+    for r in futures_util::future::join_all(futs).await {
+      match r {
+        Ok((quota_text, quota_percent, quota_detail)) => {
+          return ProtocolOutcome::Ok(MuseAccountStatus {
+            quota_text,
+            quota_percent,
+            quota_detail: Some(quota_detail),
+          });
+        }
+        Err(diag) => trail.push(diag),
+      }
+    }
+  }
+  let post = |id: String, route: String, variant: u8,
+              include_agreement: bool, deployment: Option<String>| {
     let client = client.clone();
     let cookie = cookie_header.to_string();
     async move {
       let v = QUOTA_VARIANTS[(variant as usize).min(2)];
       match tokio::time::timeout(
         Duration::from_secs(4),
-        post_muse_sub_action(&client, &cookie, &id, &route, v, include_agreement),
+        post_muse_sub_action(&client, &cookie, &id, &route, v,
+          include_agreement, deployment.as_deref()),
       )
       .await
       {
@@ -1239,7 +1393,7 @@ pub async fn fetch_account_status(
   };
   let mut used = (action_id.clone(), route.clone(), variant0);
   let mut tried: Vec<(String, String, u8)> = vec![used.clone()];
-  let mut parsed = post(action_id.clone(), route.clone(), variant0, true).await;
+  let mut parsed = post(action_id.clone(), route.clone(), variant0, true, None).await;
   if matches!(&parsed, Err(e) if quota_stale_suspect(e))
     && started.elapsed() < Duration::from_secs(10)
   {
@@ -1252,7 +1406,17 @@ pub async fn fetch_account_status(
     .ok()
     .flatten();
     let mut cross_ids: Vec<(String, String)> = Vec::new();
-    if let Some((fresh_ids, fresh_route)) = discovered {
+    let mut deployment: Option<String> = None;
+    if let Some((fresh_ids, fresh_route, fresh_deployment, html_quota)) =
+      discovered
+    {
+      deployment = fresh_deployment;
+      // Flight HTML server-rendered sudah memuat kuota nyata:
+      // pakai itu, jangan spam POST yang ditolak server.
+      if let Some(q) = html_quota {
+        parsed = Ok(q);
+        trail.push("flight:ok".to_string());
+      }
       for fresh_id in fresh_ids.iter().take(4) {
         cross_ids.push((fresh_id.clone(), fresh_route.clone()));
       }
@@ -1272,7 +1436,7 @@ pub async fn fetch_account_status(
         }
         used = combo.clone();
         tried.push(combo);
-        parsed = post(fresh_id, fresh_route.clone(), used.2, true).await;
+        parsed = post(fresh_id, fresh_route.clone(), used.2, true, None).await;
       }
     }
     if !cross_ids.iter().any(|c| c.0 == action_id && c.1 == route) {
@@ -1288,12 +1452,22 @@ pub async fn fetch_account_status(
       }
       used = combo.clone();
       tried.push(combo);
-      parsed = post(used.0.clone(), used.1.clone(), used.2, true).await;
+      parsed = post(used.0.clone(), used.1.clone(), used.2, true, None).await;
     }
     // Combo utama untuk agreement-false/rute-root: kandidat
     // exact pertama di varian browser (0), bukan combo terakhir.
     if let Some((pid, proute)) = cross_ids.first() {
       used = (pid.clone(), proute.clone(), 0);
+    }
+    // 0.9.48: varian header deployment (skew protection) sekali,
+    // hanya bila id deployment terbaca dari HTML server sendiri.
+    if matches!(&parsed, Err(e) if quota_stale_suspect(e))
+      && deployment.is_some()
+      && started.elapsed() < Duration::from_secs(14)
+    {
+      parsed = post(used.0.clone(), used.1.clone(), used.2, true,
+        deployment.clone()).await;
+      trail.push("deployment:dicoba".to_string());
     }
     // 0.9.45: masih 409 sesudah discovery+varian header = coba
     // sekali payload includeAgreement:false (konflik state
@@ -1302,7 +1476,7 @@ pub async fn fetch_account_status(
     if matches!(&parsed, Err(e) if quota_is_http_409(e))
       && started.elapsed() < Duration::from_secs(14)
     {
-      parsed = post(used.0.clone(), used.1.clone(), used.2, false).await;
+      parsed = post(used.0.clone(), used.1.clone(), used.2, false, None).await;
     }
     // 0.9.46: masih 409 dan rute bukan root = satu percobaan
     // baca ke root; variabel berubah hanya rute+Referer.
@@ -1314,9 +1488,40 @@ pub async fn fetch_account_status(
         if !tried.contains(&combo) {
           used = combo.clone();
           tried.push(combo);
-          parsed = post(used.0.clone(), alt.to_string(), used.2, true).await;
+          parsed = post(used.0.clone(), alt.to_string(), used.2, true, None).await;
         }
       }
+    }
+  }
+
+  // 0.9.48 fallback terakhir: GET RSC halaman root (payload
+  // flight server-rendered, read-only) bila semua jalur gagal.
+  if matches!(&parsed, Err(e) if quota_stale_suspect(e))
+    && started.elapsed() < Duration::from_secs(16)
+  {
+    let client2 = client.clone();
+    let cookie2 = cookie_header.to_string();
+    let rsc = tokio::time::timeout(Duration::from_secs(3), async move {
+      let mut h = muse_headers(&cookie2);
+      h.insert(reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("text/x-component"));
+      h.insert(reqwest::header::HeaderName::from_static("rsc"),
+        reqwest::header::HeaderValue::from_static("1"));
+      let resp = client2.get(format!("{MUSE_ORIGIN}/")).headers(h)
+        .send().await.map_err(|_| "rsc:jaringan".to_string())?;
+      let status = resp.status().as_u16();
+      let body = resp.text().await.map_err(|_| "rsc:jaringan".to_string())?;
+      if !(200..300).contains(&status) {
+        return Err(format!("rsc:{status}"));
+      }
+      parse_muse_subscription_response(&body)
+        .ok_or_else(|| format!("rsc:{status}-tanpa-kuota"))
+    })
+    .await;
+    match rsc {
+      Ok(Ok(q)) => parsed = Ok(q),
+      Ok(Err(diag)) => trail.push(diag),
+      Err(_) => trail.push("rsc:timeout".to_string()),
     }
   }
 
@@ -1333,7 +1538,15 @@ pub async fn fetch_account_status(
       // 0.9.45: combo proven yang gagal usang tidak diulang
       // sebagai percobaan pertama sinkron berikutnya.
       clear_cached_sub_action_if_stale(&used.0, &used.1, &code);
-      ProtocolOutcome::FallbackWebView(code)
+      // Diagnostik aman: kode + jalur yang dicoba (status saja,
+      // tanpa cookie/token/action-id) agar penolakan server
+      // berikutnya bisa dibedah dari satu baris toast.
+      let aksi = code.split("HTTP ").nth(1)
+        .and_then(|t| t.get(..3)).unwrap_or("-");
+      trail.push(format!("aksi:{aksi}"));
+      ProtocolOutcome::FallbackWebView(format!(
+        "{code} jalur:{}", trail.join(",")
+      ))
     }
   }
 }
@@ -12466,6 +12679,32 @@ mod tests {
     let paths = muse_script_paths_from_html(html);
     assert_eq!(paths[0], "/_next/static/chunks/settings-2.js?v=3");
     assert!(paths.iter().any(|p| p.ends_with("main-1.js")));
+    // 0.9.48 fixture jalur alternatif: billing/profile/auth-check
+    // JSON, flight HTML ter-escape, label eksplisit, deployment.
+    assert_eq!(rem_of(r#"{"billing":{"subscription":{"usage":{"percentUsed":63}}}}"#),
+      Some(Some(37)));
+    assert_eq!(rem_of(r#"{"ok":true,"user":{"subscription":{"usage":{"percentRemaining":"80"}}}}"#),
+      Some(Some(80)));
+    assert_eq!(rem_of(r#"{"profile":{"usage":{"used":1,"limit":4}}}"#),
+      Some(Some(75)));
+    assert_eq!(rem_of(r#"<script>self.__next_f.push([1,"{\"percentUsed\":55}"])</script>"#),
+      Some(Some(45)));
+    assert_eq!(rem_of(r#"{"subscription":{"usageRowValueLabel":"Terpakai 42%","usage":{"state":"ACTIVE"}}}"#),
+      Some(Some(58)));
+    assert_eq!(rem_of(r#"{"subscription":{"usageRowValueLabel":"Sisa 30%","usage":{"state":"ACTIVE"}}}"#),
+      Some(Some(30)));
+    // Label tanpa frasa pemakaian/sisa tidak dikarang jadi persen.
+    assert_eq!(quota_used_percent_from_label("Diskon 42%"), None);
+    assert_eq!(quota_used_percent_from_label("42% used"), Some(42.0));
+    assert_eq!(
+      quota_deployment_id(r#"<script>{"deploymentId":"dpl_abc123XYZ"}</script>"#).as_deref(),
+      Some("dpl_abc123XYZ"));
+    assert_eq!(
+      quota_deployment_id("asset dpl_12345678abcdef.js").as_deref(),
+      Some("dpl_12345678abcdef"));
+    // Build-id bukan deployment-id: tidak dikirim sebagai header.
+    assert_eq!(quota_deployment_id(r#"{"buildId":"abc123"}"#), None);
+    assert_eq!(quota_deployment_id("<html>tanpa deployment</html>"), None);
   }
 
   #[test]
