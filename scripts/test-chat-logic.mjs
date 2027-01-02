@@ -413,7 +413,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.45"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.46"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -947,5 +947,16 @@ console.log("test-chat-logic 0.9.44 hide-visual+kuota409: semua lolos");
   for (const label of ["quota_is_http_409", "includeAgreement\\\":false",
     "quota_should_clear_cache", "clear_cached_sub_action_if_stale"])
     assert.ok(protoSrc.includes(label), label);
+  // 0.9.46 overflow: grid kartu bersama wajib minmax(0,1fr),
+  // anak grid min-width:0, meta overflow-wrap:anywhere.
+  for (const sel of [".recent-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)",
+    ".token-info{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)",
+    ".recent-grid>*,.token-info>*", "overflow-wrap:anywhere"])
+    assert.ok(cssSrc.includes(sel), sel);
+  assert.ok(!/\.recent-grid\{display:grid;grid-template-columns:1fr 1fr/.test(cssSrc));
+  // 0.9.46 kuota: kandidat id bergantian + rute alternatif root.
+  for (const label of ["extract_muse_sub_action_ids_from_script",
+    "quota_alt_route", "fresh_ids.into_iter().take(4)"])
+    assert.ok(protoSrc.includes(label), label);
 }
-console.log("test-chat-logic 0.9.45 ACL-hide+kuota409: semua lolos");
+console.log("test-chat-logic 0.9.46 overflow+kuota409: semua lolos");

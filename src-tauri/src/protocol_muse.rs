@@ -703,12 +703,51 @@ fn parse_muse_subscription_response(body: &str) -> Option<(Option<String>, Optio
   None
 }
 
-fn extract_muse_sub_action_id_from_script(js: &str) -> Option<String> {
-  // 0.9.41: jendela 2000 char (argumen createServerReference
-  // Turbopack bisa panjang), semua kemunculan needle dicoba, dan
-  // id = token hex pertama sesudah createServerReference( —
-  // bukan hex terdekat needle yang bisa jadi hash lain.
+fn quota_hex_id(tok: &str) -> bool {
+  (32..=64).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 0.9.46 bedah kuota 409 (lubang belum dicoba): dulu ekstraksi
+/// hanya mengambil kandidat PERTAMA. Kemunculan needle
+/// fetchSubscriptionAction di luar panggilan
+/// createServerReference-nya (mis. daftar ekspor) bisa menunjuk
+/// hex action lain dalam jendela 2000 char; id salah yang sama
+/// lalu diulang deterministik tiap discovery dan semua varian
+/// header/payload tetap 409. Sekarang semua kandidat dikumpulkan:
+/// panggilan persis createServerReference(...,"fetchSubscription
+/// Action") didahulukan, lalu pola jendela lama; dedup, maks 6,
+/// dicoba bergantian saat tersangka usang (baca idempoten).
+fn extract_muse_sub_action_ids_from_script(js: &str) -> Vec<String> {
   let needle = "fetchSubscriptionAction";
+  let mut out: Vec<String> = Vec::new();
+  let push = |id: &str, out: &mut Vec<String>| {
+    if quota_hex_id(id) && !out.iter().any(|x| x == id) && out.len() < 6 {
+      out.push(id.to_string());
+    }
+  };
+  // Panggilan persis: needle sebagai argumen sesudah
+  // createServerReference dalam jarak argumen wajar (<=2000).
+  let mut from = 0usize;
+  while let Some(rel) = js[from..].find("createServerReference") {
+    let pos = from + rel;
+    from = pos + "createServerReference".len();
+    let seg = &js[pos..(pos + 2000).min(js.len())];
+    if let Some(npos) = seg.find(needle) {
+      // Needle harus argumen panggilan ini: belum ada penutup
+      // panggilan ");" sebelum needle (kalau ada, needle itu
+      // kemunculan lain, bukan argumen action ini).
+      if seg[..npos].contains(");") {
+        continue;
+      }
+      for tok in seg[..npos].split('"').skip(1).step_by(2) {
+        if quota_hex_id(tok) {
+          push(tok, &mut out);
+          break;
+        }
+      }
+    }
+  }
+  // Pola lama per kemunculan needle (jendela 2000 char ke belakang).
   let mut search_from = 0usize;
   while let Some(rel) = js[search_from..].find(needle) {
     let pos = search_from + rel;
@@ -719,23 +758,28 @@ fn extract_muse_sub_action_id_from_script(js: &str) -> Option<String> {
       continue;
     };
     let seg = &slice[ref_idx..];
-    let mut quoted = seg.split('"').skip(1).step_by(2);
-    if let Some(first) = quoted.next() {
-      if (32..=64).contains(&first.len())
-        && first.bytes().all(|b| b.is_ascii_hexdigit())
-      {
-        return Some(first.to_string());
+    let mut found = false;
+    for tok in seg.split('"').skip(1).step_by(2) {
+      if quota_hex_id(tok) {
+        push(tok, &mut out);
+        found = true;
+        break;
       }
     }
-    for part in seg.split('"').rev() {
-      if (32..=64).contains(&part.len())
-        && part.bytes().all(|b| b.is_ascii_hexdigit())
-      {
-        return Some(part.to_string());
+    if !found {
+      for part in seg.split('"').rev() {
+        if quota_hex_id(part) {
+          push(part, &mut out);
+          break;
+        }
       }
     }
   }
-  None
+  out
+}
+
+fn extract_muse_sub_action_id_from_script(js: &str) -> Option<String> {
+  extract_muse_sub_action_ids_from_script(js).into_iter().next()
 }
 
 /// Kumpulkan path chunk dari HTML (termasuk bentuk ter-escape
@@ -783,7 +827,7 @@ fn muse_script_paths_from_html(html: &str) -> Vec<String> {
 async fn discover_muse_sub_action_id(
   client: &reqwest::Client,
   cookie_header: &str,
-) -> Option<(String, String)> {
+) -> Option<(Vec<String>, String)> {
   let resp = client
     .get(format!("{MUSE_ORIGIN}/"))
     .headers(muse_headers(cookie_header))
@@ -795,8 +839,9 @@ async fn discover_muse_sub_action_id(
     if path.is_empty() { "/".to_string() } else { path }
   };
   let html = resp.text().await.ok()?;
-  if let Some(id) = extract_muse_sub_action_id_from_script(&html) {
-    return Some((id, route));
+  let html_ids = extract_muse_sub_action_ids_from_script(&html);
+  if !html_ids.is_empty() {
+    return Some((html_ids, route));
   }
   let script_paths = muse_script_paths_from_html(&html);
   // Batch 8 paralel: 64 chunk sekuensial bisa melewati deadline.
@@ -806,22 +851,29 @@ async fn discover_muse_sub_action_id(
       let cookie = cookie_header.to_string();
       let url = format!("{MUSE_ORIGIN}{path}");
       async move {
-        let js = client
-          .get(url)
-          .headers(muse_headers(&cookie))
-          .send()
-          .await
-          .ok()?
-          .text()
-          .await
-          .ok()?;
-        extract_muse_sub_action_id_from_script(&js)
+        let Ok(resp) = client.get(url).headers(muse_headers(&cookie)).send().await
+        else {
+          return Vec::new();
+        };
+        let Ok(js) = resp.text().await else {
+          return Vec::new();
+        };
+        extract_muse_sub_action_ids_from_script(&js)
       }
     });
+    // 0.9.46: kumpulkan kandidat dari batch pertama yang
+    // menghasilkan id (bukan hanya id pertama) agar id salah
+    // tangkap tidak mengunci semua percobaan ke 409 yang sama.
+    let mut ids: Vec<String> = Vec::new();
     for found in futures_util::future::join_all(futs).await {
-      if let Some(id) = found {
-        return Some((id, route));
+      for id in found {
+        if !ids.contains(&id) && ids.len() < 6 {
+          ids.push(id);
+        }
       }
+    }
+    if !ids.is_empty() {
+      return Some((ids, route));
     }
   }
   None
@@ -861,6 +913,17 @@ fn quota_server_reason(body: &str) -> Option<String> {
         .to_string(),
     );
   }
+  if low.contains("agreement") {
+    return Some(
+      "Konflik state agreement di server (payload includeAgreement ditolak)"
+        .to_string(),
+    );
+  }
+  if low.contains("version skew") || low.contains("skew protection") {
+    return Some(
+      "Versi klien/server tidak cocok (deployment berubah)".to_string(),
+    );
+  }
   if low.contains("server action") && low.contains("not found") {
     return Some(
       "Server Action tidak ditemukan di server (action-id usang atau deployment berubah)"
@@ -894,6 +957,14 @@ fn quota_server_reason(body: &str) -> Option<String> {
           break;
         }
       }
+    }
+  }
+  // 0.9.46: badan 409 plain-text pendek (bukan HTML/RSC panjang)
+  // ikut terparse tersanitasi agar alasan server tidak hilang.
+  if candidate.is_none() {
+    let t = body.trim();
+    if t.len() <= 200 && !t.contains('<') && !t.contains("\\u") {
+      candidate = Some(t.to_string());
     }
   }
   let raw = candidate?;
@@ -1031,6 +1102,15 @@ fn quota_is_http_409(err: &str) -> bool {
   err.contains("HTTP 409")
 }
 
+/// 0.9.46: rute alternatif yang belum pernah dicoba — selama ini
+/// hanya satu rute per sinkron (cache/default root atau rute
+/// final discovery). Bila rute discovery bukan root dan tetap
+/// 409, satu percobaan baca ke root (Referer ikut root) menutup
+/// tersangka rute tanpa mengarang rute settings yang tak terbukti.
+fn quota_alt_route(route: &str) -> Option<&'static str> {
+  if route == "/" { None } else { Some("/") }
+}
+
 /// 0.9.45: cache combo proven yang baru saja gagal tersangka
 /// usang (termasuk 409 sesudah discovery+varian) wajib
 /// diinvalidasi; dulu cache tidak pernah dibersihkan sehingga
@@ -1101,15 +1181,24 @@ pub async fn fetch_account_status(
     .await
     .ok()
     .flatten();
-    if let Some((fresh_id, fresh_route)) = discovered {
-      if fresh_id != used.0 || fresh_route != used.1 {
-        used = (fresh_id.clone(), fresh_route.clone(), used.2);
-        // Combo segar belum pernah dicoba; varian cache tetap
-        // dicoba dulu untuk id/rute baru ini.
-        if !tried.contains(&used) {
-          tried.push(used.clone());
-          parsed = post(fresh_id, fresh_route, used.2, true).await;
+    if let Some((fresh_ids, fresh_route)) = discovered {
+      // 0.9.46: coba kandidat id bergantian (maks 4) di rute
+      // discovery; kandidat pertama yang sama dengan combo gagal
+      // dilewati, kandidat berikutnya yang dulu tak pernah dicoba
+      // kini dapat memutus 409 id-salah-tangkap.
+      for fresh_id in fresh_ids.into_iter().take(4) {
+        if !matches!(&parsed, Err(e) if quota_stale_suspect(e))
+          || started.elapsed() >= Duration::from_secs(12)
+        {
+          break;
         }
+        let combo = (fresh_id.clone(), fresh_route.clone(), used.2);
+        if tried.contains(&combo) {
+          continue;
+        }
+        used = combo.clone();
+        tried.push(combo);
+        parsed = post(fresh_id, fresh_route.clone(), used.2, true).await;
       }
     }
     // Varian header terbukti kode dari awal (tree+RSC -> tanpa
@@ -1134,6 +1223,20 @@ pub async fn fetch_account_status(
       && started.elapsed() < Duration::from_secs(14)
     {
       parsed = post(used.0.clone(), used.1.clone(), used.2, false).await;
+    }
+    // 0.9.46: masih 409 dan rute bukan root = satu percobaan
+    // baca ke root; variabel berubah hanya rute+Referer.
+    if matches!(&parsed, Err(e) if quota_is_http_409(e))
+      && started.elapsed() < Duration::from_secs(14)
+    {
+      if let Some(alt) = quota_alt_route(&used.1) {
+        let combo = (used.0.clone(), alt.to_string(), used.2);
+        if !tried.contains(&combo) {
+          used = combo.clone();
+          tried.push(combo);
+          parsed = post(used.0.clone(), alt.to_string(), used.2, true).await;
+        }
+      }
     }
   }
 
@@ -12197,6 +12300,26 @@ mod tests {
       "/",
       "MH-KUOTA-05 HTTP 409"
     ));
+    // 0.9.46: kandidat id — panggilan persis didahulukan dari
+    // hex action lain yang muncul sebelum needle ekspor, dedup.
+    let wrong = "b".repeat(40);
+    let right = "a".repeat(40);
+    let js = format!(
+      "createServerReference)(\"{wrong}\",callServer,\"lainAction\");export{{fetchSubscriptionAction}};createServerReference)(\"{right}\",callServer,void 0,void 0,\"fetchSubscriptionAction\");createServerReference)(\"{right}\",callServer,\"fetchSubscriptionAction\")"
+    );
+    assert_eq!(
+      extract_muse_sub_action_ids_from_script(&js),
+      vec![right.clone(), wrong.clone()]
+    );
+    assert_eq!(quota_alt_route("/network"), Some("/"));
+    assert_eq!(quota_alt_route("/"), None);
+    assert!(quota_server_reason("Conflict: agreement state mismatch")
+      .is_some_and(|r| r.contains("agreement")));
+    assert_eq!(
+      quota_server_reason("Conflict, please retry").as_deref(),
+      Some("Conflict, please retry")
+    );
+    assert!(quota_server_reason(&"x".repeat(300)).is_none());
   }
 
   #[test]
