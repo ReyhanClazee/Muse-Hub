@@ -1,0 +1,45 @@
+name: Apply Muse Hub 0.9.46
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify and apply ZIP as-is
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP=.incoming/muse-hub-0.9.46-revisi-kode-bersih.zip
+          echo "6e9920e3de8705c26f87b42ec02f5bcb42cf2214bbfe31d4b86c47ffe062779f  $ZIP" | sha256sum -c -
+          rm -rf /tmp/muse-hub-extract && mkdir -p /tmp/muse-hub-extract
+          unzip -q "$ZIP" -d /tmp/muse-hub-extract
+          SRC=/tmp/muse-hub-extract
+          if [ ! -f "$SRC/package.json" ]; then
+            FOUND=$(find "$SRC" -maxdepth 2 -name package.json | head -1)
+            test -n "$FOUND"
+            SRC=$(dirname "$FOUND")
+          fi
+          echo "Source root: $SRC"
+          grep -q '"version": "0.9.46"' "$SRC/package.json"
+          rsync -a --delete --exclude='.git/' --exclude='.incoming/' --exclude='docs/' --exclude='.github/workflows/' "$SRC"/ ./
+          sed -i -E 's/0\.9\.[0-9]+/0.9.46/g' README.md
+          grep -q '0.9.46' README.md
+          git rm -r --cached .incoming >/dev/null 2>&1 || true
+          rm -rf .incoming
+          rm -f .github/workflows/apply-muse-hub-0.9.46.yml
+          git config user.name "ReyhanClazee"
+          git config user.email "reyhan@musehub.dev"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "Release Muse Hub 0.9.46"
+          git push origin main
