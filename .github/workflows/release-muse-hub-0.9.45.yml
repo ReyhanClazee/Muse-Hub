@@ -1,0 +1,79 @@
+name: Release Muse Hub 0.9.45
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUN_ID: '53220024976'
+      TARGET: '43bf2c86ca2a19a1d22bdc536585f13526b71f34'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 43bf2c86ca2a19a1d22bdc536585f13526b71f34
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: muse-hub-windows
+          path: artifact
+          run-id: 53220024976
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create pre-release v0.9.45
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view v0.9.45 >/dev/null 2>&1; then
+            echo 'Release v0.9.45 already exists; refusing to overwrite.'
+            exit 1
+          fi
+          find artifact -type f -ls
+          INSTALLER="$(find artifact -type f -name '*0.9.45*setup.exe' | head -n 1)"
+          test -n "$INSTALLER"
+          cp "$INSTALLER" .
+          INSTALLER="$(basename "$INSTALLER")"
+          git archive --format=zip --prefix=muse-hub-0.9.45/ -o muse-hub-0.9.45-source.zip "$TARGET"
+          ISIZE="$(stat -c%s "$INSTALLER")"
+          ISHA="$(sha256sum "$INSTALLER" | awk '{print $1}')"
+          SSIZE="$(stat -c%s muse-hub-0.9.45-source.zip)"
+          SSHA="$(sha256sum muse-hub-0.9.45-source.zip | awk '{print $1}')"
+          echo "INSTALLER=$INSTALLER"
+          echo "INSTALLER_SIZE=$ISIZE"
+          echo "INSTALLER_SHA256=$ISHA"
+          echo "SOURCE_SIZE=$SSIZE"
+          echo "SOURCE_SHA256=$SSHA"
+          {
+            echo "INSTALLER=$INSTALLER"
+            echo "INSTALLER_SIZE=$ISIZE"
+            echo "INSTALLER_SHA256=$ISHA"
+            echo "SOURCE_SIZE=$SSIZE"
+            echo "SOURCE_SHA256=$SSHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat > notes.md <<EOF
+          Pre-release Muse Hub 0.9.45 (Windows). Ini rilis uji, bukan rilis final.
+
+          ## Unduh
+          - Installer Windows: \`$INSTALLER\` ($ISIZE byte)
+            - SHA-256: \`$ISHA\`
+          - Source code: \`muse-hub-0.9.45-source.zip\` ($SSIZE byte)
+            - SHA-256: \`$SSHA\`
+          - Commit: \`$TARGET\`
+          - Build: https://github.com/ReyhanClazee/Muse-Hub/actions/runs/$RUN_ID
+
+          ## Catatan jujur 0.9.45
+          - Perintah sembunyikan login diperbaiki izinnya, dan toast ditampilkan sesudah konfirmasi backend.
+          - Kuota dibedah pada rilis ini; hasil kuota tetap bergantung pada akun dan respons layanan, jadi jangan anggap angka kuota pasti akurat untuk semua akun.
+          - Installer belum code-signed, jadi Windows SmartScreen mungkin menampilkan peringatan penerbit tidak dikenal.
+          - Runtime Windows belum terbukti: build di CI sukses, tetapi itu bukan bukti aplikasi berjalan benar di mesin Windows nyata.
+          - Gunakan akun cadangan untuk pengujian, jangan akun utama.
+          - Release lama tidak dihapus.
+          EOF
+          cat notes.md
+          gh release create v0.9.45 "$INSTALLER" muse-hub-0.9.45-source.zip --prerelease --target "$TARGET" --title 'Muse Hub 0.9.45' --notes-file notes.md
+          gh release view v0.9.45 --json url,tagName,isPrerelease,assets
