@@ -51,6 +51,22 @@ html[data-theme="dark"] .btn.soft{color:#b9bbff}
 .banner.err{background:var(--danger-soft);color:var(--danger)}
 .banner.info{background:var(--primary-soft);color:var(--primary)}
 html[data-theme="dark"] .banner.info{color:#b9bbff}
+/* 0.9.47 banner/toast/alert teks panjang: banner flex tanpa
+   flex-wrap + anak min-width auto membuat teks (mis. kuota
+   MH-KUOTA-05) kejepit di samping tombol/ikon lalu kepotong
+   kanan di area chat sempit; toast tanpa overflow-wrap membuat
+   token tanpa spasi lari keluar. Root bersama: banner boleh
+   membungkus (tombol turun baris bila sempit), teks flex-basis
+   wajar + overflow-wrap:anywhere, tombol/ikon flex:none. */
+.banner{flex-wrap:wrap;max-width:100%;min-width:0;overflow-wrap:anywhere}
+.banner>*{min-width:0;max-width:100%}
+.banner>.grow{flex:1 1 220px;overflow-wrap:anywhere}
+.banner .btn,.banner .icon-btn,.banner .ico-svg{flex:none}
+.toast{overflow-wrap:anywhere;min-width:0}
+.msg-err,.approval-card,.round-bar,.login-bar{max-width:100%;min-width:0;
+  overflow-wrap:anywhere}
+.round-bar{flex-wrap:wrap}.round-bar>*{min-width:0}
+.login-bar{flex-wrap:wrap}.login-bar>*{min-width:0}
 
 /* logo dua lingkaran */
 .logo{position:relative;width:84px;height:56px;margin:0 auto}
@@ -1095,16 +1111,25 @@ html[data-theme="dark"] .skcat-stars{color:#f2c14e}
     background:var(--bubble-in)}
   .msg-row.me .bubble{border-radius:17px 17px 7px 17px;background:var(--bubble-out)}
   .bubble .meta{margin:5px 0 0}
-  /* panel grup lega: napas lebih, mode terbaca, UI lain tetap kecil */
-  .desk-chat-col.grup-panel{width:202px;padding:16px 14px;gap:11px}
-  .desk-profile.grup-panel{width:268px;padding:17px 15px;gap:12px}
-  .grup-panel .desk-btn{min-height:38px;padding:8px 12px}
-  .grup-panel .mode-btn{padding:12px 14px;min-height:58px}
-  .grup-panel h3{font-size:14px;margin-bottom:2px}
+  /* 0.9.47 panel grup ramping: Anggota 202->168 + Mode 268->228
+     (chat +74px); keterangan 4 mode tetap 12px/1.45 terbaca,
+     alias anggota membungkus, bukan kepotong di panel sempit. */
+  .desk-chat-col.grup-panel{width:168px;padding:12px 10px;gap:8px}
+  .desk-profile.grup-panel{width:228px;padding:12px 11px;gap:9px}
+  .grup-panel .desk-btn{min-height:34px;padding:7px 9px;min-width:0;
+    max-width:100%;overflow-wrap:anywhere;text-align:left}
+  .grup-panel .mode-btn{padding:10px 11px;min-height:52px}
+  .grup-panel h3{font-size:13.5px;margin-bottom:2px}
 }
 @media (min-width:900px) and (max-width:1150px){
-  .desk-chat-col.grup-panel{width:172px;padding:13px 11px}
-  .desk-profile.grup-panel{width:226px;padding:14px 12px}
+  /* Anggota 172->138 + Mode 226->188 (chat +72px di 900/1024). */
+  .desk-chat-col.grup-panel{width:138px;padding:10px 8px;gap:7px}
+  .desk-profile.grup-panel{width:188px;padding:10px 9px;gap:8px}
+  .grup-panel .mode-btn{padding:9px 10px}
+  /* composer sempit: ikon Lampirkan saja (aria-label tetap),
+     teksnya yang membuat baris composer kepotong kanan. */
+  .composer .attach-btn .desk-only{display:none!important}
+  .composer .attach-btn{padding:0 9px}
 }
 @media (max-width:899px){
   .mode-grid{grid-template-columns:minmax(0,1fr)}

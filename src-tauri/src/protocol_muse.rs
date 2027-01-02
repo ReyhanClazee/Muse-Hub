@@ -717,62 +717,99 @@ fn quota_hex_id(tok: &str) -> bool {
 /// panggilan persis createServerReference(...,"fetchSubscription
 /// Action") didahulukan, lalu pola jendela lama; dedup, maks 6,
 /// dicoba bergantian saat tersangka usang (baca idempoten).
-fn extract_muse_sub_action_ids_from_script(js: &str) -> Vec<String> {
+/// Token hex pertama dalam segmen: kutip ganda, kutip tunggal,
+/// atau bentuk ter-escape flight data (\\"id\\") yang dulu lolos
+/// karena split('"') menyisakan backslash di token.
+fn quota_first_hex_token(seg: &str) -> Option<String> {
+  for quote in ['"', '\''] {
+    for tok in seg.split(quote).skip(1).step_by(2) {
+      let clean = tok.trim_matches('\\');
+      if quota_hex_id(clean) {
+        return Some(clean.to_string());
+      }
+    }
+  }
+  // Cadangan: run hex 32..=64 berbatas non-hex (id tanpa kutip
+  // utuh di flight data ter-escape).
+  let bytes = seg.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i].is_ascii_hexdigit() {
+      let start = i;
+      while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+        i += 1;
+      }
+      if quota_hex_id(&seg[start..i]) {
+        return Some(seg[start..i].to_string());
+      }
+    } else {
+      i += 1;
+    }
+  }
+  None
+}
+
+/// 0.9.47: kandidat exact (needle argumen panggilan
+/// createServerReference-nya) dipisah dari kandidat jendela.
+/// Discovery dulu berhenti di batch chunk pertama yang
+/// menghasilkan id APA PUN: kandidat jendela-salah di batch awal
+/// mengunci scan, panggilan persis di batch berikutnya tidak
+/// pernah terbaca dan 409 "Server Action unavailable" berulang
+/// deterministik. Sekarang scan lanjut sampai exact ketemu.
+fn extract_muse_sub_action_ids_split(js: &str) -> (Vec<String>, Vec<String>) {
   let needle = "fetchSubscriptionAction";
-  let mut out: Vec<String> = Vec::new();
+  let mut exact: Vec<String> = Vec::new();
+  let mut window: Vec<String> = Vec::new();
   let push = |id: &str, out: &mut Vec<String>| {
     if quota_hex_id(id) && !out.iter().any(|x| x == id) && out.len() < 6 {
       out.push(id.to_string());
     }
   };
-  // Panggilan persis: needle sebagai argumen sesudah
-  // createServerReference dalam jarak argumen wajar (<=2000).
   let mut from = 0usize;
   while let Some(rel) = js[from..].find("createServerReference") {
     let pos = from + rel;
     from = pos + "createServerReference".len();
-    let seg = &js[pos..(pos + 2000).min(js.len())];
+    let mut seg_end = (pos + 2000).min(js.len());
+    while seg_end > pos && !js.is_char_boundary(seg_end) {
+      seg_end -= 1;
+    }
+    let seg = &js[pos..seg_end];
     if let Some(npos) = seg.find(needle) {
-      // Needle harus argumen panggilan ini: belum ada penutup
-      // panggilan ");" sebelum needle (kalau ada, needle itu
-      // kemunculan lain, bukan argumen action ini).
       if seg[..npos].contains(");") {
         continue;
       }
-      for tok in seg[..npos].split('"').skip(1).step_by(2) {
-        if quota_hex_id(tok) {
-          push(tok, &mut out);
-          break;
-        }
+      if let Some(id) = quota_first_hex_token(&seg[..npos]) {
+        push(&id, &mut exact);
       }
     }
   }
-  // Pola lama per kemunculan needle (jendela 2000 char ke belakang).
   let mut search_from = 0usize;
   while let Some(rel) = js[search_from..].find(needle) {
     let pos = search_from + rel;
     search_from = pos + needle.len();
-    let window_start = pos.saturating_sub(2000);
+    let mut window_start = pos.saturating_sub(2000);
+    while window_start < pos && !js.is_char_boundary(window_start) {
+      window_start += 1;
+    }
     let slice = &js[window_start..pos];
     let Some(ref_idx) = slice.rfind("createServerReference") else {
       continue;
     };
-    let seg = &slice[ref_idx..];
-    let mut found = false;
-    for tok in seg.split('"').skip(1).step_by(2) {
-      if quota_hex_id(tok) {
-        push(tok, &mut out);
-        found = true;
-        break;
+    if let Some(id) = quota_first_hex_token(&slice[ref_idx..]) {
+      if !exact.iter().any(|x| x == &id) {
+        push(&id, &mut window);
       }
     }
-    if !found {
-      for part in seg.split('"').rev() {
-        if quota_hex_id(part) {
-          push(part, &mut out);
-          break;
-        }
-      }
+  }
+  (exact, window)
+}
+
+fn extract_muse_sub_action_ids_from_script(js: &str) -> Vec<String> {
+  let (exact, window) = extract_muse_sub_action_ids_split(js);
+  let mut out = exact;
+  for id in window {
+    if out.len() < 6 && !out.contains(&id) {
+      out.push(id);
     }
   }
   out
@@ -839,10 +876,20 @@ async fn discover_muse_sub_action_id(
     if path.is_empty() { "/".to_string() } else { path }
   };
   let html = resp.text().await.ok()?;
-  let html_ids = extract_muse_sub_action_ids_from_script(&html);
-  if !html_ids.is_empty() {
-    return Some((html_ids, route));
+  // 0.9.47: kandidat jendela dari HTML/batch awal tidak lagi
+  // menghentikan scan; exact di chunk berikutnya didahulukan,
+  // jendela hanya cadangan sesudah semua batch (deadline pemanggil).
+  let (html_exact, html_window) = extract_muse_sub_action_ids_split(&html);
+  if !html_exact.is_empty() {
+    let mut ids = html_exact;
+    for id in html_window {
+      if ids.len() < 6 && !ids.contains(&id) {
+        ids.push(id);
+      }
+    }
+    return Some((ids, route));
   }
+  let mut window_ids = html_window;
   let script_paths = muse_script_paths_from_html(&html);
   // Batch 8 paralel: 64 chunk sekuensial bisa melewati deadline.
   for batch in script_paths.chunks(8) {
@@ -853,30 +900,41 @@ async fn discover_muse_sub_action_id(
       async move {
         let Ok(resp) = client.get(url).headers(muse_headers(&cookie)).send().await
         else {
-          return Vec::new();
+          return (Vec::new(), Vec::new());
         };
         let Ok(js) = resp.text().await else {
-          return Vec::new();
+          return (Vec::new(), Vec::new());
         };
-        extract_muse_sub_action_ids_from_script(&js)
+        extract_muse_sub_action_ids_split(&js)
       }
     });
-    // 0.9.46: kumpulkan kandidat dari batch pertama yang
-    // menghasilkan id (bukan hanya id pertama) agar id salah
-    // tangkap tidak mengunci semua percobaan ke 409 yang sama.
-    let mut ids: Vec<String> = Vec::new();
-    for found in futures_util::future::join_all(futs).await {
-      for id in found {
-        if !ids.contains(&id) && ids.len() < 6 {
-          ids.push(id);
+    let mut exact_ids: Vec<String> = Vec::new();
+    for (exact, window) in futures_util::future::join_all(futs).await {
+      for id in exact {
+        if !exact_ids.contains(&id) && exact_ids.len() < 6 {
+          exact_ids.push(id);
+        }
+      }
+      for id in window {
+        if !window_ids.contains(&id) && window_ids.len() < 6 {
+          window_ids.push(id);
         }
       }
     }
-    if !ids.is_empty() {
-      return Some((ids, route));
+    if !exact_ids.is_empty() {
+      for id in window_ids {
+        if exact_ids.len() < 6 && !exact_ids.contains(&id) {
+          exact_ids.push(id);
+        }
+      }
+      return Some((exact_ids, route));
     }
   }
-  None
+  if window_ids.is_empty() {
+    None
+  } else {
+    Some((window_ids, route))
+  }
 }
 
 /// 0.9.42 bedah kuota HTTP 500 (jujur, dari kode):
@@ -922,6 +980,12 @@ fn quota_server_reason(body: &str) -> Option<String> {
   if low.contains("version skew") || low.contains("skew protection") {
     return Some(
       "Versi klien/server tidak cocok (deployment berubah)".to_string(),
+    );
+  }
+  if low.contains("server action unavailable") {
+    return Some(
+      "Server Action tidak tersedia di server (action-id usang atau deployment berubah; alasan persis: Server Action unavailable)"
+        .to_string(),
     );
   }
   if low.contains("server action") && low.contains("not found") {
@@ -1006,19 +1070,25 @@ fn quota_stale_suspect(err: &str) -> bool {
       .any(|h| err.contains(h))
 }
 
-/// Urutan percobaan sesudah kegagalan tersangka-usang: varian
-/// 0..=2 untuk id/rute yang dipakai, melewati combo yang sudah
-/// dicoba persis. Murni agar bisa diuji: cache varian 2 yang
-/// gagal 409 tetap mencoba varian 0/1 sesudah discovery segar,
-/// bukan langsung menyerah (lubang lama next_variant=used+1).
-fn quota_retry_variants(tried: &[(String, String, u8)], id: &str, route: &str) -> Vec<u8> {
-  (0..=2u8)
-    .filter(|v| {
-      !tried
-        .iter()
-        .any(|(tid, troute, tv)| tid == id && troute == route && tv == v)
-    })
-    .collect()
+/// 0.9.47 silang id x varian: dulu kandidat id hanya dicoba di
+/// varian awal dan varian header berikutnya hanya untuk kandidat
+/// TERAKHIR, jadi id benar + varian benar tidak pernah bertemu
+/// bila keduanya bukan combo terakhir (409 unavailable persisten).
+/// Urutan varian-mayor, combo yang sudah dicoba dilewati. Murni.
+fn quota_cross_combos(
+  tried: &[(String, String, u8)],
+  ids: &[(String, String)],
+) -> Vec<(String, String, u8)> {
+  let mut out = Vec::new();
+  for variant in 0..=2u8 {
+    for (id, route) in ids {
+      let combo = (id.clone(), route.clone(), variant);
+      if !tried.contains(&combo) && !out.contains(&combo) {
+        out.push(combo);
+      }
+    }
+  }
+  out
 }
 
 async fn post_muse_sub_action(
@@ -1169,7 +1239,7 @@ pub async fn fetch_account_status(
   };
   let mut used = (action_id.clone(), route.clone(), variant0);
   let mut tried: Vec<(String, String, u8)> = vec![used.clone()];
-  let mut parsed = post(action_id, route, variant0, true).await;
+  let mut parsed = post(action_id.clone(), route.clone(), variant0, true).await;
   if matches!(&parsed, Err(e) if quota_stale_suspect(e))
     && started.elapsed() < Duration::from_secs(10)
   {
@@ -1181,7 +1251,11 @@ pub async fn fetch_account_status(
     .await
     .ok()
     .flatten();
+    let mut cross_ids: Vec<(String, String)> = Vec::new();
     if let Some((fresh_ids, fresh_route)) = discovered {
+      for fresh_id in fresh_ids.iter().take(4) {
+        cross_ids.push((fresh_id.clone(), fresh_route.clone()));
+      }
       // 0.9.46: coba kandidat id bergantian (maks 4) di rute
       // discovery; kandidat pertama yang sama dengan combo gagal
       // dilewati, kandidat berikutnya yang dulu tak pernah dicoba
@@ -1201,19 +1275,25 @@ pub async fn fetch_account_status(
         parsed = post(fresh_id, fresh_route.clone(), used.2, true).await;
       }
     }
-    // Varian header terbukti kode dari awal (tree+RSC -> tanpa
-    // tree -> minimal), melewati combo persis yang sudah dicoba.
-    // 0.9.44: cache varian terakhir yang gagal 409/500 tidak lagi
-    // membuat retry kosong.
-    for next_variant in quota_retry_variants(&tried, &used.0, &used.1) {
+    if !cross_ids.iter().any(|c| c.0 == action_id && c.1 == route) {
+      cross_ids.push((action_id.clone(), route.clone()));
+    }
+    // 0.9.47: silang semua kandidat id x varian header (bukan
+    // hanya kandidat terakhir), deadline + berhenti yang sama.
+    for combo in quota_cross_combos(&tried, &cross_ids) {
       if !matches!(&parsed, Err(e) if quota_stale_suspect(e))
         || started.elapsed() >= Duration::from_secs(14)
       {
         break;
       }
-      used.2 = next_variant;
-      tried.push(used.clone());
-      parsed = post(used.0.clone(), used.1.clone(), next_variant, true).await;
+      used = combo.clone();
+      tried.push(combo);
+      parsed = post(used.0.clone(), used.1.clone(), used.2, true).await;
+    }
+    // Combo utama untuk agreement-false/rute-root: kandidat
+    // exact pertama di varian browser (0), bukan combo terakhir.
+    if let Some((pid, proute)) = cross_ids.first() {
+      used = (pid.clone(), proute.clone(), 0);
     }
     // 0.9.45: masih 409 sesudah discovery+varian header = coba
     // sekali payload includeAgreement:false (konflik state
@@ -12224,32 +12304,41 @@ mod tests {
     assert!(quota_stale_suspect(
       "MH-KUOTA-05 HTTP 409 alasan server: conflict"
     ));
-    assert_eq!(
-      quota_retry_variants(
-        &[("id".into(), "/".into(), 2)],
-        "id",
-        "/"
-      ),
-      vec![0, 1]
-    );
-    assert_eq!(
-      quota_retry_variants(
-        &[("lama".into(), "/".into(), 2)],
-        "segar",
-        "/akun"
-      ),
-      vec![0, 1, 2]
-    );
-    assert!(quota_retry_variants(
+    // 0.9.47 silang id x varian: id benar bukan kandidat
+    // terakhir tetap ketemu varian 1/2, combo tercoba dilewati.
+    let cross = quota_cross_combos(
       &[
-        ("id".into(), "/".into(), 0),
-        ("id".into(), "/".into(), 1),
-        ("id".into(), "/".into(), 2),
+        ("benar".into(), "/".into(), 0),
+        ("salah".into(), "/".into(), 0),
       ],
-      "id",
-      "/"
-    )
-    .is_empty());
+      &[("benar".into(), "/".into()), ("salah".into(), "/".into())],
+    );
+    assert_eq!(
+      cross,
+      vec![
+        ("benar".to_string(), "/".to_string(), 1),
+        ("salah".to_string(), "/".to_string(), 1),
+        ("benar".to_string(), "/".to_string(), 2),
+        ("salah".to_string(), "/".to_string(), 2),
+      ]
+    );
+    // Exact vs jendela terpisah + kutip tunggal/escaped terbaca.
+    let exact_id = "c".repeat(40);
+    let (exact, window) = extract_muse_sub_action_ids_split(&format!(
+      "createServerReference)('{exact_id}',callServer,'fetchSubscriptionAction')"
+    ));
+    assert_eq!(exact, vec![exact_id.clone()]);
+    assert!(window.is_empty());
+    let esc_id = "d".repeat(40);
+    assert_eq!(
+      extract_muse_sub_action_id_from_script(&format!(
+        "createServerReference)(\\\"{esc_id}\\\",callServer,\\\"fetchSubscriptionAction\\\")"
+      ))
+      .as_deref(),
+      Some(esc_id.as_str())
+    );
+    let r = quota_server_reason("Server Action unavailable").unwrap();
+    assert!(r.contains("Server Action unavailable") && r.contains("usang"));
     assert!(quota_stale_suspect("MH-KUOTA-05 HTTP 404 alasan server: x"));
     assert!(quota_stale_suspect("MH-KUOTA-06"));
     assert!(!quota_stale_suspect("MH-KUOTA-04 HTTP 401"));

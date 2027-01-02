@@ -413,7 +413,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.46"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.47"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -853,7 +853,7 @@ assert.doesNotMatch(cssSrc, /#efeae2|#d9fdd3|#0b141a|#005c4b|#53bdeb/);
 assert.match(cssSrc, /\.bubble\{border-radius:18px 18px 18px 7px/);
 assert.match(cssSrc, /\.bubble\.tail::after\{display:none\}/);
 assert.match(cssSrc, /content-visibility:auto/);
-assert.match(cssSrc, /\.desk-profile\.grup-panel\{width:268px/);
+assert.match(cssSrc, /\.desk-profile\.grup-panel\{width:228px/);
 assert.match(cssSrc, /\.detail-akun \.profile-head,\.detail-akun \.card\{backdrop-filter:none/);
 console.log("test-chat-logic 0.9.42: semua lolos");
 
@@ -911,7 +911,7 @@ const hideFn = mainSrc.slice(mainSrc.indexOf("function hideLoginView"),
   mainSrc.indexOf("function loginBarHtml"));
 assert.doesNotMatch(hideFn, /if \(!snap\?\.loginViewAccount/);
 assert.ok(hideFn.includes('invoke<Snapshot>("hide_login_view")'));
-for (const label of ["HTTP 409", "quota_retry_variants"])
+for (const label of ["HTTP 409", "quota_cross_combos"])
   assert.ok(protoSrc.includes(label), label);
 console.log("test-chat-logic 0.9.44 hide-visual+kuota409: semua lolos");
 
@@ -958,5 +958,22 @@ console.log("test-chat-logic 0.9.44 hide-visual+kuota409: semua lolos");
   for (const label of ["extract_muse_sub_action_ids_from_script",
     "quota_alt_route", "fresh_ids.into_iter().take(4)"])
     assert.ok(protoSrc.includes(label), label);
+  // 0.9.47 banner/toast wrap + panel grup ramping + mode terbaca.
+  for (const sel of [".banner{flex-wrap:wrap;max-width:100%",
+    ".banner>.grow{flex:1 1 220px;overflow-wrap:anywhere}",
+    ".toast{overflow-wrap:anywhere;min-width:0}",
+    ".desk-chat-col.grup-panel{width:168px",
+    ".desk-profile.grup-panel{width:228px",
+    ".desk-chat-col.grup-panel{width:138px",
+    ".desk-profile.grup-panel{width:188px",
+    ".mode-desc{font-size:12px"])
+    assert.ok(cssSrc.includes(sel), sel);
+  assert.ok(!cssSrc.includes(".desk-profile.grup-panel{width:268px"));
+  // 0.9.47 kuota unavailable: exact/window, silang id x varian,
+  // alasan persis Server Action unavailable.
+  for (const label of ["extract_muse_sub_action_ids_split",
+    "quota_cross_combos", "quota_first_hex_token",
+    "Server Action unavailable"])
+    assert.ok(protoSrc.includes(label), label);
 }
-console.log("test-chat-logic 0.9.46 overflow+kuota409: semua lolos");
+console.log("test-chat-logic 0.9.47 banner+panel+kuota409: semua lolos");
