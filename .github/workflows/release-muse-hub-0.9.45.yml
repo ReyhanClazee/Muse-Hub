@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          name: muse-hub-windows
+          name: muse-hub-windows-installer
           path: artifact
           run-id: 53220024976
           github-token: ${{ secrets.GITHUB_TOKEN }}
