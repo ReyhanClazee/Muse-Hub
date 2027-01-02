@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-requests-list"
+description = "Enables the remote_requests_list command without any pre-configured scope."
+commands.allow = ["remote_requests_list"]
+
+[[permission]]
+identifier = "deny-remote-requests-list"
+description = "Denies the remote_requests_list command without any pre-configured scope."
+commands.deny = ["remote_requests_list"]

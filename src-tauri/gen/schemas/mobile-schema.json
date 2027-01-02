@@ -393,6 +393,12 @@
           "markdownDescription": "Enables the get_manager_state command without any pre-configured scope."
         },
         {
+          "description": "Enables the hide_login_view command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-hide-login-view",
+          "markdownDescription": "Enables the hide_login_view command without any pre-configured scope."
+        },
+        {
           "description": "Enables the load_cached_media command without any pre-configured scope.",
           "type": "string",
           "const": "allow-load-cached-media",
@@ -475,6 +481,36 @@
           "type": "string",
           "const": "allow-remote-access-status",
           "markdownDescription": "Enables the remote_access_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remote_pairing_create_code command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-pairing-create-code",
+          "markdownDescription": "Enables the remote_pairing_create_code command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remote_pairing_join command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-pairing-join",
+          "markdownDescription": "Enables the remote_pairing_join command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remote_request_resolve command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-request-resolve",
+          "markdownDescription": "Enables the remote_request_resolve command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remote_requests_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-requests-list",
+          "markdownDescription": "Enables the remote_requests_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remote_session_revoke command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remote-session-revoke",
+          "markdownDescription": "Enables the remote_session_revoke command without any pre-configured scope."
         },
         {
           "description": "Enables the remove_account command without any pre-configured scope.",
@@ -975,6 +1011,12 @@
           "markdownDescription": "Denies the get_manager_state command without any pre-configured scope."
         },
         {
+          "description": "Denies the hide_login_view command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-hide-login-view",
+          "markdownDescription": "Denies the hide_login_view command without any pre-configured scope."
+        },
+        {
           "description": "Denies the load_cached_media command without any pre-configured scope.",
           "type": "string",
           "const": "deny-load-cached-media",
@@ -1057,6 +1099,36 @@
           "type": "string",
           "const": "deny-remote-access-status",
           "markdownDescription": "Denies the remote_access_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_pairing_create_code command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-pairing-create-code",
+          "markdownDescription": "Denies the remote_pairing_create_code command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_pairing_join command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-pairing-join",
+          "markdownDescription": "Denies the remote_pairing_join command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_request_resolve command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-request-resolve",
+          "markdownDescription": "Denies the remote_request_resolve command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_requests_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-requests-list",
+          "markdownDescription": "Denies the remote_requests_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remote_session_revoke command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remote-session-revoke",
+          "markdownDescription": "Denies the remote_session_revoke command without any pre-configured scope."
         },
         {
           "description": "Denies the remove_account command without any pre-configured scope.",

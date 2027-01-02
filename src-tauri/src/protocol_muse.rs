@@ -956,6 +956,7 @@ async fn post_muse_sub_action(
   action_id: &str,
   route: &str,
   variant: QuotaVariant,
+  include_agreement: bool,
 ) -> Result<(Option<String>, Option<u8>, QuotaDetail), String> {
   let mut h = muse_headers(cookie_header);
   h.insert(
@@ -992,7 +993,11 @@ async fn post_muse_sub_action(
   let resp = client
     .post(format!("{MUSE_ORIGIN}{route}"))
     .headers(h)
-    .body("[{\"includeAgreement\":true}]")
+    .body(if include_agreement {
+      "[{\"includeAgreement\":true}]"
+    } else {
+      "[{\"includeAgreement\":false}]"
+    })
     .send()
     .await
     .map_err(|_| "MH-KUOTA-07".to_string())?;
@@ -1017,6 +1022,40 @@ fn cache_proven_sub_action(action_id: &str, route: &str, variant: u8) {
   }
 }
 
+/// 0.9.45: 409 persis (bukan 401/403/429/500) boleh dicoba sekali
+/// dengan payload includeAgreement:false — konflik state
+/// agreement di server adalah tersangka 409 yang belum pernah
+/// dicoba; operasi tetap baca idempoten, persen hanya dari
+/// respons server. Murni agar bisa diuji.
+fn quota_is_http_409(err: &str) -> bool {
+  err.contains("HTTP 409")
+}
+
+/// 0.9.45: cache combo proven yang baru saja gagal tersangka
+/// usang (termasuk 409 sesudah discovery+varian) wajib
+/// diinvalidasi; dulu cache tidak pernah dibersihkan sehingga
+/// setiap sinkron mengulang combo gagal yang sama dulu. Murni
+/// agar bisa diuji.
+fn quota_should_clear_cache(
+  cached: &Option<(String, String, u8)>,
+  used_id: &str,
+  used_route: &str,
+  err: &str,
+) -> bool {
+  quota_stale_suspect(err)
+    && cached
+      .as_ref()
+      .is_some_and(|(id, route, _)| id == used_id && route == used_route)
+}
+
+fn clear_cached_sub_action_if_stale(used_id: &str, used_route: &str, err: &str) {
+  if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
+    if quota_should_clear_cache(&g, used_id, used_route, err) {
+      *g = None;
+    }
+  }
+}
+
 pub async fn fetch_account_status(
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseAccountStatus> {
@@ -1032,14 +1071,14 @@ pub async fn fetch_account_status(
       (DEFAULT_MUSE_SUB_ACTION_ID.to_string(), "/".to_string(), 0)
     });
   let started = Instant::now();
-  let post = |id: String, route: String, variant: u8| {
+  let post = |id: String, route: String, variant: u8, include_agreement: bool| {
     let client = client.clone();
     let cookie = cookie_header.to_string();
     async move {
       let v = QUOTA_VARIANTS[(variant as usize).min(2)];
       match tokio::time::timeout(
         Duration::from_secs(4),
-        post_muse_sub_action(&client, &cookie, &id, &route, v),
+        post_muse_sub_action(&client, &cookie, &id, &route, v, include_agreement),
       )
       .await
       {
@@ -1050,7 +1089,7 @@ pub async fn fetch_account_status(
   };
   let mut used = (action_id.clone(), route.clone(), variant0);
   let mut tried: Vec<(String, String, u8)> = vec![used.clone()];
-  let mut parsed = post(action_id, route, variant0).await;
+  let mut parsed = post(action_id, route, variant0, true).await;
   if matches!(&parsed, Err(e) if quota_stale_suspect(e))
     && started.elapsed() < Duration::from_secs(10)
   {
@@ -1069,7 +1108,7 @@ pub async fn fetch_account_status(
         // dicoba dulu untuk id/rute baru ini.
         if !tried.contains(&used) {
           tried.push(used.clone());
-          parsed = post(fresh_id, fresh_route, used.2).await;
+          parsed = post(fresh_id, fresh_route, used.2, true).await;
         }
       }
     }
@@ -1085,7 +1124,16 @@ pub async fn fetch_account_status(
       }
       used.2 = next_variant;
       tried.push(used.clone());
-      parsed = post(used.0.clone(), used.1.clone(), next_variant).await;
+      parsed = post(used.0.clone(), used.1.clone(), next_variant, true).await;
+    }
+    // 0.9.45: masih 409 sesudah discovery+varian header = coba
+    // sekali payload includeAgreement:false (konflik state
+    // agreement belum pernah dicoba). Combo id/rute/varian sama
+    // agar variabel yang berubah hanya payload.
+    if matches!(&parsed, Err(e) if quota_is_http_409(e))
+      && started.elapsed() < Duration::from_secs(14)
+    {
+      parsed = post(used.0.clone(), used.1.clone(), used.2, false).await;
     }
   }
 
@@ -1098,7 +1146,12 @@ pub async fn fetch_account_status(
         quota_detail: Some(quota_detail),
       })
     }
-    Err(code) => ProtocolOutcome::FallbackWebView(code),
+    Err(code) => {
+      // 0.9.45: combo proven yang gagal usang tidak diulang
+      // sebagai percobaan pertama sinkron berikutnya.
+      clear_cached_sub_action_if_stale(&used.0, &used.1, &code);
+      ProtocolOutcome::FallbackWebView(code)
+    }
   }
 }
 
@@ -12114,6 +12167,36 @@ mod tests {
     )
     .is_none());
     assert!(quota_server_reason("<html>500</html>").is_none());
+    // 0.9.45: varian agreement-false hanya untuk 409 persis,
+    // dan cache combo gagal usang diinvalidasi.
+    assert!(quota_is_http_409("MH-KUOTA-05 HTTP 409"));
+    assert!(!quota_is_http_409("MH-KUOTA-05 HTTP 500"));
+    assert!(!quota_is_http_409("MH-KUOTA-04 HTTP 401"));
+    let cached = Some(("id".to_string(), "/".to_string(), 0u8));
+    assert!(quota_should_clear_cache(
+      &cached,
+      "id",
+      "/",
+      "MH-KUOTA-05 HTTP 409"
+    ));
+    assert!(!quota_should_clear_cache(
+      &cached,
+      "lain",
+      "/",
+      "MH-KUOTA-05 HTTP 409"
+    ));
+    assert!(!quota_should_clear_cache(
+      &cached,
+      "id",
+      "/",
+      "MH-KUOTA-04 HTTP 401"
+    ));
+    assert!(!quota_should_clear_cache(
+      &None,
+      "id",
+      "/",
+      "MH-KUOTA-05 HTTP 409"
+    ));
   }
 
   #[test]

@@ -413,7 +413,7 @@ for (const label of ["Akun Terhubung", "Catatan", "Perintah",
   "data-tauri-drag-region", "getCurrentWindow"])
   assert.ok(mainSrc.includes(label), label);
 assert.doesNotMatch(mainSrc, /Akun Terhubung <span class="badge">Segera/);
-assert.match(mainSrc, /APP_VERSION = "0\.9\.44"/);
+assert.match(mainSrc, /APP_VERSION = "0\.9\.45"/);
 // 0.9.38: chat bawaan sesudah login, status Terhubung/Belum login
 // (bukan Logout), probe identitas backend tidak throw.
 for (const label of ["Terhubung", "Belum login", "chatPribadi"])
@@ -914,3 +914,38 @@ assert.ok(hideFn.includes('invoke<Snapshot>("hide_login_view")'));
 for (const label of ["HTTP 409", "quota_retry_variants"])
   assert.ok(protoSrc.includes(label), label);
 console.log("test-chat-logic 0.9.44 hide-visual+kuota409: semua lolos");
+
+// 0.9.45 AKAR bug hide Windows: hide_login_view tidak terdaftar
+// di APP_COMMANDS build.rs + capability manager.json sehingga
+// invoke ditolak ACL Tauri dan catch menelannya. Anti-regresi:
+// SEMUA command yang di-invoke frontend wajib terdaftar di
+// build.rs DAN capability (allow-<kebab>), termasuk
+// hide_login_view + remote_pairing_*/remote_request*/
+// remote_session_revoke yang sama-sama hilang.
+{
+  const buildSrc = readFileSync("src-tauri/build.rs", "utf8");
+  const capSrc = readFileSync("src-tauri/capabilities/manager.json", "utf8");
+  const invoked = [...new Set(
+    [...mainSrc.matchAll(/invoke(?:<[^>]*>)?\(\s*"([a-z_]+)"/g)]
+      .map((m) => m[1]))];
+  assert.ok(invoked.includes("hide_login_view"));
+  for (const cmd of invoked) {
+    assert.ok(buildSrc.includes(`"${cmd}"`),
+      `${cmd} wajib ada di APP_COMMANDS build.rs`);
+    assert.ok(capSrc.includes(`"allow-${cmd.replaceAll("_", "-")}"`),
+      `${cmd} wajib allow- di capabilities/manager.json`);
+  }
+  // Frontend hide: retry + hasil boolean, toast Tutup jujur.
+  const hideFn45 = mainSrc.slice(mainSrc.indexOf("async function hideLoginView"),
+    mainSrc.indexOf("function loginBarHtml"));
+  assert.match(hideFn45, /attempt < 2/);
+  assert.match(hideFn45, /return true/);
+  assert.match(hideFn45, /return false/);
+  assert.ok(mainSrc.includes("MH-LOGIN-12"));
+  assert.ok(mainSrc.includes("await hideLoginView()"));
+  // Kuota 409: varian agreement-false + invalidasi cache.
+  for (const label of ["quota_is_http_409", "includeAgreement\\\":false",
+    "quota_should_clear_cache", "clear_cached_sub_action_if_stale"])
+    assert.ok(protoSrc.includes(label), label);
+}
+console.log("test-chat-logic 0.9.45 ACL-hide+kuota409: semua lolos");

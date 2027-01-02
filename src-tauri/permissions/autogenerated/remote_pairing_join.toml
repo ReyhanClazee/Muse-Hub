@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-pairing-join"
+description = "Enables the remote_pairing_join command without any pre-configured scope."
+commands.allow = ["remote_pairing_join"]
+
+[[permission]]
+identifier = "deny-remote-pairing-join"
+description = "Denies the remote_pairing_join command without any pre-configured scope."
+commands.deny = ["remote_pairing_join"]

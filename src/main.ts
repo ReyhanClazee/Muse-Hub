@@ -29,7 +29,7 @@ import {
 import { SKILL_CATALOG, SKILL_CATEGORIES, SKILL_CATALOG_DATE,
   skillInstallMessage, skillRemoveMessage } from "./skill_catalog";
 
-const APP_VERSION = "0.9.44";
+const APP_VERSION = "0.9.45";
 
 // Muse Hub Tahap 6 perbaikan — frontend Bahasa Indonesia, ikon SVG satu set (icons.ts).
 // Data hanya dari backend (snapshot); tidak ada angka/kuota karangan.
@@ -552,19 +552,29 @@ function loginErrorHtml(uuid: string): string {
      selalu terlihat dan tidak tertutup webview. */
 const loginViewUuid = (): string =>
   snap?.loginViewAccount?.uuid || pendingLoginUuid || "";
-function hideLoginView(): void {
+async function hideLoginView(): Promise<boolean> {
   // 0.9.44: SELALU beri tahu backend, tanpa early-return dari
-  // state frontend. Bug Windows 0.9.43: toast "ditutup" tampil
-  // tetapi webview login tetap terlihat; state frontend yang
-  // sudah kosong (snapshot/pending ter-clear optimistis) tidak
-  // boleh membuat Tutup/pindah halaman/pilih akun lain berhenti
-  // sebelum invoke hide_login_view. Backend idempoten: park
-  // offscreen + hide native, sesi utuh.
+  // state frontend. Backend idempoten: park offscreen + hide
+  // native, sesi utuh.
+  // 0.9.45 AKAR bug Windows 0.9.43/0.9.44: command hide_login_view
+  // tidak terdaftar di APP_COMMANDS build.rs + capability
+  // manager.json, jadi invoke ini ditolak ACL Tauri sebelum masuk
+  // backend dan catch lama menelannya — toast "ditutup" tampil,
+  // login_view_key backend tidak pernah kosong, webview nempel.
+  // Kini terdaftar; kegagalan invoke tidak lagi ditelan diam:
+  // retry sekali, hasil boolean untuk toast jujur tombol Tutup.
   pendingLoginUuid = "";
   if (snap) snap = { ...snap, loginViewAccount: null }; // optimistis
-  void withTimeout(invoke<Snapshot>("hide_login_view"), 10_000)
-    .then((s) => applySnapshot(s))
-    .catch(() => undefined); // backend tetap gate layout; snapshot berikut menyusul
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const s = await withTimeout(invoke<Snapshot>("hide_login_view"), 10_000);
+      applySnapshot(s);
+      return true;
+    } catch {
+      if (attempt === 0) await sleepMs(250);
+    }
+  }
+  return false;
 }
 function loginBarHtml(cls: string): string {
   const uuid = loginViewUuid();
@@ -4399,9 +4409,14 @@ async function handle(act: string, arg: string, el: HTMLElement): Promise<void> 
       return;
     case "tutup-login": {
       // Tutup manual: webview disembunyikan saja, sesi/progres
-      // login tidak dihapus, tidak logout.
-      hideLoginView(); render();
-      toast("Jendela login ditutup. Sesi tidak dihapus — buka lagi lewat Login lagi.");
+      // login tidak dihapus, tidak logout. 0.9.45: toast sukses
+      // hanya sesudah backend konfirmasi hide (dulu toast
+      // optimistis menutupi invoke yang ditolak ACL).
+      const closed = await hideLoginView();
+      render();
+      toast(closed
+        ? "Jendela login ditutup. Sesi tidak dihapus — buka lagi lewat Login lagi."
+        : "Jendela login belum bisa ditutup (MH-LOGIN-12). Ketuk Tutup lagi.");
       return;
     }
     case "logout-akun": {
